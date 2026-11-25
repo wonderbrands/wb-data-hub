@@ -43,9 +43,13 @@ IMPORTE
   el ETL no siempre llena el detalle. En DisbursementOnlyRefund el importe
   solo viene en item_amount: base = item_amount / 1.16.
 
+  importes.producto + importes.envio = total (los dos con IVA; el envio, neto
+  de su descuento): el envio reembolsado va aparte porque no cuenta para decidir si se devolvio la
+  unidad completa y lleva su propia linea en la NC.
+
 RELECTURA
-  Una fila que ya salio de DETECTED no cambia de importe; solo se le
-  actualiza raw_json.liberacion, que es lo que necesita el cobro (fase 5).
+  Una fila que ya salio de DETECTED no cambia refund_amount; se le refrescan
+  raw_json.liberacion (lo que necesita el cobro, fase 5) y raw_json.importes.
 """
 
 import os
@@ -92,7 +96,7 @@ QUERY_REFUNDS = """
 SELECT a.transaction_id, a.transaction_type, a.description, a.transaction_status,
        a.posted_date, a.order_id, a.settlement_id, a.shipment_id, a.related_identifiers,
        b.sku, b.quantity_shipped, b.fulfillment_network, b.item_amount,
-       b.product_charges, b.shipping, b.promo_rebates,
+       b.product_charges, b.shipping, b.shipping_discount, b.promo_rebates,
        b.our_price_tax, b.shipping_tax, b.shipping_tax_discount, b.our_price_tax_disc,
        b.amazon_fees, b.marketplace_vat_principal, b.marketplace_vat_shipping
 FROM somos_reyes.amz_transactions a
@@ -146,13 +150,17 @@ def calcular_importes(tx):
     """Importes de la devolucion, en positivo. 'cuadra' = la formula
     reproduce item_amount (lo que Amazon descuenta del deposito)."""
     solo_fondos = tx['cab']['description'] == 'DisbursementOnlyRefund'
-    base = iva = fees = neto = 0.0
+    base = iva = fees = neto = envio = 0.0
     piezas = []
     for i in tx['items']:
         item = a_float(i['item_amount'])
         if solo_fondos:
             b, v, f = item / 1.16, item - item / 1.16, 0.0
         else:
+            # Envio NETO: con envio gratis, shipping y shipping_discount se anulan
+            # (el descuento tambien viene dentro de promo_rebates).
+            envio += (a_float(i['shipping']) + a_float(i['shipping_discount'])
+                      + a_float(i['shipping_tax']) + a_float(i['shipping_tax_discount']))
             b = a_float(i['product_charges']) + a_float(i['shipping']) + a_float(i['promo_rebates'])
             v = (a_float(i['our_price_tax']) + a_float(i['shipping_tax'])
                  + a_float(i['shipping_tax_discount']) + a_float(i['our_price_tax_disc']))
@@ -161,7 +169,11 @@ def calcular_importes(tx):
         base, iva, fees, neto = base + b, iva + v, fees + f, neto + item
         piezas.append({'sku': i['sku'], 'cantidad': int(i['quantity_shipped'] or 0),
                        'red': i['fulfillment_network'], 'total': round(-(b + v), 2)})
+    # producto + envio = total, los dos con IVA. El clasificador compara el
+    # producto contra la pieza vendida; el envio va en su propia linea de la NC.
+    # DisbursementOnlyRefund no trae desglose: todo queda en 'producto'.
     return {'base': round(-base, 2), 'iva': round(-iva, 2), 'total': round(-(base + iva), 2),
+            'producto': round(-(base + iva - envio), 2), 'envio': round(-envio, 2) + 0.0,
             'fees': round(fees, 2), 'neto_settlement': round(neto, 2),
             'cuadra': abs(base + iva + fees - neto) <= 0.01}, piezas
 
@@ -218,8 +230,9 @@ def upsert_refunds(db_conn, filas):
             ON DUPLICATE KEY UPDATE
                 refund_amount = IF(status = 'DETECTED', VALUES(refund_amount), refund_amount),
                 raw_json = IF(status = 'DETECTED', VALUES(raw_json),
-                              JSON_SET(raw_json, '$.liberacion',
-                                       JSON_EXTRACT(VALUES(raw_json), '$.liberacion')))
+                              JSON_SET(raw_json,
+                                       '$.liberacion', JSON_EXTRACT(VALUES(raw_json), '$.liberacion'),
+                                       '$.importes', JSON_EXTRACT(VALUES(raw_json), '$.importes')))
         """, (MARKETPLACE, f['order_id'], f['pieza'], f['refund_id'], SOURCE_EVENT,
               f['tipo'], f['total'], f['fecha'], f['raw_json']))
         db_conn.commit()

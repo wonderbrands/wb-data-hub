@@ -9,8 +9,8 @@ credito. No toca Odoo: solo MySQL. La NC la crea 07, que revalida todo en
 Odoo antes de crear.
 
 ENTRADA
-  finance.mkp_refunds_{staging|prod}       filas en DETECTED, NO_INVOICE, NO_SO
-                                           o WAITING_B2B_CFDI (se reevaluan)
+  finance.mkp_refunds_{staging|prod}       filas en DETECTED, NO_INVOICE, NO_SO,
+                                           WAITING_B2B_CFDI u ON_HOLD (se reevaluan)
   somos_reyes.odoo_new_sale_order_live     SO de la orden (Odoo 15 y 18)
   odoo18.live_psql_sale_order / _stock_picking(_type)   salidas y retornos
   finance.mkp_billing_*                    estado de facturacion de la orden
@@ -26,28 +26,43 @@ SALIDA (por fila)
   CLASSIFIED        lista para 07
   DETECTED          sigue pendiente: la venta de la pieza aun no esta liberada
                     en Amazon y no se puede comparar el importe. Se reevalua.
-  NO_SO             la orden no tiene SO en Odoo (Yuju). Se reevalua.
-  NO_INVOICE        la venta aun no tiene factura nuestra. Se reevalua.
-  WAITING_B2B_CFDI  venta con CFDI de Amazon; falta su egreso. Se reevalua.
+  El resto es el BACKLOG; classification_reason empieza con la causa:
+  NO_SO             SIN_SO: la orden no tiene SO en Odoo (Yuju). Se reevalua.
+  NO_INVOICE        SIN_FACTURA: primero la factura, despues la NC. Se reevalua.
+  WAITING_B2B_CFDI  ESPERA_NCAB: venta con CFDI de Amazon; falta su egreso.
+                    Se reevalua.
+  ON_HOLD           retenida por regla de Finanzas. Se reevalua.
+                    EN_ESPERA_MOTIVO: contracargo, reclamo A-to-Z o
+                    DisbursementOnlyRefund, hasta confirmar el motivo.
+                    PROMO_AMAZON_EN_ESPERA: la orden tiene promocion pagada
+                    por Amazon; la NC espera al registro de cobros.
+                    FACTURA_NO_ES_DE_AMAZON: orden Business cuya factura en
+                    Odoo es la nuestra a publico general (ver CANAL).
   MANUAL_REVIEW     no se emite sola. Para reintentar: regresarla a DETECTED.
+                    DIFERENCIA_SIN_EXPLICACION.
 
-REGLAS A/B/C  >>> SUPUESTOS, PENDIENTES DE CONFIRMAR CON FINANZAS <<<
-  C  DisbursementOnlyRefund (Amazon lo marca), o producto que salio y cuyo
-     reembolso es menor que la pieza (criterio de unidades enteras del
-     Playbook de Soporte de Ventas v2.6, seccion 5.3).
+REGLAS A/B/C  (flujo de devoluciones v4 de Finanzas, borrador del 11-nov-2026)
+  Se compara el PRODUCTO reembolsado contra el PRODUCTO de la pieza vendida;
+  el envio no cuenta (RBON/2026/00081 del primer lote: 1 unidad de 1,350.44
+  quedo como C por compararla contra 1,409.44, que incluia 59 de envio).
   A  la SO no tiene salida de almacen hecha (Odoo 18: OUT en 'done';
      SO de Odoo 15: sin fecha efectiva).
-  B  hay salida y se reembolsa la pieza completa.
-  ChargebackRefund y las devoluciones FBA siguen el mismo arbol. FBA si
-  registra salida en Odoo (FBA/OUT) pero nunca el retorno: has_physical_return
-  queda en 0 y la liberacion de la 107.06.001 esta por definir.
+  B  hay salida y el reembolso equivale a unidades enteras de la pieza
+     (tolerancia 1 %). Tambien el reembolso de solo envio: va a 402.01.001
+     y sin costo, porque sin producto no hay nada que recuperar.
+  C  cualquier otro caso con salida, y DisbursementOnlyRefund.
+  FBA si registra salida en Odoo (FBA/OUT) pero no el retorno:
+  has_physical_return queda en 0 (Finanzas revisa como se registran).
 
 CANAL
   B2B solo si la venta esta en ODOO_B2B_LINKED (la factura de Odoo es el CFDI
   de Amazon): la NC replica el egreso de Amazon, cruzado por orden y total
-  como en 05. Orden con CFDI de Amazon cuya factura en Odoo es a publico
-  general (doble CFDI) -> MANUAL_REVIEW: el egreso de Amazon revierte un CFDI
-  que no esta en Odoo.
+  como en 05.
+  Orden Business (IsBusinessOrder, o con CFDI de Amazon) cuya factura en Odoo
+  es la nuestra a publico general -> ON_HOLD FACTURA_NO_ES_DE_AMAZON, sin NC:
+  es facturacion duplicada y se corrige en el flujo de facturacion (correo de
+  Jero, 25-nov-2026). Cuando la factura de Amazon quede vinculada, la
+  siguiente corrida la reclasifica como B2B.
 """
 
 import os
@@ -85,10 +100,16 @@ if TBL_BILLING_NC not in ('finance.mkp_billing_staging', 'finance.mkp_billing_pr
 
 DRY_RUN = os.getenv('AMZ_REFUNDS_DRY_RUN', 'false').lower().strip() in ('1', 'true', 'si')
 
-REEVALUABLES = ('DETECTED', 'NO_INVOICE', 'NO_SO', 'WAITING_B2B_CFDI')
+REEVALUABLES = ('DETECTED', 'NO_INVOICE', 'NO_SO', 'WAITING_B2B_CFDI', 'ON_HOLD')
+
+# Sin NC por ahora: Finanzas confirma el motivo de cada uno con Amazon y
+# Customer Service (correo de Jero, 11-nov-2026). Vaciar la variable los libera.
+TIPOS_RETENIDOS = [t.strip() for t in os.getenv(
+    'AMZ_NC_TIPOS_RETENIDOS',
+    'ChargebackRefund,GuaranteeClaimRefund,DisbursementOnlyRefund').split(',') if t.strip()]
 FACTURADAS = ('ODOO_INVOICED', 'ODOO_B2B_LINKED', 'ALREADY_ODOO_INVOICED')
 
-# Reembolso >= 99 % de la pieza = pieza completa (Playbook: tolerancia 1 %).
+# Unidades enteras con 1 % de tolerancia (Playbook de Ingresos 5.3).
 TOLERANCIA_PIEZA = 0.01
 # La venta de una pieza devuelta puede ser de meses atras (hay devoluciones
 # de octubre sobre ventas de diciembre).
@@ -132,7 +153,11 @@ def cargar_contexto(db_conn, refunds):
     piezas = {r['pieza'] for r in refunds}
 
     billing = {b['mkp_order_id']: b for b in leer_en_lotes(db_conn, f"""
-        SELECT mkp_order_id, status, odoo_so_name, cfdi_uuid FROM {TBL_BILLING_NC}
+        SELECT mkp_order_id, status, odoo_so_name, cfdi_uuid,
+               JSON_EXTRACT(raw_json, '$.amazon.is_business_order') = 1 AS es_business,
+               JSON_EXTRACT(raw_json, '$.importes.cfdi_total') AS total_transacciones,
+               JSON_EXTRACT(raw_json, '$.amazon.order_total_cliente') AS total_cliente
+        FROM {TBL_BILLING_NC}
         WHERE marketplace = '{MARKETPLACE}' AND mkp_order_id IN ({{marcas}})""", ordenes)}
 
     candidatas = {}
@@ -173,9 +198,10 @@ def cargar_contexto(db_conn, refunds):
         WHERE marketplace = %s AND cfdi_uuid IS NOT NULL
           AND status NOT IN {REEVALUABLES}""", (MARKETPLACE,))}
 
-    # Importe de la pieza vendida, con la formula de 01. La master da la
-    # transaccion de la pieza (tiene indice por fecha); el detalle sale de
-    # amz_transaction_items, que si trae our_price_discount.
+    # Producto de la pieza vendida (sin envio), con la formula de 01, y sus
+    # unidades. La master da la transaccion de la pieza (tiene indice por
+    # fecha); el detalle sale de amz_transaction_items, que si trae
+    # our_price_discount.
     desde = min(r['fecha'] for r in refunds) - timedelta(days=VENTA_LOOKBACK_DAYS)
     tx_venta = {}
     for v in leer_en_lotes(db_conn, """
@@ -185,19 +211,21 @@ def cargar_contexto(db_conn, refunds):
               AND shipment_id IN ({marcas})""", piezas, extra=(desde,)):
         if v['shipment_id'] not in tx_venta or v['posted_date'] > tx_venta[v['shipment_id']][1]:
             tx_venta[v['shipment_id']] = (v['transaction_id'], v['posted_date'])
-    total_tx = {t['transaction_id']: a_float(t['total']) for t in leer_en_lotes(db_conn, """
-        SELECT transaction_id,
-               SUM(IFNULL(product_charges,0) + IFNULL(shipping,0) + IFNULL(shipping_discount,0)
-                 + IFNULL(our_price_discount,0) + IFNULL(our_price_tax,0) + IFNULL(shipping_tax,0)
-                 + IFNULL(shipping_tax_discount,0) + IFNULL(our_price_tax_disc,0)) AS total
+    total_tx = {t['transaction_id']: (a_float(t['total']), int(t['unidades'] or 0))
+                for t in leer_en_lotes(db_conn, """
+        SELECT transaction_id, SUM(IFNULL(quantity_shipped,0)) AS unidades,
+               SUM(IFNULL(product_charges,0) + IFNULL(our_price_discount,0)
+                 + IFNULL(our_price_tax,0) + IFNULL(our_price_tax_disc,0)) AS total
         FROM somos_reyes.amz_transaction_items
         WHERE transaction_id IN ({marcas}) GROUP BY transaction_id""",
         {t[0] for t in tx_venta.values()})}
     venta_pieza = {pieza: total_tx.get(t[0]) for pieza, t in tx_venta.items()}
 
-    # Lo devuelto por pieza, sumando todas sus devoluciones (ya clasificadas o no).
+    # Producto devuelto por pieza, sumando todas sus devoluciones (clasificadas o no).
     devuelto = {d['pieza']: a_float(d['total']) for d in leer_en_lotes(db_conn, f"""
-        SELECT ml_claim_id AS pieza, SUM(refund_amount) AS total FROM {TBL_REFUNDS}
+        SELECT ml_claim_id AS pieza,
+               SUM(CAST(JSON_EXTRACT(raw_json, '$.importes.producto') AS DECIMAL(14,2))) AS total
+        FROM {TBL_REFUNDS}
         WHERE marketplace = '{MARKETPLACE}' AND ml_transaction_type <> 'DisbursementOnlyRefund'
           AND ml_claim_id IN ({{marcas}}) GROUP BY ml_claim_id""", piezas)}
 
@@ -214,18 +242,26 @@ def clasificar(r, ctx):
     orden, total = r['mkp_order_id'], a_float(r['refund_amount'])
     c = {'status': 'CLASSIFIED', 'tipo': None, 'alcance': None, 'salida': None,
          'retorno': None, 'motivo': '', 'venta_pieza': None, 'so': None,
-         'canal': 'B2C', 'egreso': None, 'uuid_factura': None, 'billing': None}
+         'canal': 'B2C', 'egreso': None, 'uuid_factura': None, 'billing': None,
+         'solo_envio': False}
 
     def salir(status, motivo):
         c['status'], c['motivo'] = status, (c['motivo'] + ' | ' + motivo).strip(' |')
         return c
 
     if not r['cuadra']:
-        return salir('MANUAL_REVIEW', 'el importe no reproduce lo descontado en el settlement')
+        return salir('MANUAL_REVIEW', 'DIFERENCIA_SIN_EXPLICACION: el importe no reproduce '
+                                      'lo descontado en el settlement')
+    if r['tipo'] in TIPOS_RETENIDOS:
+        return salir('ON_HOLD', f"EN_ESPERA_MOTIVO: {r['tipo']}; Finanzas confirma el motivo "
+                                f"con Amazon y Customer Service")
+    if r['producto'] is None:
+        return salir('DETECTED', 'sin desglose producto/envio: falta releerla con 04')
+    producto, envio = a_float(r['producto']), a_float(r['envio'])
 
     so = ctx['so'].get(orden)
     if not so:
-        return salir('NO_SO', 'orden sin SO en Odoo')
+        return salir('NO_SO', 'SIN_SO: orden sin SO en Odoo')
     c['so'] = so['name']
 
     # --- Tipo A / B / C -------------------------------------------------------
@@ -233,18 +269,24 @@ def clasificar(r, ctx):
     es_odoo18 = so['name'].startswith(('SO10', 'S0'))
     c['salida'] = mov['salida'] if es_odoo18 else bool(so['effective_date'])
     c['retorno'] = mov['retorno']
-    venta = ctx['venta_pieza'].get(r['pieza'])
+    venta, unidades = ctx['venta_pieza'].get(r['pieza']) or (None, 0)
     c['venta_pieza'] = venta
 
     if r['tipo'] == 'DisbursementOnlyRefund':
         c['tipo'], c['alcance'], c['motivo'] = 'C', 'PARTIAL', 'DisbursementOnlyRefund'
+    elif producto <= 0.01 and envio > 0:
+        c['tipo'], c['alcance'], c['solo_envio'] = 'B', 'PARTIAL', True
+        c['motivo'] = f"SOLO_ENVIO: reembolso de envio ({envio:,.2f}), sin costo"
     else:
-        if venta and ctx['devuelto'].get(r['pieza'], total) > venta * (1 + TOLERANCIA_PIEZA):
+        if venta and ctx['devuelto'].get(r['pieza'], producto) > venta * (1 + TOLERANCIA_PIEZA):
             return salir('MANUAL_REVIEW',
-                         f"lo devuelto de la pieza ({ctx['devuelto'][r['pieza']]:,.2f}) "
-                         f"supera su venta ({venta:,.2f})")
-        completa = bool(venta) and total >= venta * (1 - TOLERANCIA_PIEZA)
-        c['alcance'] = 'TOTAL' if completa else 'PARTIAL'
+                         f"DIFERENCIA_SIN_EXPLICACION: el producto devuelto de la pieza "
+                         f"({ctx['devuelto'][r['pieza']]:,.2f}) supera su venta ({venta:,.2f})")
+        # Unidades enteras: 1 x precio de la unidad, 2 x ..., con 1 % de tolerancia.
+        unidad = venta / unidades if venta and unidades else venta
+        n = round(producto / unidad) if unidad else 0
+        completa = n >= 1 and abs(producto - n * unidad) <= n * unidad * TOLERANCIA_PIEZA
+        c['alcance'] = 'TOTAL' if completa and n >= (unidades or 1) else 'PARTIAL'
         if not c['salida']:
             c['tipo'] = 'A'
             c['motivo'] = f"SO {so['state']} sin salida de almacen"
@@ -253,39 +295,53 @@ def clasificar(r, ctx):
             # sigue retenida. Se queda en DETECTED y la siguiente corrida la toma.
             return salir('DETECTED', 'con salida; la venta de la pieza aun no esta liberada')
         elif completa:
-            c['tipo'], c['motivo'] = 'B', 'con salida, pieza completa'
+            c['tipo'], c['motivo'] = 'B', f"con salida, {n} unidad(es) completa(s)"
         else:
             c['tipo'] = 'C'
-            c['motivo'] = f"con salida, reembolso parcial ({total:,.2f} de {venta:,.2f})"
+            c['motivo'] = (f"con salida, el producto reembolsado ({producto:,.2f}) no son "
+                           f"unidades enteras de {unidad:,.2f}")
 
     # --- Factura y canal ------------------------------------------------------
     b = ctx['billing'].get(orden)
     c['billing'] = b['status'] if b else None
     if not b or b['status'] not in FACTURADAS:
-        return salir('NO_INVOICE', f"venta sin factura nuestra ({c['billing'] or 'sin fila en facturacion'})")
+        return salir('NO_INVOICE', f"SIN_FACTURA: venta sin factura nuestra "
+                                   f"({c['billing'] or 'sin fila en facturacion'})")
     c['uuid_factura'] = b['cfdi_uuid']
 
+    # Orden Business con factura nuestra a publico general: la NC no se emite;
+    # se corrige en facturacion (cancelar la nuestra, vincular la de Amazon).
     docs = ctx['cfdis'].get(orden)
-    if docs and docs['I']:
-        if b['status'] != 'ODOO_B2B_LINKED':
-            return salir('MANUAL_REVIEW', 'Amazon emitio CFDI de la venta pero la factura '
-                                          'en Odoo es a publico general (doble CFDI)')
+    es_business = bool(b['es_business']) or bool(docs and docs['I'])
+    if es_business and b['status'] != 'ODOO_B2B_LINKED':
+        return salir('ON_HOLD', 'FACTURA_NO_ES_DE_AMAZON: orden Business con factura nuestra a '
+                                'publico general (facturacion duplicada); se corrige en '
+                                'el flujo de facturacion')
+
+    # Promocion pagada por Amazon: Amazon liquido mas de lo que pago el cliente
+    # (mismo criterio que 01). El reembolso trae esa parte y la factura no.
+    promo = a_float(b['total_transacciones']) - a_float(b['total_cliente'])
+    if b['total_transacciones'] is not None and b['total_cliente'] is not None and promo > 0.01:
+        return salir('ON_HOLD', f"PROMO_AMAZON_EN_ESPERA: promocion de Amazon por {promo:,.2f} "
+                                f"en la orden; la NC espera al registro de cobros")
+
+    if es_business:
         c['canal'] = 'B2B'
-        for e in docs['E']:
+        for e in (docs or {}).get('E', []):
             if e['uuid'] not in ctx['egresos_usados'] and abs(a_float(e['total']) - total) <= 0.01:
                 ctx['egresos_usados'].add(e['uuid'])
                 c['egreso'] = {'uuid': e['uuid'], 'fecha': str(e['date'])[:19]}
                 break
         if not c['egreso']:
-            return salir('WAITING_B2B_CFDI', 'falta el CFDI de egreso de Amazon')
+            return salir('WAITING_B2B_CFDI', 'ESPERA_NCAB: falta el CFDI de egreso de Amazon')
     return c
 
 
 def guardar(db_conn, r, c):
     """Solo actualiza si la fila sigue en un estado reevaluable: si 07 ya la
     tomo, la clasificacion no se toca."""
-    detalle = {k: c[k] for k in ('canal', 'billing', 'venta_pieza', 'egreso')}
-    detalle.update({'reglas': 'supuestos 9-nov-2026, sin confirmar por Finanzas',
+    detalle = {k: c[k] for k in ('canal', 'billing', 'venta_pieza', 'egreso', 'solo_envio')}
+    detalle.update({'reglas': 'flujo de devoluciones v4 (borrador 11-nov-2026)',
                     'clasificado_en': datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
     egreso = c['egreso'] or {}
     cursor = db_conn.cursor()
@@ -295,7 +351,7 @@ def guardar(db_conn, r, c):
             has_physical_return = %s, classification_reason = %s, original_amount = %s,
             odoo_so_name = %s, cfdi_uuid = %s, cfdi_date = %s, cfdi_uuid_related = %s,
             raw_json = JSON_SET(raw_json, '$.clasificacion', CAST(%s AS JSON)),
-            status = %s
+            status = %s, error_log = NULL
         WHERE id = %s AND status IN {REEVALUABLES}
     """, (c['tipo'], c['alcance'], c['salida'], c['retorno'], c['motivo'][:255],
           c['venta_pieza'], c['so'], egreso.get('uuid'), egreso.get('fecha'),
@@ -309,7 +365,9 @@ def run():
     refunds = leer(db_conn, f"""
         SELECT id, mkp_order_id, ml_claim_id AS pieza, ml_transaction_type AS tipo,
                refund_amount, ml_money_taken_date AS fecha, status,
-               JSON_EXTRACT(raw_json, '$.importes.cuadra') = true AS cuadra
+               JSON_EXTRACT(raw_json, '$.importes.cuadra') = true AS cuadra,
+               JSON_EXTRACT(raw_json, '$.importes.producto') AS producto,
+               JSON_EXTRACT(raw_json, '$.importes.envio') AS envio
         FROM {TBL_REFUNDS}
         WHERE marketplace = %s AND status IN {REEVALUABLES}
         ORDER BY ml_money_taken_date""", (MARKETPLACE,))
