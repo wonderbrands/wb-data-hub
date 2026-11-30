@@ -17,10 +17,14 @@ Scripts para correr **en la EC2** (`~/kestra-ops/`). Viven aqui solo para versio
 4. El *Unlock* hizo que el trigger **repitiera todos los slots perdidos** desde el 25-nov 15:45
    (una ejecucion por cada :00/:15/:30/:45, una tras otra) pese a tener
    `recoverMissedSchedules: NONE` en la config global (`plugins.configurations`). Se detuvo apagando
-   el switch. Por eso `git_sync_flows` lleva ahora `recoverMissedSchedules: NONE` en el propio trigger.
+   el switch.
+5. Mas tarde, con `recoverMissedSchedules: NONE` ya puesto **en el propio flujo**, un nuevo *Unlock*
+   de `git_sync_flows` volvio a repetir los slots perdidos (22:45 y 23:00). Es decir: **esa propiedad
+   no evita la repeticion al hacer Unlock** (si se salta al reiniciar Kestra, ver "Costo del
+   drenado"). Con poco tiempo perdido es inofensivo; con dias, no.
 
 Lecciones: el trigger guarda su estado (`evaluatedAt`, `nextEvaluationDate`, `locked`,
-`executionId`) y lo continua al volver; la config global de recuperacion no es de fiar; y el bloque
+`executionId`) y lo continua al desbloquearlo, sin importar `recoverMissedSchedules`; y el bloque
 `errors` solo avisa de fallos, no de ejecuciones que nunca arrancan.
 
 ## Scripts
@@ -54,8 +58,18 @@ regex por linea (compara contra "nombre imagen") en `~/kestra-ops/ignorar_conten
 variable `IGNORAR_CONTENEDORES`. Si despues de ~5 min siguen contenedores no ignorados, **pregunta**
 (SI = ignorarlos y seguir; otra cosa = abortar con Kestra detenido) en lugar de abortar a ciegas.
 
-**Ejecuciones "vivas" tras el drenado:** es normal que queden en la base los flujos de varias tareas
-que estaban entre tareas; se reanudan al subir. Solo se cierran (`SI`) si son huerfanas.
+**Ejecuciones "vivas" tras el drenado (validado el 30-nov-2026):**
+- Durante el drenado el worker **termina los scripts en curso** (un flujo de scripts, es decir, con
+  `WorkingDirectory`, completa todas sus tareas hijas: guias, ETL), pero el executor ya no cierra la
+  ejecucion: queda `RUNNING` en la base aunque su trabajo ya termino.
+- Las tareas de primer nivel **siguientes no se crean** (en `test_drenado`, `tarea_2` nunca nacio), y
+  las ejecuciones que arrancaron justo en el SIGTERM nunca iniciaron su primera tarea.
+- Contestar `SI` a "Cerrarlas como KILLED?" las marca KILLED (el trabajo ya hecho no se pierde) pero
+  **deja BLOQUEADO el trigger de cada flujo**: despues hay que desbloquearlos (ver "Trigger
+  bloqueado") o esos flujos no vuelven a correr solos.
+- **No validado:** si, contestando que no, Kestra reanuda esas ejecuciones al subir. Probarlo en el
+  proximo reinicio: contestar que no, esperar unos minutos y ver si avanzan; si siguen quietas, son
+  huerfanas y se cierran con el script.
 
 ## Configuracion requerida en el servidor
 
@@ -76,26 +90,25 @@ Sin `terminationGracePeriod`, Docker esperaria 4 h pero Kestra se apagaria solo 
 mataria lo que siga corriendo. Verificar: `docker inspect kestra --format '{{.HostConfig.StopTimeout}}'`
 debe dar `14400` (solo cubre la parte de Docker; la de Kestra se valida con la prueba).
 
-## Prueba de sandbox (obligatoria antes de usar con facturacion)
+## Prueba de sandbox
 
-**Ya validado el 30-nov-2026** (primer reinicio, con la config vieja de 5 min): el scheduler se
-detiene con SIGTERM (no arranco nada durante la espera), Kestra espero sus 5 min (305 s) y al volver
-registro de nuevo los triggers sin repetir slots viejos. **Pendiente de validar:** que con
-`terminationGracePeriod: 4h` cargado Kestra espere mas de 5 min y que una ejecucion con tarea de
->5 min termine bien y su siguiente tarea corra tras el reinicio.
+**Validado el 30-nov-2026:**
+- El scheduler se detiene con SIGTERM: no arranco ninguna ejecucion durante la espera.
+- Con `terminationGracePeriod: 4h` Kestra **espero mas de 5 min**: `master_txns_live` termino a los 10
+  min y `coffee_etl_live` a los 15 min del SIGTERM, y `test_drenado` (`sleep 420`) completo su
+  `tarea_1` en 7 min 1 s.
+- Al volver, los crons perdidos se saltan y los triggers se registran de nuevo sin repetir slots.
 
-La tarea debe durar **mas de 5 min** para detectar un `terminationGracePeriod` mal cargado.
+**Sin validar:** que una ejecucion entre tareas (como `test_drenado` antes de `tarea_2`) se reanude al
+subir Kestra. En la prueba se cerro con `SI`, asi que no se pudo observar. Para probarlo: lanzar
+`test_drenado`, correr `safe_restart_kestra.sh`, contestar que **no** a "Cerrarlas como KILLED?" y,
+con Kestra arriba, esperar unos minutos y ver si `tarea_2` corre y la ejecucion termina en SUCCESS.
+Al terminar, borrar los flujos de sandbox.
 
-1. En `wonderbrands.sandbox` deben existir `test_drenado` (tarea 1 `sleep 420` en Docker y tarea 2
-   `echo tarea_2_corrio`) y `test_drenado_cron` (Log cada 2 min).
-2. Ejecutar `test_drenado` (Execute) y, dentro de `tmux`, `safe_restart_kestra.sh`; escribir `SI`.
-3. Durante la espera, en otra sesion SSH (la UI cae), ver que `test_drenado_cron` no arranque
-   ejecuciones nuevas: `SELECT value#>>'{state,startDate}', value#>>'{state,current}' FROM executions
-   WHERE value->>'flowId'='test_drenado_cron' ORDER BY 1 DESC LIMIT 15;` (via `docker compose exec -T
-   postgres psql -U kestra -d kestra -c ...`).
-4. Esperado: el script espera ~7 min (no 5); `test_drenado` termina en SUCCESS con duracion >= 7 min
-   y `tarea_2` corre; el cron no tiene ticks entre el `SI` y el reinicio.
-5. Si algo falla, no usar el script con flujos de Odoo. Al terminar, borrar los flujos de sandbox.
+Para ver desde otra sesion SSH (la UI cae durante la espera) que el cron no arranca nada:
+`docker compose exec -T postgres psql -U kestra -d kestra -c "SELECT value#>>'{state,startDate}',
+value#>>'{state,current}' FROM executions WHERE value->>'flowId'='test_drenado_cron' ORDER BY 1 DESC
+LIMIT 15;"`
 
 ## Trigger bloqueado
 
@@ -109,8 +122,10 @@ o en la UI: Administracion > Triggers. Un trigger bloqueado cuya ejecucion ya te
 deja a su flujo sin correr.
 
 Arreglar: fila del trigger > Actions > **Delete** (borra solo el estado del trigger, no el flujo).
-*Unlock* libera el lock pero conserva `nextEvaluationDate` y repite los slots perdidos si el trigger
-no tiene `recoverMissedSchedules: NONE`.
+*Unlock* libera el lock pero conserva `nextEvaluationDate` y **repite los slots perdidos aunque el
+flujo tenga `recoverMissedSchedules: NONE`** (30-nov: `git_sync_flows` repitio 22:45 y 23:00;
+`test_drenado_cron`, ~20 ticks). Con poco tiempo perdido es inofensivo; con dias de atraso no: en ese
+caso apagar el switch del trigger apenas empiece, o preferir Delete + reinicio.
 
 **OJO (observado el 30-nov-2026): tras Delete el scheduler NO recrea el estado por si solo.** El
 flujo queda sin trigger y no corre (solo a mano) hasta que Kestra lo registre de nuevo. **Confirmado:
