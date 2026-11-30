@@ -91,10 +91,16 @@ Detectar (lectura, desde el navegador logueado en Kestra):
 o en la UI: Administracion > Triggers. Un trigger bloqueado cuya ejecucion ya termino (o no existe)
 deja a su flujo sin correr.
 
-Arreglar: fila del trigger > Actions > **Delete** (borra solo el estado del trigger, no el flujo; el
-scheduler lo recrea desde "ahora", como a un trigger nuevo). *Unlock* libera el lock pero conserva
-`nextEvaluationDate` y repite los slots perdidos si el trigger no tiene `recoverMissedSchedules: NONE`.
-Verificar despues que `nextEvaluationDate` sea futuro y que no arranquen ejecuciones con fechas viejas.
+Arreglar: fila del trigger > Actions > **Delete** (borra solo el estado del trigger, no el flujo).
+*Unlock* libera el lock pero conserva `nextEvaluationDate` y repite los slots perdidos si el trigger
+no tiene `recoverMissedSchedules: NONE`.
+
+**OJO (observado el 30-nov-2026): tras Delete el scheduler NO recrea el estado por si solo.** El
+flujo queda sin trigger y no corre (solo a mano) hasta que Kestra lo registre de nuevo, lo que ocurre
+al **reiniciar Kestra** (safe_restart_kestra.sh) o al **actualizar el flujo** (un cambio en `main` y un
+sync que lo modifique). Despues de cualquiera de las dos, verificar que
+`/api/v1/triggers/search?filters%5BflowId%5D%5BEQUALS%5D=<flujo>` devuelva el trigger con
+`nextEvaluationDate` futuro y que no arranquen ejecuciones con fechas viejas.
 
 ## Vigilante (`watchdog_ejecuciones_atoradas`)
 
