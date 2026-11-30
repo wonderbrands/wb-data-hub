@@ -1,0 +1,65 @@
+id: watchdog_ejecuciones_atoradas
+namespace: wonderbrands.system
+description: |
+  Vigilante de ejecuciones atoradas. Avisa por Slack si hay ejecuciones vivas (CREATED/RUNNING/KILLING)
+  que llevan demasiado tiempo:
+    - git_sync_flows con mas de 2 h (normal ~1 min; el maximo visto fue 101 min por cola de workers).
+    - cualquier flujo con mas de 6 h (el maximo legitimo visto fue 168 min, ml_payments_flow).
+
+  Por que existe: el bloque `errors` solo se activa cuando una ejecucion FALLA. Una ejecucion huerfana
+  (tarea SUBMITTED que ningun worker tomo, p. ej. tras reiniciar Kestra) nunca falla: se queda viva,
+  ocupa el slot de `concurrency` y las corridas siguientes se cancelan en silencio. Asi pasaron 5 dias
+  (25-nov al 30-nov-2026) sin que git_sync_flows aplicara main.
+
+  Que hacer cuando avise: ~/kestra-ops/safe_restart_kestra.sh <ID> (ver docker/kestra-ops/README.md).
+
+  APAGADO (trigger disabled) hasta: (1) crear los secrets KESTRA_API_USER / KESTRA_API_PASS en el .env
+  del servidor y (2) validar con curl que el filtro endDate de la API filtra por fecha de INICIO
+  (ver docker/kestra-ops/README.md). Si el filtro no se comporta asi, este flujo no avisaria nunca.
+
+variables:
+  api: "http://localhost:8080/api/v1"
+
+tasks:
+  - id: sync_atorado
+    type: io.kestra.plugin.core.http.Request
+    uri: "{{ vars.api }}/executions/search?namespace=wonderbrands.system&flowId=git_sync_flows&state=RUNNING&state=KILLING&state=CREATED&endDate={{ now() | dateAdd(-2, 'HOURS') | urlencode }}&size=10"
+    method: GET
+    headers:
+      Authorization: "Basic {{ (secret('KESTRA_API_USER') ~ ':' ~ secret('KESTRA_API_PASS')) | base64encode }}"
+    timeout: PT2M
+
+  - id: ejecuciones_atoradas
+    type: io.kestra.plugin.core.http.Request
+    uri: "{{ vars.api }}/executions/search?state=RUNNING&state=KILLING&state=CREATED&endDate={{ now() | dateAdd(-6, 'HOURS') | urlencode }}&size=20"
+    method: GET
+    headers:
+      Authorization: "Basic {{ (secret('KESTRA_API_USER') ~ ':' ~ secret('KESTRA_API_PASS')) | base64encode }}"
+    timeout: PT2M
+
+  - id: hay_atoradas
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.sync_atorado.body.total > 0 or outputs.ejecuciones_atoradas.body.total > 0 }}"
+    then:
+      - id: slack_atoradas
+        type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+        url: "{{ secret('SLACK_WEBHOOK') }}"
+        payload: |
+          {
+            "text": "🚨 *Ejecuciones atoradas en Kestra* 🚨\n*git_sync_flows > 2 h:* {{ outputs.sync_atorado.body.total }} {% for e in outputs.sync_atorado.body.results %}[{{ e.id }} {{ e.state.current }}] {% endfor %}\n*Otras > 6 h:* {{ outputs.ejecuciones_atoradas.body.total }} {% for e in outputs.ejecuciones_atoradas.body.results %}[{{ e.flowId }} {{ e.id }} {{ e.state.current }}] {% endfor %}\nNo mates ejecuciones de facturacion/cobros a mano. Usar ~/kestra-ops/safe_restart_kestra.sh <ID> (docker/kestra-ops/README.md)."
+          }
+
+triggers:
+  - id: cada_30_min
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/30 * * * *"
+    disabled: true
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "⚠️ *Fallo el vigilante de ejecuciones atoradas* ⚠️\n*Flujo:* {{ flow.id }}\n*ID de ejecucion:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\nRevisar secrets KESTRA_API_USER / KESTRA_API_PASS y la URL de la API."
+      }
