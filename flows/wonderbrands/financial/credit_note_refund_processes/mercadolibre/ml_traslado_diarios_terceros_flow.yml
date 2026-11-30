@@ -123,10 +123,10 @@ tasks:
 
 triggers:
   # Al terminar la cadena de medianoche (ml_billing -> ml_payments -> ml_credit_notes). La guardia del
-  # comando ignora las demás (06:00, 12:00, 18:00, 23:00). APAGADO hasta el VoBo del lote chico (Paso 2).
+  # comando ignora las demás (06:00, 12:00, 18:00, 23:00). ENCENDIDO el 30-nov tras el lote chico en
+  # producción (25 documentos OK, costo idéntico, diferencia 0.00). Apagar al terminar oct–nov.
   - id: after_midnight_ml_chain
     type: io.kestra.plugin.core.trigger.Flow
-    disabled: true
     states:
       - SUCCESS
       - WARNING
