@@ -81,6 +81,9 @@ SERIE_JOURNAL = {"MELI": ("out_invoice", "MELI"), "MELINC": ("out_refund", "MLNC
 # SERIES="MELI,MELINC" limita la corrida a esas series (la nocturna de Kestra deja fuera Oficiales, cuya cadena
 # de facturación y cobros corre a las 03:00). Vacío = todas.
 ALL_SERIE_JOURNAL = dict(SERIE_JOURNAL)
+# Reapertura de periodos: con CANDADO_EXCEPCION=true se respetan las excepciones al candado vigentes en Odoo
+# (account.lock_exception, para todos o para este usuario). Apagado por defecto: Kestra sigue con el candado general.
+CANDADO_EXCEPCION = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
 SERIES = [x.strip().upper() for x in os.getenv("SERIES", "").split(",") if x.strip()]
 if SERIES:
     SERIE_JOURNAL = {k: v for k, v in SERIE_JOURNAL.items() if k in SERIES}
@@ -247,8 +250,29 @@ def lock_date(journal_ids):
     """Fecha de candado más alta de la(s) compañía(s) de los diarios de origen."""
     companies = {j["company_id"][0] for j in odoo("account.journal", "read", journal_ids, fields=["company_id"])}
     fields = ["fiscalyear_lock_date", "tax_lock_date", "sale_lock_date", "hard_lock_date"]
-    dates = [str(c[k]) for c in odoo("res.company", "read", list(companies), fields=fields) for k in fields if c.get(k)]
+    dates = []
+    for c in odoo("res.company", "read", list(companies), fields=["id"] + fields):
+        for k in fields:
+            d = str(c[k]) if c.get(k) else ""
+            if d and CANDADO_EXCEPCION and k != "hard_lock_date":
+                d = lock_exception(c["id"], k, d)
+            if d:
+                dates.append(d)
     return max(dates) if dates else ""
+
+
+def lock_exception(company_id, field, current):
+    """Candado efectivo de un campo con las excepciones vigentes (todos los usuarios o este)."""
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    exc = odoo("account.lock_exception", "search_read",
+               [("company_id", "=", company_id), ("lock_date_field", "=", field), "|", ("user_id", "=", False),
+                ("user_id", "=", UID), "|", ("end_datetime", "=", False), ("end_datetime", ">", now)],
+               fields=["lock_date", "end_datetime"])
+    dates = [str(e["lock_date"]) for e in exc if e.get("lock_date")]
+    if dates and min(dates) < current:
+        log.info(f"Excepción al candado en {field}: {current} -> {min(dates)} (vence {max(str(e['end_datetime']) for e in exc)} UTC)")
+        return min(dates)
+    return current
 
 
 def candidates(source):

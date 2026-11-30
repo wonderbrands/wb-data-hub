@@ -4,6 +4,7 @@ import os
 import logging
 import sys
 from collections import Counter
+from datetime import datetime
 from ml_stores import get_store_config
 
 # ── Logging setup ──────────────────────────────────────────────
@@ -47,6 +48,9 @@ SETTLED_TOLERANCE        = 0.0101
 # Antes de crear se busca si el pago ya existe en Odoo: un 502 no dice si Odoo hizo commit.
 RETRY_ERRORS             = os.getenv("RETRY_ERRORS", "true").strip().lower() == "true"
 # Corrida dirigida: solo estos payment_id (separados por coma). Vacío = todos los pendientes.
+# Reapertura de periodos: con CANDADO_EXCEPCION=true se respetan las excepciones al candado vigentes en Odoo
+# (account.lock_exception, para todos o para este usuario). Apagado por defecto: Kestra sigue con el candado general.
+CANDADO_EXCEPCION        = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
 ONLY_PAYMENT_IDS         = [p.strip() for p in os.getenv("ONLY_PAYMENT_IDS", "").split(",") if p.strip()]
 # Corrida en seco: no escribe en Odoo ni en MySQL; deja en el log qué haría con cada pago.
 DRY_RUN                  = os.getenv("DRY_RUN", "false").strip().lower() == "true"
@@ -238,6 +242,20 @@ def load_ml_payments_to_odoo():
                        if f in comp_fields]
         company = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'res.company', 'search_read',
                                     [[]], {'fields': lock_fields, 'limit': 1})[0]
+        if CANDADO_EXCEPCION:
+            now_utc = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+            for f in lock_fields:
+                if f == 'hard_lock_date' or not company.get(f):
+                    continue
+                exc = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.lock_exception', 'search_read',
+                                        [[('company_id', '=', company['id']), ('lock_date_field', '=', f),
+                                          '|', ('user_id', '=', False), ('user_id', '=', uid),
+                                          '|', ('end_datetime', '=', False), ('end_datetime', '>', now_utc)]],
+                                        {'fields': ['lock_date']})
+                dates = [e['lock_date'] for e in exc if e.get('lock_date')]
+                if dates and min(dates) < company[f]:
+                    log.info(f"Excepción al candado en {f}: {company[f]} -> {min(dates)}")
+                    company[f] = min(dates)
         lock_date = max([company[f] for f in lock_fields if company.get(f)] or [''])
     except Exception as e:
         log.error(f"Error de conexión inicial con Odoo: {e}")
