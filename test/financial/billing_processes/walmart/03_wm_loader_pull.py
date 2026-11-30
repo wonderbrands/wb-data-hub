@@ -11,7 +11,11 @@ linea de 3 piezas son 3 facturas, cada una con cantidad 1.
 
 Por cada fila:
   1. Valida el XML: UUID igual al de la fila, emisor nuestro, tipo I, un solo
-     concepto, y total contra el precio por pieza de Walmart (+-$1).
+     concepto, y total contra el precio por pieza de Walmart (+-$1). Si la
+     diferencia es el descuento del CFDI (con IVA), es un descuento de Walmart:
+     con WM_DESCUENTO_WALMART='replicar' (por defecto) se replica el CFDI tal
+     cual y se anota raw_json.descuento_walmart (diferencia contra el cobro);
+     con 'retener' -> WM_DESCUENTO_RETENIDO.
   2. SO: existe, es de Team_Walmart, no esta cancelada; en borrador se
      confirma (Walmart ya vendio).
   3. El UPC del CFDI (NoIdentificacion) es el de la linea ligada; la linea de
@@ -54,7 +58,7 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, notify_sla
                         total_estimado, fijar_cxc, cuadrar_base_con_cfdi,
                         cuadrar_iva_con_cfdi, conciliar_salida, postear_chatter,
                         reset_stuck_processing, claim, update_fila, leer_cfdi_b64,
-                        sku_de_producto, a_float, normalizar_uuid,
+                        sku_de_producto, mismo_sku, a_float, normalizar_uuid,
                         TBL_BILLING, MARKETPLACE, RFC_EMISOR, IDEMPOTENCY_PREFIX,
                         PARTNER_ID_PUBLICO_GENERAL, PAYMENT_METHOD_TRANSFERENCIA,
                         TOLERANCIA_TOTAL, MAX_FACTURAS, ACCOUNT_MERC_NO_ENVIADA,
@@ -62,7 +66,9 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, notify_sla
                         ST_PENDING_WM_LINK, ST_WM_LINKED, ST_DOBLE_CFDI, ST_NO_SO,
                         ST_SO_CANCELADA, ST_SO_OTRO_EQUIPO, ST_TOTAL_DIFF,
                         ST_XML_INVALIDO, ST_ERROR, ST_BORRADOR_AJENO, ST_WM_NO_VIGENTE,
-                        ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR, upc_por_linea)
+                        ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR, upc_por_linea,
+                        ST_DESCUENTO_RETENIDO, DESCUENTO_WALMART, TOLERANCIA_CUADRE_CFDI,
+                        descuento_con_iva)
 import _sat_descarga as sat
 
 
@@ -131,12 +137,18 @@ def resolver_cliente(odoo, cfdi, catalogos, cache):
         return None
 
 
-def elegir_linea_so(lineas, sku, piezas):
+def elegir_linea_so(lineas, sku, piezas, unica_wm=False):
     """Linea de la SO del MISMO SKU con piezas pendientes de facturar. Nunca se
     usa la linea de otro producto: asi se cruzaron SO10339388 (correo de
     Finanzas, C2) en el proceso manual y en la prueba del 19-nov (la linea de su
-    SKU ya la habia facturado otra factura con el UUID equivocado)."""
-    del_sku = [l for l in lineas if sku_de_producto(l.get('product_id')) == (sku or '').upper()]
+    SKU ya la habia facturado otra factura con el UUID equivocado).
+    Respaldo (unica_wm): si Walmart vendio un solo producto en la orden y la SO
+    tiene una sola linea de producto, es esa aunque el codigo no coincida (no
+    hay otro producto con el que cruzarse; el UPC del CFDI ya se valido contra
+    la linea de Walmart)."""
+    del_sku = [l for l in lineas if mismo_sku(sku_de_producto(l.get('product_id')), sku)]
+    if not del_sku and unica_wm and len(lineas) == 1:
+        del_sku = lineas
     pendientes = [l for l in del_sku if l['product_uom_qty'] - l['qty_invoiced'] >= piezas]
     if pendientes:
         return pendientes[0], None
@@ -179,6 +191,15 @@ def revisar_adoptada(odoo, inv_id, cfdi, catalogos):
         problemas.append(f"CxC {cxc[0]['account_id'][1]}")
     if not inv['journal_id'] or inv['journal_id'][0] != catalogos['diario_walmart']:
         problemas.append(f"diario {inv['journal_id'][1] if inv['journal_id'] else '-'}")
+    # Para el estado manda el SAT, no Fenix (INV/2026/171548: Fenix la da en
+    # cancelacion y el SAT cancelada; correo de Finanzas del 29-nov).
+    try:
+        est = sat.consultar_estado(cfdi['emisor_rfc'], cfdi['receptor_rfc'], cfdi['total'], cfdi['uuid'])
+        if est['estado'] == 'Cancelado':
+            problemas.append(f"el CFDI esta CANCELADO en el SAT ({est['estatus_cancelacion']}) y la "
+                             f"factura sigue publicada")
+    except sat.ErrorSAT as e:
+        log.warning(f"{inv['name']}: no se pudo consultar el estado en el SAT ({str(e)[:150]})")
     return inv, problemas
 
 
@@ -214,11 +235,23 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
     piezas = cfdi['conceptos'][0]['cantidad'] or 1
     precio_pieza = a_float(linea_wm.get('price_amount')) / max(int(linea_wm.get('quantity') or 1), 1)
     esperado = round(precio_pieza * piezas, 2)
+    # Descuento de Walmart en el CFDI: Walmart paga el precio completo y su
+    # CFDI al cliente declara menos (correo de Finanzas del 29-nov, 25 casos).
+    desc_walmart = descuento_con_iva(cfdi['descuento']) if cfdi['descuento'] > TOLERANCIA_CUADRE_CFDI else 0.0
     if abs(cfdi['total'] - esperado) > TOLERANCIA_TOTAL:
-        update_fila(db, rid, ST_TOTAL_DIFF,
-                    f"CFDI {cfdi['total']:,.2f} vs Walmart {esperado:,.2f} "
-                    f"({piezas:g} pieza(s) x {precio_pieza:,.2f})")
-        return 'total_diff'
+        if not (desc_walmart and abs(cfdi['total'] + desc_walmart - esperado) <= TOLERANCIA_TOTAL):
+            update_fila(db, rid, ST_TOTAL_DIFF,
+                        f"CFDI {cfdi['total']:,.2f} vs Walmart {esperado:,.2f} "
+                        f"({piezas:g} pieza(s) x {precio_pieza:,.2f})")
+            return 'total_diff'
+        if DESCUENTO_WALMART != 'replicar':
+            update_fila(db, rid, ST_DESCUENTO_RETENIDO,
+                        f"CFDI con descuento de Walmart: {cfdi['total']:,.2f} vs Walmart {esperado:,.2f} "
+                        f"(descuento {desc_walmart:,.2f} con IVA). Espera la decision de Finanzas "
+                        f"(WM_DESCUENTO_WALMART)")
+            return 'descuento_retenido'
+    else:
+        desc_walmart = 0.0   # centavos de redondeo, no es un descuento de Walmart
 
     # --- 2. SO ---
     so = buscar_so(odoo, so_name) if so_name else None
@@ -250,7 +283,8 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
                     f"es del UPC {upc_wm}: el CFDI esta ligado a otra linea")
         return 'linea_revisar'
     lineas = leer_lineas_so(odoo, so)
-    linea_so, aviso_linea = elegir_linea_so(lineas, linea_wm.get('sku'), piezas)
+    unica_wm = len({(l.get('sku') or '').upper() for l in raw.get('lineas', [])}) == 1
+    linea_so, aviso_linea = elegir_linea_so(lineas, linea_wm.get('sku'), piezas, unica_wm)
 
     # --- 5. REVALIDACION FAIL-CLOSED (antes de crear cualquier cosa) ---
     ref = f"{IDEMPOTENCY_PREFIX}{so['name']}:{uuid}"
@@ -437,16 +471,23 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
         f"UUID {uuid} | serie-folio {cfdi['serie'] or ''}-{cfdi['folio'] or ''} | "
         f"receptor {cfdi['receptor_rfc']}",
         f"Mercancias facturadas - no enviadas ({ACCOUNT_MERC_NO_ENVIADA}): {conc['estado']} {conc['detalle']}",
-    ] + ([aviso_linea] if aviso_linea else []))
+    ] + ([aviso_linea] if aviso_linea else [])
+      + ([f"Descuento de Walmart en el CFDI: {desc_walmart:,.2f} con IVA. Walmart vendio en "
+          f"{esperado:,.2f}; la diferencia contra el cobro la trata cobros."] if desc_walmart else []))
 
     dif = round(a_float(inv['amount_total']) - cfdi['total'], 2)
-    update_fila(db, rid, ST_WM_LINKED, aviso_linea, cfdi_uuid=uuid,
+    aviso = '; '.join(x for x in (aviso_linea, f"descuento de Walmart {desc_walmart:,.2f}" if desc_walmart else None) if x)
+    update_fila(db, rid, ST_WM_LINKED, aviso or None, cfdi_uuid=uuid,
                 facturas=[resumen_factura(dict(inv, id=inv_id))],
                 extra_json={'total_odoo': a_float(inv['amount_total']), 'total_cfdi': cfdi['total'],
                             'diferencia': dif, 'ajuste_base': ajuste_base, 'ajuste_iva': ajuste_iva,
-                            'conciliacion_205': conc['estado']})
+                            'conciliacion_205': conc['estado'], 'descuento_walmart': desc_walmart,
+                            'precio_walmart': esperado})
     log.info(f"{etiqueta}: {inv['name']} | Odoo {a_float(inv['amount_total']):,.2f} "
-             f"CFDI {cfdi['total']:,.2f} dif {dif:+.2f}")
+             f"CFDI {cfdi['total']:,.2f} dif {dif:+.2f}"
+             + (f" | descuento de Walmart {desc_walmart:,.2f}" if desc_walmart else ''))
+    if desc_walmart:
+        stats['con_descuento_walmart'] += 1
     return 'creada'
 
 
@@ -488,7 +529,9 @@ def main():
         notify_slack(f"Walmart 03 (pull): creadas={stats['creada']} adoptadas={stats['adoptada']} "
                      f"DOBLE_CFDI={stats['doble_cfdi']} errores={stats['error']} "
                      f"TOTAL_DIFF={stats['total_diff']} no_vigentes={stats['no_vigente']} "
-                     f"linea_a_revisar={stats['linea_revisar']} adoptadas_a_corregir={stats['adoptada_revisar']}")
+                     f"linea_a_revisar={stats['linea_revisar']} adoptadas_a_corregir={stats['adoptada_revisar']} "
+                     f"con_descuento_walmart={stats['con_descuento_walmart']} "
+                     f"descuento_retenido={stats['descuento_retenido']}")
 
 
 if __name__ == '__main__':

@@ -35,6 +35,10 @@ Clasificacion de la ORDEN:
   todas WB        -> una fila: <orden>  PENDING_WB_INVOICE
   si no           -> una fila: <orden> en espera (ORDEN_MIXTA, WM_CFDI_REVISAR...)
   Antes que todo, la SO: NO_SO, SO_DUPLICADA, SO_OTRO_EQUIPO, SO_CANCELADA.
+  Y las cancelaciones de Walmart (wm_order_line, sin CFDI vigente):
+    todas las lineas Cancelled y SO cancelada -> DESCARTADA (nada que hacer)
+    todas las lineas Cancelled y SO viva      -> WM_PEDIDO_CANCELADO (no se factura)
+    algunas lineas Cancelled                  -> WM_CANCELACION_PARCIAL (ajustar la SO)
 
 Las filas en estado final (facturadas, TOTAL_DIFF...) no se tocan. Las que
 siguen abiertas se reescriben en cada corrida; si la orden cambio de
@@ -61,6 +65,7 @@ from _wm_common import (configurar_log, log, banner, get_db_connection, notify_s
                         ST_NO_SO, ST_SO_DUPLICADA, ST_SO_OTRO_EQUIPO, ST_SO_CANCELADA,
                         ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DESCARTADA,
                         ST_MANUAL_SERIE, SKUS_FACTURA_MANUAL, USAR_CRAWLER, PRE_RECIBIDO,
+                        ST_WM_CANCELADO, ST_WM_CANCELADO_PARCIAL,
                         precfdi_por_linea, cfdis_ligados_por_linea,
                         inicio_de_mes, a_float, a_json, normalizar_uuid, lotes,
                         llenar_xml_desde_repositorio)
@@ -122,6 +127,22 @@ def leer_fenix(cur, pedidos):
             r['origen'] = 'crawler'
             por_linea[r['iderp']].append(r)
     return por_linea
+
+
+def leer_estados_walmart(cur, pedidos):
+    """{pedido: {iderp: status}} de wm_order_line (API de Walmart). FTM no
+    actualiza el estado (no tiene ni un Cancelled; correo de Finanzas del
+    29-nov, C4): las cancelaciones solo se ven aqui."""
+    estados = defaultdict(dict)
+    for chunk in lotes(pedidos, 500):
+        cur.execute(f"""
+            SELECT customer_order_id, so_prime_line_sub_line_no AS iderp, status
+            FROM somos_reyes.wm_order_line
+            WHERE customer_order_id IN ({','.join(['%s'] * len(chunk))})
+        """, tuple(chunk))
+        for r in cur.fetchall():
+            estados[r['customer_order_id']][r['iderp']] = r['status']
+    return estados
 
 
 def leer_sos(cur, pedidos, so_names):
@@ -212,8 +233,9 @@ def linea_para_json(l):
                               'order_status', 'order_date', 'purchase_order_id')}
 
 
-def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre):
-    """Lista de filas (dict) que la tabla de control debe tener para la orden."""
+def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estados=None):
+    """Lista de filas (dict) que la tabla de control debe tener para la orden.
+    estados = {iderp: status de wm_order_line} de la orden."""
     so, espera = resolver_so(pedido, lineas, por_ref, por_nombre)
     so_name = so['name'] if so else None
     total = round(sum(a_float(l['price_amount']) for l in lineas), 2)
@@ -232,6 +254,25 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre):
                                  fenix={l['iderp']: fenix.get(l['iderp'], []) for l in lineas},
                                  peticiones_fenix={l['iderp']: sorted(peticiones.get(l['iderp'], set()))
                                                    for l in lineas})}
+
+    # Cancelaciones de Walmart (solo si no hay CFDI vigente de Walmart: si lo
+    # hay, la orden sigue su camino y el CFDI manda).
+    estados = estados or {}
+    canceladas = [l['iderp'] for l in lineas if estados.get(l['iderp']) == 'Cancelled']
+    con_cfdi = any(f.get('estado_cfdi') == ESTADO_VIGENTE for l in lineas for f in fenix.get(l['iderp'], []))
+    if canceladas and not con_cfdi:
+        if len(canceladas) == len(lineas):
+            if espera == ST_SO_CANCELADA:
+                return [fila_orden(ST_DESCARTADA, 'Walmart cancelo el pedido y la SO esta cancelada: '
+                                                  'no se factura', tipo='ESPERA')]
+            if not espera:
+                return [fila_orden(ST_WM_CANCELADO, f"Walmart cancelo el pedido (wm_order_line) y la SO "
+                                                    f"{so_name} sigue viva: cancelar la SO; no se factura",
+                                   tipo='ESPERA')]
+        elif not espera:
+            return [fila_orden(ST_WM_CANCELADO_PARCIAL, f"Walmart cancelo {len(canceladas)} de {len(lineas)} "
+                                                        f"lineas ({', '.join(canceladas)}): ajustar la SO "
+                                                        f"{so_name} antes de facturar", tipo='ESPERA')]
 
     if espera:
         return [fila_orden(espera, f"SO: {espera}", tipo='ESPERA')]
@@ -328,6 +369,7 @@ def main():
     peticiones = precfdi_por_linea(cur)
     so_names = sorted({l['so'] for v in ordenes.values() for l in v if l['so']})
     por_ref, por_nombre = leer_sos(cur, pedidos, so_names)
+    estados = leer_estados_walmart(cur, pedidos)
     existentes = leer_filas_existentes(cur)
     origenes = Counter(f.get('origen') for v in fenix.values() for f in v)
     log.info(f"CFDI de Walmart por linea: {dict(origenes)} (crawler {'SI' if USAR_CRAWLER else 'NO'}) | "
@@ -340,7 +382,8 @@ def main():
 
     deseadas = []
     for pedido in pedidos:
-        deseadas.extend(filas_deseadas(pedido, ordenes[pedido], fenix, peticiones, por_ref, por_nombre))
+        deseadas.extend(filas_deseadas(pedido, ordenes[pedido], fenix, peticiones, por_ref, por_nombre,
+                                       estados.get(pedido)))
 
     # Filas abiertas de estas ordenes que ya no corresponden.
     claves = {f['mkp_order_id'] for f in deseadas}
@@ -387,7 +430,7 @@ def main():
     log.info(f"Escritas {len(deseadas)} fila(s); {len(descartar)} descartada(s); "
              f"{con_xml} CFDI de Walmart tomaron su XML del repositorio.")
 
-    normales = (ST_PENDING_WB, ST_PENDING_WM_UUID, ST_PENDING_WM_XML, ST_PENDING_WM_LINK)
+    normales = (ST_PENDING_WB, ST_PENDING_WM_UUID, ST_PENDING_WM_XML, ST_PENDING_WM_LINK, ST_DESCARTADA)
     espera = sum(n for s, n in resumen.items() if s not in normales)
     if espera:
         notify_slack(f"Walmart miner: {espera} orden(es) en espera de revision "

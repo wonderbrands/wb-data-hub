@@ -35,7 +35,10 @@ Toma las filas PENDING_WB_INVOICE. Candados, en orden:
   E. REVALIDACION FAIL-CLOSED justo antes del create: cualquier factura viva
      de la SO (1a1, proceso manual, global, CFDI de Walmart) -> no se crea
      (ALREADY_ODOO_INVOICED). Si la consulta falla, no se crea.
-  F. TOTAL: lo que Odoo va a facturar contra lo que vendio Walmart (+-$1).
+  F. TOTAL: lo que Odoo va a facturar contra lo que vendio Walmart (+-$1). Si
+     no cuadra porque a la SO le falta un SKU que Walmart vendio ->
+     SO_INCOMPLETA (no se factura incompleta; se reevalua al agregar la linea).
+     Si no, TOTAL_DIFF.
 
 Idempotencia: ref = AUTOINV:<SO>. Un create con respuesta perdida se busca por
 esa ref y se adopta; nunca se reintenta.
@@ -69,7 +72,8 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, notify_sla
                         TOLERANCIA_TOTAL, MAX_FACTURAS, ACCOUNT_MERC_NO_ENVIADA,
                         ST_PENDING_WB, ST_WB_INVOICED, ST_ALREADY, ST_NO_SO,
                         ST_SO_CANCELADA, ST_SO_OTRO_EQUIPO, ST_TOTAL_DIFF,
-                        ST_RECLASIFICAR, ST_ERROR, ST_BORRADOR_AJENO)
+                        ST_RECLASIFICAR, ST_ERROR, ST_BORRADOR_AJENO, ST_SO_INCOMPLETA,
+                        sku_de_producto, mismo_sku, descuento_con_iva)
 
 GRACE_DAYS = int(os.getenv('WM_GRACE_DAYS', '7'))
 FENIX_MAX_HORAS = float(os.getenv('WM_FENIX_MAX_HORAS', '48'))
@@ -138,8 +142,10 @@ def cfdi_sin_ligar_posible(db, filas):
     for uuid, raw in cur.fetchall():
         raw = json.loads(raw) if isinstance(raw, (str, bytes)) else (raw or {})
         if raw.get('fecha'):
+            # Total antes del descuento de Walmart: es el que se compara con el precio.
             sueltos.append((uuid, a_datetime(str(raw['fecha']).replace('T', ' ')),
-                            a_float(raw.get('total')), a_float(raw.get('cantidad')) or 1.0,
+                            round(a_float(raw.get('total')) + descuento_con_iva(raw.get('descuento')), 2),
+                            a_float(raw.get('cantidad')) or 1.0,
                             str(raw.get('upc') or '').lstrip('0')))
     # UPC de cada linea (API de Walmart): es el NoIdentificacion del CFDI.
     upcs = upc_por_linea(cur, {l.get('iderp') for f in filas for l in f['raw'].get('lineas', [])}) if sueltos else {}
@@ -218,6 +224,17 @@ def procesar(odoo, db, fila, fecha, catalogos, stats):
         # --- F. TOTAL ---
         estimado = total_estimado(comandos)
         if abs(estimado - a_float(fila['total_amount'])) > TOLERANCIA_TOTAL:
+            # A la SO le falta un producto que Walmart vendio (SO10167285,
+            # SO10302611): se reevalua sola cuando se agrega la linea.
+            en_so = {sku_de_producto(l.get('product_id')) for l in lineas}
+            faltan = [l for l in raw.get('lineas', []) if not any(mismo_sku(s, l.get('sku')) for s in en_so)]
+            if faltan:
+                update_fila(db, rid, ST_SO_INCOMPLETA,
+                            'A la SO le faltan lineas que Walmart vendio: ' + ', '.join(
+                                f"{l.get('sku')} x{l.get('quantity')} ${a_float(l.get('price_amount')):,.2f}"
+                                for l in faltan) + f" (Odoo {estimado:,.2f} vs Walmart "
+                            f"{a_float(fila['total_amount']):,.2f}). Agregar la linea a la SO")
+                return 'so_incompleta'
             update_fila(db, rid, ST_TOTAL_DIFF,
                         f"Odoo estimado {estimado:,.2f} vs Walmart {a_float(fila['total_amount']):,.2f}")
             return 'total_diff'
@@ -403,9 +420,10 @@ def main():
 
     for k, v in sorted(stats.items()):
         log.info(f"  {k:<32} {v:>6}")
-    if stats['error'] or stats['timbrado_fallido'] or stats['turno_MES_ANTERIOR_FUERA_DE_CIERRE']:
+    if (stats['error'] or stats['timbrado_fallido'] or stats['turno_MES_ANTERIOR_FUERA_DE_CIERRE']
+            or stats['so_incompleta']):
         notify_slack(f"Walmart 04 (push): creadas={stats['creada']} errores={stats['error']} "
-                     f"timbrado_fallido={stats['timbrado_fallido']} "
+                     f"timbrado_fallido={stats['timbrado_fallido']} so_incompleta={stats['so_incompleta']} "
                      f"mes_anterior_fuera_de_cierre={stats['turno_MES_ANTERIOR_FUERA_DE_CIERRE']}")
 
 

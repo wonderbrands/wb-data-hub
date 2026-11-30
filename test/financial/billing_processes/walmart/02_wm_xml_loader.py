@@ -12,8 +12,9 @@ DOS FUENTES
   ZIP (respaldo)     WM_XML_PATH = carpeta o .zip con los XML que descarga
                      Finanzas. Si la variable viene llena, se usa el ZIP y no
                      se llama al SAT.
-REPOSITORIO DE CFDI DE WALMART. Todo XML timbrado por Fenix (PAC
-ICA050422AA6, serie FI, nuestro RFC, tipo I) se guarda como fila CFDI:<UUID>
+REPOSITORIO DE CFDI DE WALMART. Todo XML del autofacturador de Walmart (serie
+FI, nuestro RFC, tipo I, PAC ICA050422AA6, LSO1306189R5 o PPD101129EA3: cambio
+de PAC dos veces en 2026) se guarda como fila CFDI:<UUID>
 con marketplace='WALMART_FENIX', este o no pendiente. Despues:
   * las filas PENDING_WM_XML toman su XML del repositorio por UUID;
   * ligar_cfdis() liga los CFDI sueltos con su linea (crawler si lo hay;
@@ -67,6 +68,8 @@ Slack y 03/04 siguen.
 
 Variables:
   WM_XML_PATH                ZIP o carpeta (respaldo). Vacio = SAT.
+  WM_XML_DESDE               con WM_XML_PATH, fecha minima del CFDI (AAAA-MM-DD; vacio = dia 1 del
+                             mes anterior)
   SAT_FIEL_CER_PATH / _B64, SAT_FIEL_KEY_PATH / _B64, SAT_FIEL_PASSWORD
   WM_SAT_MAX_SOLICITUDES     solicitudes nuevas por dia en una corrida (10)
   WM_SAT_MAX_FOLIOS          solicitudes por folio en una corrida (20)
@@ -96,7 +99,7 @@ from _wm_common import (configurar_log, log, banner, get_db_connection, leer_cfd
                         a_json, ahora_cdmx, a_datetime, TBL_BILLING, MARKETPLACE, RFC_EMISOR,
                         ST_PENDING_WM_XML, ST_PENDING_WM_LINK, ST_PENDING_WM_UUID, lotes,
                         MKP_FENIX, PRE_RECIBIDO, es_cfdi_walmart, guardar_cfdis_walmart, ligar_cfdis,
-                        llenar_xml_desde_repositorio)
+                        llenar_xml_desde_repositorio, inicio_de_mes)
 import _sat_descarga as sat
 
 DRY_RUN = os.getenv('WM_DRY_RUN', '0').strip() in ('1', 'true', 'TRUE')
@@ -107,6 +110,10 @@ DIAS_TRAS_PETICION = int(os.getenv('WM_SAT_DIAS_TRAS_PETICION', '1'))
 DIAS_BARRIDO = int(os.getenv('WM_SAT_DIAS_BARRIDO', '7'))
 DIAS_DEFINITIVA = int(os.getenv('WM_SAT_DIAS_DEFINITIVA', '4'))
 SOLO_DIAS = {d.strip() for d in os.getenv('WM_SAT_SOLO_DIAS', '').split(',') if d.strip()}
+# Con WM_XML_PATH solo entran al repositorio los CFDI con fecha desde aqui (por
+# defecto, la ventana del miner: dia 1 del mes anterior). La carpeta de Luis
+# trae ene-nov; lo anterior es del barrido de 2026, no del flujo diario.
+XML_DESDE = os.getenv('WM_XML_DESDE', '').strip() or f"{inicio_de_mes() - timedelta(days=1):%Y-%m}-01"
 
 MKP_SAT = 'SAT_DESCARGA'
 SAT_SOLICITADA, SAT_TERMINADA, SAT_DESCARGADA = 'SOLICITADA', 'TERMINADA', 'DESCARGADA'
@@ -180,6 +187,9 @@ def aplicar_xmls(db, xmls, stats, nuevos_walmart=None):
             continue
         if cfdi['emisor_rfc'] != RFC_EMISOR or cfdi['tipo'] != 'I':
             stats['xml_no_aplican'] += 1
+            continue
+        if WM_XML_PATH and (cfdi['fecha'] or '')[:10] < XML_DESDE:
+            stats['xml_antes_de_WM_XML_DESDE'] += 1
             continue
         if es_cfdi_walmart(cfdi) and cfdi['uuid'] not in validos:
             repositorio.append((contenido, cfdi))

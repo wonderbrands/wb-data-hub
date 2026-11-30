@@ -165,6 +165,25 @@ ST_LINEA_REVISAR = 'WM_LINEA_REVISAR'     # el CFDI no corresponde a la linea de
 ST_ADOPTADA_REVISAR = 'WM_ADOPTADA_REVISAR'  # ya existia una factura con el UUID pero con
                                              # otro total, cliente, CxC o diario (proceso
                                              # manual): la corrige el traslado de 2026
+# Walmart cancelo el pedido (wm_order_line, status Cancelled en todas sus lineas)
+# y la SO sigue viva en Odoo: no se factura; Yuju u Operaciones cancelan la SO.
+# FTM no se entera de las cancelaciones (correo de Finanzas del 29-nov, C4): en
+# oct-nov habia 62 pedidos asi, y 04 habria facturado 15 en la prueba.
+ST_WM_CANCELADO = 'WM_PEDIDO_CANCELADO'
+ST_WM_CANCELADO_PARCIAL = 'WM_CANCELACION_PARCIAL'  # solo algunas lineas canceladas: revisar la SO
+# A la SO le falta una linea que Walmart vendio (SO10167285 sin CLASSICFOAM1,
+# SO10302611 sin KMEM35): no se factura incompleta; se agrega la linea y se
+# reevalua sola.
+ST_SO_INCOMPLETA = 'SO_INCOMPLETA'
+# CFDI de Walmart con descuento (Walmart nos paga el precio completo y su CFDI
+# al cliente declara menos; 104 de 576 CFDI de noviembre). Con
+# WM_DESCUENTO_WALMART='replicar' (por defecto) se replica tal cual el CFDI (la
+# factura tiene que ser igual al documento del SAT) y la diferencia contra el
+# cobro queda marcada en raw_json.descuento_walmart para cobros. Con 'retener'
+# la fila espera en este estado hasta que Finanzas decida.
+ST_DESCUENTO_RETENIDO = 'WM_DESCUENTO_RETENIDO'
+DESCUENTO_WALMART = os.getenv('WM_DESCUENTO_WALMART', 'replicar').strip().lower()
+IVA_TASA = 0.16
 
 # Finales
 ST_WB_INVOICED = 'WB_INVOICED'            # factura de WB publicada (y timbrada en prod)
@@ -181,7 +200,8 @@ REFRESCABLES = (ST_PENDING_WB, ST_PENDING_WM_UUID, ST_PENDING_WM_XML, ST_PENDING
                 ST_NO_SO, ST_SO_DUPLICADA, ST_SO_OTRO_EQUIPO, ST_SO_CANCELADA,
                 ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DOBLE_CFDI,
                 ST_RECLASIFICAR, ST_MANUAL_SERIE, ST_BORRADOR_AJENO,
-                ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR)
+                ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR, ST_WM_CANCELADO,
+                ST_WM_CANCELADO_PARCIAL, ST_SO_INCOMPLETA, ST_DESCUENTO_RETENIDO)
 
 
 # =============================================================================
@@ -204,7 +224,12 @@ CFDI_SIN_LIGAR, CFDI_LIGADO = 'SIN_LIGAR', 'LIGADO'
 # con esta combinacion; los nuestros son CVD110412TF6 'INV/2026/', Mercado
 # Libre TLE011122SC2 y Amazon EME000602QR9). El certificado es uno propio de
 # la empresa para Walmart (OU=Walmart).
-PAC_FENIX = os.getenv('WM_PAC_FENIX', 'ICA050422AA6').strip().upper()
+# El autofacturador de Walmart cambio de PAC dos veces (Finanzas, 29-nov, y los
+# 2,406 XML serie FI de ene-nov que bajo Luis): PPD101129EA3 (ene a mediados de
+# feb), LSO1306189R5 (feb a oct; 20 CFDI de octubre) e ICA050422AA6 (desde oct).
+PACS_WALMART = tuple(p.strip().upper() for p in
+                     os.getenv('WM_PAC_FENIX', 'ICA050422AA6,LSO1306189R5,PPD101129EA3').split(',')
+                     if p.strip())
 SERIE_FENIX = os.getenv('WM_SERIE_FENIX', 'FI').strip().upper()
 
 # El crawler de Data (wm_fenix_invoices_report) es opcional: si esta al dia,
@@ -387,6 +412,16 @@ def sku_de_producto(product_field):
     return None
 
 
+def mismo_sku(sku_odoo, sku_walmart):
+    """El SKU de Walmart es el codigo del producto en Odoo. Excepciones: producto
+    renombrado con sufijo -OLD (SO10018292: Walmart SOFALUXE-BEI, Odoo
+    SOFALUXE-BEI-OLD) y combo con prefijo ARCH- (Walmart COMBO-RUMBO-1, Odoo
+    ARCH-COMBO-RUMBO-1; 45 lineas en 2026). El UPC no sirve aqui: en kits el
+    codigo de barras de Odoo es otro (Finanzas, 29-nov)."""
+    a, b = (sku_odoo or '').upper(), (sku_walmart or '').upper()
+    return bool(b) and a in (b, f"{b}-OLD", f"ARCH-{b}")
+
+
 # =============================================================================
 # CFDI (XML del SAT)
 # =============================================================================
@@ -452,9 +487,15 @@ def leer_cfdi_b64(xml_b64):
 
 
 def es_cfdi_walmart(cfdi):
-    """CFDI de ingreso que timbro Fenix (el autofacturador de Walmart) a nuestro nombre."""
+    """CFDI de ingreso que timbro el autofacturador de Walmart a nuestro nombre."""
     return (cfdi['emisor_rfc'] == RFC_EMISOR and cfdi['tipo'] == 'I'
-            and cfdi.get('pac') == PAC_FENIX and (cfdi.get('serie') or '').upper() == SERIE_FENIX)
+            and cfdi.get('pac') in PACS_WALMART and (cfdi.get('serie') or '').upper() == SERIE_FENIX)
+
+
+def descuento_con_iva(descuento):
+    """Descuento del CFDI (sin IVA) llevado a total: lo que Walmart pago de mas
+    contra el total del CFDI."""
+    return round(a_float(descuento) * (1 + IVA_TASA), 2)
 
 
 def cantidad_cfdi(cfdi):
@@ -989,7 +1030,8 @@ def cfdis_ligados_por_linea(cursor):
 
 
 def resumen_cfdi(cfdi):
-    return {'fecha': cfdi['fecha'], 'total': cfdi['total'], 'cantidad': cantidad_cfdi(cfdi),
+    return {'fecha': cfdi['fecha'], 'total': cfdi['total'], 'descuento': cfdi['descuento'],
+            'cantidad': cantidad_cfdi(cfdi),
             'receptor_rfc': cfdi['receptor_rfc'], 'receptor_nombre': cfdi['receptor_nombre'],
             'serie': cfdi['serie'], 'folio': cfdi['folio'],
             'upc': cfdi['conceptos'][0]['no_identificacion'] if cfdi['conceptos'] else None}
@@ -1200,6 +1242,25 @@ def ligar_cfdis(db, dry_run=False):
     if not sueltos:
         cur.close()
         return stats
+    # El descuento se guarda en raw_json desde el 30-nov; a las filas anteriores
+    # se les saca del XML una sola vez.
+    sin_desc = [u for u in sueltos if 'descuento' not in filas[u]['raw']]
+    for chunk in lotes(sin_desc, 200):
+        cur.execute(f"""SELECT cfdi_uuid, xml_data FROM {TBL_BILLING} WHERE marketplace = %s
+                        AND mkp_order_id IN ({','.join(['%s'] * len(chunk))}) AND xml_data IS NOT NULL""",
+                    tuple([MKP_FENIX] + [f"CFDI:{u}" for u in chunk]))
+        for u, xml in cur.fetchall():
+            try:
+                desc = leer_cfdi_b64(xml)['descuento']
+            except Exception:
+                continue
+            u = normalizar_uuid(u)
+            filas[u]['raw']['descuento'] = desc
+            if not dry_run:
+                cur.execute(f"""UPDATE {TBL_BILLING} SET raw_json = JSON_SET(raw_json, '$.descuento', %s)
+                                WHERE id = %s""", (desc, filas[u]['id']))
+    if sin_desc and not dry_run:
+        db.commit()
 
     ligas = {}
 
@@ -1242,16 +1303,21 @@ def ligar_cfdis(db, dry_run=False):
         except (KeyError, ValueError):
             stats['sin_ligar_sin_fecha'] += 1
             continue
+        total = a_float(raw.get('total'))
         datos[u] = {'uuid': u, 'fecha': fecha, 'cant': a_float(raw.get('cantidad')) or 1.0,
-                    'total': a_float(raw.get('total')), 'upc': str(raw.get('upc') or '').strip().lstrip('0'),
+                    'total': total, 'bruto': round(total + descuento_con_iva(raw.get('descuento')), 2),
+                    'upc': str(raw.get('upc') or '').strip().lstrip('0'),
                     'folio': str(raw.get('folio') or '').strip(),
                     'receptor': str(raw.get('receptor_rfc') or '').strip().upper()}
 
     def cuadra(p, c):
+        # El precio de Walmart se compara contra el total del CFDI antes del
+        # descuento (sin descuento, bruto = total): Walmart cobra el precio
+        # completo y su CFDI al cliente puede traer descuento (29-nov).
         k = p['iderp']
         return (p['cfdiid'] not in usados and k in ftm
                 and (p['t'] is None or p['t'] <= c['fecha'])
-                and abs(ftm[k][0] * c['cant'] - c['total']) <= TOLERANCIA_PRECIO_LIGADO
+                and abs(ftm[k][0] * c['cant'] - c['bruto']) <= TOLERANCIA_PRECIO_LIGADO
                 and usos[k] + c['cant'] <= ftm[k][1]
                 and (not upcs.get(k) or not c['upc'] or upcs[k] == c['upc']))
 

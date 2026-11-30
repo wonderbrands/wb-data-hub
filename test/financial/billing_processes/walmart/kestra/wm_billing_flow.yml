@@ -90,6 +90,8 @@ tasks:
           WM_GRACE_DAYS: "7"          # desde order_date; 99.8% de las peticiones llega en 5 dias
           WM_TAX_ID: "14"             # IVA 16% al cobro: 209.01.001 -> 208.01.001 al cobrar
           WM_JOURNAL_CODE: "WALM"     # diario de los CFDI de Walmart (serie-folio FI-xxxx)
+          WM_DESCUENTO_WALMART: "replicar"   # CFDI con descuento de Walmart: replicar tal cual | retener
+          WM_SAT_REVISAR_DIAS: "7"    # 05: CFDI replicados en 7 dias que el SAT ya da cancelados
           WM_DIAS_CIERRE_MES: "2"     # una corrida por dia: dias 1 y 2
           # 04 no emite si la ultima corrida buena de 00b (API de Fenix) es mas
           # vieja que esto. 00b corre en este mismo flujo minutos antes.

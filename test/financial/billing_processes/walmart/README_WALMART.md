@@ -400,6 +400,35 @@ Lo que queda (el grupo de $1,359, los 2 fuera de ventana y el que no está en la
 
 Emparejar por fecha en lugar de folio cruzaba 8 de 24. Un CFDI en la orden equivocada da el mismo asiento, pero confunde la NC de una devolución, por eso el modo por defecto es `orden`.
 
+## Respuesta de Finanzas (29-nov-2026) y cambios
+
+| Punto | Lo que dijeron | Cambio | Por qué y cómo |
+|---|---|---|---|
+| 1 | Los 13 "Walmart de más" eran filas sin UUID de la master | Ninguno en el flujo | El flujo no usa `wm_invoice_count` ni `wm_invoiced_amounts`: lee de la master solo `type='Order'` (sin filas repetidas por línea) y los CFDI salen del SAT. 05 ahora cuenta las líneas donde la master suma filas sin UUID (`SALUD_MASTER_CFDI_SIN_UUID`) |
+| 3 | UPC de kits | Emparejamiento de respaldo por SKU | El UPC del CFDI se compara con el de **Walmart** (`wm_order_line`), no con el código de barras de Odoo: en los 4 kits coincide (750645214890, …215427, …214720, …215156). La línea de la SO se elige por SKU: 3 coinciden; en SO10018292 el producto es `SOFALUXE-BEI-OLD` (renombrado). `mismo_sku()` acepta el sufijo `-OLD` y, si Walmart vendió un solo producto y la SO tiene una sola línea pendiente, toma esa (no hay con qué cruzarse) |
+| 4.2 | 25 casos con descuento en el CFDI de Walmart | Ligado y réplica | **Hallazgo:** el ligado comparaba el precio de Walmart con el total del CFDI, así que un CFDI con descuento nunca se ligaba (quedaba `SIN_LIGAR` y la orden en `PENDING_WM_UUID`). En noviembre son **104 de 576 CFDI (18 %)**. Ahora `ligar_cfdis`, 04 (B2) y 03 comparan contra el total **antes** del descuento. 03 replica el CFDI tal cual (`WM_DESCUENTO_WALMART=replicar`) y anota `descuento_walmart` y `precio_walmart` en la fila y en el chatter, para cobros. Con `retener` queda en `WM_DESCUENTO_RETENIDO` |
+| 5 / C4 | Controles sobre las tablas de Walmart | 05: salud de tablas | Completitud (pedidos de `wm_new_orders` con más de 72 h que faltan en `wm_order_line` o en la master), rezago de más de 72 h, estado de la master contra `wm_order_line`, filas sin UUID contadas en la master y días de atraso del crawler. Alerta aparte por Slack |
+| 5 / C4 | La master no actualiza `Cancelled` | 01: `WM_PEDIDO_CANCELADO` | **Hallazgo:** el flujo leía el estado de la master y habría facturado a público general pedidos que Walmart canceló con la SO viva. En la prueba, 04 facturó 15 (INV/2026/255565 a 255661, ninguno cobrado). Ahora 01 lee `wm_order_line`: todo cancelado y SO cancelada → `DESCARTADA`; todo cancelado y SO viva → `WM_PEDIDO_CANCELADO`; parcial → `WM_CANCELACION_PARCIAL` |
+| 6 / C6 | Sumar todos los CFDI vigentes del pedido | 05: cuadre por línea | Cada línea contra todos sus CFDI ligados (precio de Walmart vs total antes del descuento). El traslado y 03 comparan cada factura contra **su** CFDI, que es lo correcto 1:1 |
+| 8 | Tres PAC | `WM_PAC_FENIX` con los tres | `es_cfdi_walmart` solo aceptaba ICA050422AA6: **20 CFDI de Walmart del 1 al 3-oct (PAC LSO1306189R5) se descartaban**. Ahora acepta PPD101129EA3, LSO1306189R5 e ICA050422AA6 |
+| 9, 1 | SO con líneas faltantes | 04: `SO_INCOMPLETA` | Si el total no cuadra porque a la SO le falta un SKU que Walmart vendió, no se factura incompleta: queda en `SO_INCOMPLETA` con el SKU y monto que faltan, y se reevalúa sola al corregir la SO |
+| Compl. 1 | Para el estado manda el SAT | 03 y 05 | 03 ya consultaba el SAT antes de crear. Ahora también al **adoptar** una factura existente (INV/2026/171548 es una de las 8 de Luis: su CFDI está cancelado y antes solo salía por cliente y CxC). 05 revisa los CFDI replicados en los últimos `WM_SAT_REVISAR_DIAS` (7) y avisa si alguno ya está cancelado; corta tras 5 consultas sin respuesta |
+| Compl. 2 | Bicis sin excepción por SKU | Sin cambio | `WM_SKUS_FACTURA_MANUAL` ya viene vacío |
+| — | Carga de los XML de Luis | 02: `WM_XML_DESDE` | Con `WM_XML_PATH`, solo entran al repositorio los CFDI desde esa fecha (por defecto, la ventana del miner); lo de ene–sep es del barrido |
+
+**Pruebas del 30-nov (staging y Odoo pruebas, timbrado apagado):**
+
+| Qué | Resultado |
+|---|---|
+| Descarga del SAT contra los XML de Luis (oct–nov) | En los días que pedimos (1–23-nov, 6, 30 y 31-oct) **están todos los de Luis**. Lo que faltaba: 20 del PAC anterior (1–3-oct), 25 de días que no pedimos (1–3-oct) y 45 del 24–25-nov, que aún no tocaban. 5 que tenemos y Luis no: **cancelados** en el SAT (su ZIP es de vigentes) |
+| Carga con `WM_XML_PATH` y `WM_XML_DESDE=2026-10-01` | 70 CFDI nuevos al repositorio; 1,574 de ene–sep omitidos |
+| Ligado | 202 ligas nuevas; quedan 30 sin ligar (antes 162). Sin crawler, en tabla temporal: **796 de 837 (95 %)** y **0 errores** en los 246 que el crawler permite verificar |
+| 01 (oct–nov) | `WM_PEDIDO_CANCELADO` 16 (1 abierta; 15 ya facturadas por la prueba anterior), `DESCARTADA` 137 |
+| 03 con descuento | FI-4482 a FI-4485 (SO10404535): total = CFDI (1,359.16), IVA en 209.01.001, CxC 105.01.007, `descuento_walmart` 239.84 por pieza contra el precio de 1,599 |
+| Kits | 3 de 4 por SKU exacto; SOFALUXE-BEI-OLD con el respaldo (prueba unitaria de `elegir_linea_so`, 6 de 6, incluido SO10339388 que sigue sin cruzarse) |
+| SO con líneas faltantes (2026, `odoo_master_txns_c`, kits sin `#BOX`) | 148 líneas de Walmart en 142 SO ($369,487) sin el producto en la SO, 36 de oct–nov; incluye los 3 de Finanzas y productos cambiados (KHCESPIB vs KHCESPMB). 45 combos `ARCH-<sku>` eran falsos y ahora los acepta `mismo_sku` |
+| 05 | Salud (35 días): 0 pedidos faltantes en `wm_order_line` y en la master (los 337 que no están en la master nacieron cancelados), 547 y 760 pedidos con rezago de más de 72 h, 218 líneas con estado distinto (128 `Cancelled` que la master no tiene), 2 líneas con filas sin UUID, crawler 28 días atrasado. Cuadre: 520 líneas cuadran (55 con descuento, $12,530.54), 0 diferencias |
+
 ## Cobros (fuera de esta fase; se hacen en otra sesión)
 
 Este flujo **solo factura**. Walmart no tiene cobros automáticos (CLAUDE.md §7). Mientras tanto Finanzas los sigue aplicando como hoy. En Odoo una factura queda pagada cuando su línea de CxC (105.01.007) se concilia con un pago (`account.payment.register`): `payment_state` pasa a `paid`, o a `partial`. Así lo hacen ML (04) y Amazon (03).
@@ -466,11 +495,12 @@ Este flujo **solo factura**. Walmart no tiene cobros automáticos (CLAUDE.md §7
 6c. **Revisión periódica de dobles CFDI** (D1): cancelar en el mismo mes o hacer NC en un mes posterior. Va después de la auditoría contra el SAT de Luis (D2). Hoy el flujo los detecta (`DOBLE_CFDI`), pero no los cancela.
 6d. **IVA 209 en ML y Amazon** (A1): rama propia (`fix/iva-209-ml-amazon`), porque son flujos en producción.
 
-**Finanzas (25-nov):** respondieron A1–A4 y B1–B4 (ver "Respuesta de Finanzas"). Para salir falta:
+**Finanzas (25 y 29-nov):** ver "Respuesta de Finanzas". Para salir falta:
 
-7. Visto bueno a la prueba del 25-nov: FI-xxxx en el diario WALM y el IVA en la 209 (D5).
-8. Confirmar que en producción el diario se llama exactamente `WALM` y es de tipo venta.
+7. ~~Visto bueno a la prueba del 25-nov~~ y ~~diario `WALM` en producción~~: confirmados el 29-nov.
+8. **Descuento de Walmart:** confirmar que se replica el CFDI tal cual (`WM_DESCUENTO_WALMART=replicar`) o retenerlos hasta definir el tratamiento.
 9. ~~Gracia, cliente = receptor, bicis eléctricas~~: resuelto (7 días, sí y sin trato especial).
+9b. **Fecha de arranque** (hoja de ruta 4).
 
 **Finanzas y Operaciones (no frenan la salida):**
 - Cancelar las 15 facturas con doble CFDI de octubre y los borradores ajenos, **en Odoo producción y ante el SAT**. Son facturas reales del proceso manual; la copia de pruebas se desecha. El flujo ya los deja en `DOBLE_CFDI` y `BORRADOR_AJENO`.
