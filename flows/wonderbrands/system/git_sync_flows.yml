@@ -116,6 +116,9 @@ triggers:
   - id: every_15_min
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "*/15 * * * *"
+    # Si el trigger estuvo bloqueado o apagado, al volver NO repite los slots perdidos (25-nov-2026:
+    # al desbloquearlo repitio ~480 corridas seguidas, una por cada :00/:15/:30/:45 perdido).
+    recoverMissedSchedules: NONE
 
 errors:
   - id: slack_alert
