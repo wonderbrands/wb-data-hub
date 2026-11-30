@@ -47,7 +47,7 @@ inputs:
     defaults: "05:45"
     description: "Hora CDMX en que cada línea deja de tomar documentos nuevos"
   - id: dry_run
-    type: BOOLEAN
+    type: BOOL
     defaults: false
 
 variables:
