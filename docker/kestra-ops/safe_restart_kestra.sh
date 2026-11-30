@@ -121,13 +121,18 @@ if [ -n "$extra" ]; then
   exit 1
 fi
 
-# --- 3. Sobrevivientes: si Docker las mato por tiempo, quedaron activas sin worker ---
+# --- 3. Ejecuciones que siguen "vivas" en la base con Kestra ya detenido ---
+# OJO: tras un drenado LIMPIO es NORMAL que queden aqui los flujos de varias tareas (p. ej. Amazon
+# 00->01->02->03) que estaban ENTRE tareas: el executor se detuvo y se reanudan solos al subir Kestra.
+# Solo son huerfanas si Docker/Kestra mato por tiempo (rebaso --max-min o terminationGracePeriod).
 resto=$(activas)
 if [ -n "$resto" ]; then
-  echo "AVISO: tras detener Kestra siguen 'activas' (probable kill por tiempo o ya huerfanas):"
+  echo "AVISO: con Kestra detenido siguen 'vivas' en la base estas ejecuciones:"
   echo "flujo | estado | id | minutos"; echo "$resto"
+  echo "Es NORMAL si son flujos de varias tareas que estaban entre tareas: se reanudan al subir Kestra."
+  echo "Responde SI solo si quedaron HUERFANAS (el drenado se paso de tiempo y algo fue matado)."
   echo "Si eran flujos de facturacion/cobros, revisa Odoo (OdooWriteUncertain) antes de relanzarlos."
-  read -r -p "Cerrarlas tambien como KILLED? Escribe SI (otra cosa = dejarlas): " ans2
+  read -r -p "Cerrarlas como KILLED? Escribe SI (cualquier otra cosa = dejarlas, lo seguro): " ans2
   if [ "$ans2" = "SI" ]; then
     ids_resto=$(echo "$resto" | awk -F' [|] ' '{print $3}')
     for id in $ids_resto; do huerfanas+=("$id"); done
