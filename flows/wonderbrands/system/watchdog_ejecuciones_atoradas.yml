@@ -26,8 +26,9 @@ description: |
 
   Falsa alarma esperada: el primer tick tras un reinicio largo de Kestra (el sync aun no ha corrido).
 
-  APAGADO (trigger disabled) hasta ejecutarlo a mano una vez y confirmar que no falla por los
-  secrets KESTRA_API_USER / KESTRA_API_PASS. Luego se enciende por PR.
+  ENCENDIDO el 30-nov-2026, tras dos ejecuciones manuales en SUCCESS (22:26 y 23:25 UTC) con los
+  secrets KESTRA_API_USER / KESTRA_API_PASS. Corre cada 30 min y repite el aviso mientras el problema
+  siga. Para apagarlo: `disabled: true` en el trigger, por PR.
 
 variables:
   api: "http://localhost:8080/api/v1"
@@ -66,7 +67,6 @@ triggers:
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "*/30 * * * *"
     recoverMissedSchedules: NONE
-    disabled: true
 
 errors:
   - id: slack_alert
