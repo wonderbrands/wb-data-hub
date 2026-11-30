@@ -156,15 +156,18 @@ if [ -n "$extra" ]; then
 fi
 
 # --- 3. Ejecuciones que siguen "vivas" en la base con Kestra ya detenido ---
-# OJO: tras un drenado LIMPIO es NORMAL que queden aqui los flujos de varias tareas (p. ej. Amazon
-# 00->01->02->03) que estaban ENTRE tareas: el executor se detuvo y se reanudan solos al subir Kestra.
-# Solo son huerfanas si Docker/Kestra mato por tiempo (rebaso --max-min o terminationGracePeriod).
+# OJO (validado el 30-nov-2026): tras un drenado LIMPIO es NORMAL que queden aqui ejecuciones cuyo
+# trabajo ya termino (el executor se detuvo y no las cerro) o que no llegaron a iniciar su primera
+# tarea. Responder SI las marca KILLED y BLOQUEA su trigger (hay que hacer Unlock). Si se reanudan
+# al subir Kestra cuando se contesta que no, NO esta validado.
 resto=$(activas)
 if [ -n "$resto" ]; then
   echo "AVISO: con Kestra detenido siguen 'vivas' en la base estas ejecuciones:"
   echo "flujo | estado | id | minutos"; echo "$resto"
-  echo "Es NORMAL si son flujos de varias tareas que estaban entre tareas: se reanudan al subir Kestra."
-  echo "Responde SI solo si quedaron HUERFANAS (el drenado se paso de tiempo y algo fue matado)."
+  echo "Es NORMAL: durante el drenado el worker termina los scripts pero el executor ya no cierra la"
+  echo "ejecucion, y los flujos con varias tareas no avanzan a la siguiente. SI las marca KILLED (el"
+  echo "trabajo ya hecho no se pierde) pero deja BLOQUEADO el trigger de cada una: tendras que hacer"
+  echo "Unlock en Administracion > Triggers. Otra respuesta las deja (no validado si se reanudan)."
   echo "Si eran flujos de facturacion/cobros, revisa Odoo (OdooWriteUncertain) antes de relanzarlos."
   read -r -p "Cerrarlas como KILLED? Escribe SI (cualquier otra cosa = dejarlas, lo seguro): " ans2
   if [ "$ans2" = "SI" ]; then
