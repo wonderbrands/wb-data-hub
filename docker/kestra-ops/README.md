@@ -41,10 +41,21 @@ Con una ejecucion huerfana: `~/kestra-ops/safe_restart_kestra.sh <EXECUTION_ID>`
 script lista triggers ligados, ver "Trigger bloqueado" abajo.
 
 **Costo del drenado:** mientras dura, no arranca ningun flujo (guias, ETL, facturacion...). Los crons
-que caigan en ese lapso **o se saltan o se recuperan al volver**, segun `recoverMissedSchedules` de
-cada trigger; **no esta validado cual de las dos** (la prueba de sandbox lo aclara). Elegir el
-momento: evitar arrancarlo justo antes de las corridas de Amazon (02:30 y 15:00 CDMX) o con
-`ml_payments_flow` / `amz_billing_payments_flow` recien lanzados (hasta 168 y 113 min).
+que caigan en ese lapso **se saltan**, no se recuperan al volver (validado el 30-nov-2026 con
+`test_drenado_cron`: no hubo ticks durante la espera y al subir Kestra solo corrio el del momento).
+Elegir el momento: la ventana mas tranquila de los flujos financieros (los que escriben en Odoo) fue
+09:15–12:00 CDMX (0 de 7 dias con actividad), luego 21:15–23:00; con las guias incluidas nunca hay
+hueco (corren cada ~15 min). Evitar arrancarlo con `ml_payments_flow` / `amz_billing_payments_flow`
+corriendo (medianas de 100 y 43 min; maximos de 127 y 105).
+
+**Candado de contenedores:** tras detener Kestra no debe quedar ningun contenedor de tarea vivo. El
+script ignora por defecto `prom/prometheus` (monitoreo del host); para ignorar otros, agregar una
+regex por linea (compara contra "nombre imagen") en `~/kestra-ops/ignorar_contenedores.txt` o usar la
+variable `IGNORAR_CONTENEDORES`. Si despues de ~5 min siguen contenedores no ignorados, **pregunta**
+(SI = ignorarlos y seguir; otra cosa = abortar con Kestra detenido) en lugar de abortar a ciegas.
+
+**Ejecuciones "vivas" tras el drenado:** es normal que queden en la base los flujos de varias tareas
+que estaban entre tareas; se reanudan al subir. Solo se cierran (`SI`) si son huerfanas.
 
 ## Configuracion requerida en el servidor
 
@@ -67,17 +78,23 @@ debe dar `14400` (solo cubre la parte de Docker; la de Kestra se valida con la p
 
 ## Prueba de sandbox (obligatoria antes de usar con facturacion)
 
-La tarea debe durar **mas de 5 min** para que la prueba detecte un `terminationGracePeriod` faltante.
+**Ya validado el 30-nov-2026** (primer reinicio, con la config vieja de 5 min): el scheduler se
+detiene con SIGTERM (no arranco nada durante la espera), Kestra espero sus 5 min (305 s) y al volver
+registro de nuevo los triggers sin repetir slots viejos. **Pendiente de validar:** que con
+`terminationGracePeriod: 4h` cargado Kestra espere mas de 5 min y que una ejecucion con tarea de
+>5 min termine bien y su siguiente tarea corra tras el reinicio.
 
-1. En `wonderbrands.sandbox`: `test_drenado` con tarea 1 `sleep 420` (Shell Commands, Docker) y
-   tarea 2 `echo ok`; y `test_drenado_cron` (Log cada 2 min, `recoverMissedSchedules` sin definir).
-2. Lanzar `test_drenado` y correr `safe_restart_kestra.sh` dentro de `tmux`.
-3. Esperado:
-   - el script espera ~7 min (no 5); la tarea 1 termina sola;
-   - mientras espera, **no aparecen ejecuciones nuevas** de `test_drenado_cron`;
-   - al levantar Kestra, `test_drenado` termina en SUCCESS y **la tarea 2 si corre**.
-4. Anotar que pasa con los ticks perdidos de `test_drenado_cron` al volver (ninguno / ráfaga /
-   solo el ultimo) y ajustar la seccion "Costo del drenado".
+La tarea debe durar **mas de 5 min** para detectar un `terminationGracePeriod` mal cargado.
+
+1. En `wonderbrands.sandbox` deben existir `test_drenado` (tarea 1 `sleep 420` en Docker y tarea 2
+   `echo tarea_2_corrio`) y `test_drenado_cron` (Log cada 2 min).
+2. Ejecutar `test_drenado` (Execute) y, dentro de `tmux`, `safe_restart_kestra.sh`; escribir `SI`.
+3. Durante la espera, en otra sesion SSH (la UI cae), ver que `test_drenado_cron` no arranque
+   ejecuciones nuevas: `SELECT value#>>'{state,startDate}', value#>>'{state,current}' FROM executions
+   WHERE value->>'flowId'='test_drenado_cron' ORDER BY 1 DESC LIMIT 15;` (via `docker compose exec -T
+   postgres psql -U kestra -d kestra -c ...`).
+4. Esperado: el script espera ~7 min (no 5); `test_drenado` termina en SUCCESS con duracion >= 7 min
+   y `tarea_2` corre; el cron no tiene ticks entre el `SI` y el reinicio.
 5. Si algo falla, no usar el script con flujos de Odoo. Al terminar, borrar los flujos de sandbox.
 
 ## Trigger bloqueado
@@ -96,9 +113,10 @@ Arreglar: fila del trigger > Actions > **Delete** (borra solo el estado del trig
 no tiene `recoverMissedSchedules: NONE`.
 
 **OJO (observado el 30-nov-2026): tras Delete el scheduler NO recrea el estado por si solo.** El
-flujo queda sin trigger y no corre (solo a mano) hasta que Kestra lo registre de nuevo, lo que ocurre
-al **reiniciar Kestra** (safe_restart_kestra.sh) o al **actualizar el flujo** (un cambio en `main` y un
-sync que lo modifique). Despues de cualquiera de las dos, verificar que
+flujo queda sin trigger y no corre (solo a mano) hasta que Kestra lo registre de nuevo. **Confirmado:
+reiniciar Kestra (safe_restart_kestra.sh) lo registra de nuevo**, sin repetir slots viejos (siguiente
+slot futuro). Actualizar el flujo (un cambio en `main` y un sync que lo modifique) no se probo.
+Despues del reinicio, verificar que
 `/api/v1/triggers/search?filters%5BflowId%5D%5BEQUALS%5D=<flujo>` devuelva el trigger con
 `nextEvaluationDate` futuro y que no arranquen ejecuciones con fechas viejas.
 
@@ -112,9 +130,15 @@ API de Kestra v2.0: `namespace=`, `flowId=`, `state=` y `endDate=` se **ignoran*
 (30-nov): `filters[state][IN]=RUNNING,KILLING,CREATED` + `filters[startDate][LESS_THAN]=…` devuelve
 las vivas; `filters[flowId][EQUALS]` + `filters[startDate][GREATER_THAN]` devuelve el historial.
 
+El `body` de la respuesta de `Request` llega como **texto JSON**, no como objeto:
+`outputs.x.body.total` falla ("Unable to find total" / "Could not perform equals comparison", fallo
+real del 30-nov). Se parsea con `fromJson(outputs.x.body).total`; la condicion, el `if/else` y el
+bucle del mensaje de Slack se verificaron en el sandbox con la misma consulta.
+
 Para encenderlo:
 
 1. Los secrets `KESTRA_API_USER` / `KESTRA_API_PASS` ya deben estar en el `.env` (base64, `-w 0`).
-2. Ejecutarlo **a mano** una vez (Execute). Debe terminar en SUCCESS sin alerta si el sync esta sano;
-   si falla en `vida_sync`/`atoradas`, revisar secrets y `variables.api`.
+2. Ejecutarlo **a mano** una vez (Execute). Debe terminar en SUCCESS sin alerta si el sync esta sano
+   (autenticacion y URL ya probadas: los dos `Request` dan 200). Si falla, ver los logs de la
+   ejecucion: el mensaje dice que tarea y que expresion.
 3. Quitar `disabled: true` del trigger por PR.

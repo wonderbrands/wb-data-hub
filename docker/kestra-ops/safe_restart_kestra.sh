@@ -14,12 +14,12 @@
 # Que hace:
 #   1. Lista las ejecuciones activas (con minutos transcurridos) y pide confirmacion.
 #   2. SIGTERM a Kestra con `stop -t`: el scheduler deja de lanzar ejecuciones nuevas y el worker
-#      espera a que terminen las que lleva. Los crons que caigan durante el drenado se SALTAN o se
-#      RECUPERAN al volver segun `recoverMissedSchedules` de cada trigger (NO validado: el 30-nov un
-#      trigger desbloqueado repitio todos los slots perdidos pese a la config global). La prueba de
-#      sandbox (test_drenado_cron) lo aclara; ver README.
+#      espera a que terminen las que lleva. Los crons que caigan durante el drenado se SALTAN (no se
+#      recuperan al volver; validado el 30-nov-2026 con test_drenado_cron). Un trigger DESBLOQUEADO a
+#      mano si repite los slots perdidos: ver README "Trigger bloqueado".
 #   3. Candado: si despues de bajar Kestra queda algun contenedor de tarea vivo (un script de Python
-#      todavia corriendo), NO levanta Kestra (evita la doble corrida del incidente del 26-jul).
+#      todavia corriendo), espera ~5 min y PREGUNTA antes de levantar Kestra (evita la doble corrida
+#      del incidente del 26-jul). Los contenedores del host que no son tareas (Prometheus) se ignoran.
 #   4. Cierra las huerfanas y recrea Kestra (--force-recreate: toma el .env nuevo).
 #
 # Requisito: `stop_grace_period` (compose) Y `kestra.server.terminationGracePeriod` (dentro de
@@ -30,8 +30,12 @@ set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin
 COMPOSE_DIR="${COMPOSE_DIR:-/home/ubuntu}"
 OPS_DIR="${OPS_DIR:-/home/ubuntu/kestra-ops}"
-# Regex de nombres de contenedor a ignorar en el candado (otros servicios del host, si los hay)
-IGNORAR_CONTENEDORES="${IGNORAR_CONTENEDORES:-^$}"
+# Contenedores que NO son tareas de Kestra y el candado debe ignorar (monitoreo del host, etc.).
+# Regex extendida que se compara contra "nombre imagen" de cada contenedor. Por defecto ignora
+# Prometheus (en la EC2 corre un prom/prometheus que nunca termina y bloqueaba el candado).
+# Se puede ampliar con la variable IGNORAR_CONTENEDORES o con un archivo, una regex por linea
+# (# = comentario): $OPS_DIR/ignorar_contenedores.txt
+IGNORAR_CONTENEDORES="${IGNORAR_CONTENEDORES:-prom/prometheus}"
 MAX_MIN=240
 DRY=0
 cd "$COMPOSE_DIR"
@@ -67,19 +71,41 @@ activas() {
 }
 contar() { activas | grep -c . || true; }
 
-contenedores_extra() {
-  docker ps --format '{{.Names}}' \
-    | grep -vxFf <(docker compose ps -a --format '{{.Name}}') \
-    | grep -vE "$IGNORAR_CONTENEDORES" || true
+regex_ignorar() {
+  local re="$IGNORAR_CONTENEDORES" linea
+  if [ -f "$OPS_DIR/ignorar_contenedores.txt" ]; then
+    while IFS= read -r linea; do
+      case "$linea" in ''|'#'*) continue ;; esac
+      re="$re|$linea"
+    done < "$OPS_DIR/ignorar_contenedores.txt"
+  fi
+  [ -n "$re" ] || re='^$'
+  echo "$re"
 }
 
+# Contenedores vivos que no son del compose ni estan en la lista de ignorados: "nombre (imagen)".
+# En un drenado normal son tareas de Kestra (scripts en Docker) que aun no terminan.
+contenedores_extra() {
+  local propios re n img
+  propios=$(docker compose ps -a --format '{{.Name}}')
+  re=$(regex_ignorar)
+  docker ps --format '{{.Names}} {{.Image}}' | while read -r n img; do
+    echo "$propios" | grep -qxF "$n" && continue
+    [[ "$n $img" =~ $re ]] && continue
+    echo "$n ($img)"
+  done
+}
+
+echo "=== Contenedores vivos que no son del compose ni estan ignorados (tareas de Kestra) ==="
+ce=$(contenedores_extra)
+if [ -n "$ce" ]; then echo "$ce"; else echo "(ninguno)"; fi
+echo
 echo "=== Ejecuciones activas (se esperara a que terminen) ==="
 act=$(activas)
 if [ -n "$act" ]; then echo "flujo | estado | id | minutos"; echo "$act"; else echo "(ninguna)"; fi
 [ "${#huerfanas[@]}" -gt 0 ] && echo "Huerfanas a cerrar: ${huerfanas[*]}"
 echo
-echo "Aviso: durante el drenado no arranca nada nuevo; los crons perdidos se saltan o se recuperan"
-echo "       al volver segun recoverMissedSchedules (NO validado, ver README)."
+echo "Aviso: durante el drenado no arranca nada nuevo; los crons que caigan en ese lapso se SALTAN."
 if ! docker compose config 2>/dev/null | grep -qi 'terminationGracePeriod'; then
   echo "AVISO: no encontre terminationGracePeriod en la config de Kestra: Kestra se apagara a los"
   echo "       5 min y matara lo que siga corriendo. Agregalo en KESTRA_CONFIGURATION (kestra.server)."
@@ -108,17 +134,25 @@ else
 fi
 
 # --- 2. Candado: nada de contenedores de tarea vivos ---
-for _ in $(seq 1 40); do                      # hasta ~10 min
+for _ in $(seq 1 20); do                      # hasta ~5 min
   extra=$(contenedores_extra)
   [ -z "$extra" ] && break
-  echo "[$(date +%T)] siguen contenedores de tarea, esperando: $(echo "$extra" | tr '\n' ' ')"
+  echo "[$(date +%T)] siguen contenedores, esperando: $(echo "$extra" | tr '
+' ' ')"
   sleep 15
 done
 extra=$(contenedores_extra)
 if [ -n "$extra" ]; then
-  echo "ABORTO: siguen contenedores de tarea vivos: $(echo "$extra" | tr '\n' ' ')"
-  echo "Kestra queda DETENIDO para no duplicar corridas. Cuando terminen: docker compose up -d --force-recreate kestra"
-  exit 1
+  echo "AVISO: siguen contenedores que no son del compose ni estan ignorados:"
+  echo "$extra" | sed 's/^/  /'
+  echo "Si son TAREAS de Kestra, no sigas: al levantar Kestra podria lanzarse otra corrida encima"
+  echo "(incidente del 26-jul). Si son otros servicios del host, ignorarlos es seguro (para que no"
+  echo "vuelva a preguntar, agregalos a $OPS_DIR/ignorar_contenedores.txt)."
+  read -r -p "Ignorarlos y continuar? Escribe SI (otra cosa = abortar y dejar Kestra detenido): " ans3
+  if [ "$ans3" != "SI" ]; then
+    echo "ABORTO. Kestra queda DETENIDO. Cuando termine lo anterior: docker compose up -d --force-recreate kestra"
+    exit 1
+  fi
 fi
 
 # --- 3. Ejecuciones que siguen "vivas" en la base con Kestra ya detenido ---

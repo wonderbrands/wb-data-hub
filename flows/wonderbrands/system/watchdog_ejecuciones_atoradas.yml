@@ -20,6 +20,10 @@ description: |
   de Kestra rechaza corchetes literales en la URI. Sin filters[startDate] la API aplica una ventana
   de tiempo por defecto.
 
+  El `body` de Request llega como TEXTO JSON, no como objeto: `outputs.x.body.total` falla ("Unable to
+  find total" / "Could not perform equals comparison"); hay que parsearlo con fromJson(). Verificado
+  en el sandbox el 30-nov-2026 (condicion, if/else y bucle del mensaje).
+
   Falsa alarma esperada: el primer tick tras un reinicio largo de Kestra (el sync aun no ha corrido).
 
   APAGADO (trigger disabled) hasta ejecutarlo a mano una vez y confirmar que no falla por los
@@ -47,14 +51,14 @@ tasks:
 
   - id: hay_alerta
     type: io.kestra.plugin.core.flow.If
-    condition: "{{ outputs.vida_sync.body.total == 0 or outputs.atoradas.body.total > 0 }}"
+    condition: "{{ fromJson(outputs.vida_sync.body).total == 0 or fromJson(outputs.atoradas.body).total > 0 }}"
     then:
       - id: slack_alerta
         type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
         url: "{{ secret('SLACK_WEBHOOK') }}"
         payload: |
           {
-            "text": "🚨 *Kestra: sync o ejecuciones con problema* 🚨\n*git_sync_flows sin empezar en 60 min:* {% if outputs.vida_sync.body.total == 0 %}SI (trigger bloqueado, apagado o worker huerfano){% else %}no{% endif %}\n*Ejecuciones vivas con mas de 6 h:* {{ outputs.atoradas.body.total }} {% for e in outputs.atoradas.body.results %}[{{ e.flowId }} {{ e.id }} {{ e.state.current }}] {% endfor %}\nNo mates ejecuciones de facturacion/cobros a mano. Ver docker/kestra-ops/README.md."
+            "text": "🚨 *Kestra: sync o ejecuciones con problema* 🚨\n*git_sync_flows sin empezar en 60 min:* {% if fromJson(outputs.vida_sync.body).total == 0 %}SI (trigger bloqueado, apagado o worker huerfano){% else %}no{% endif %}\n*Ejecuciones vivas con mas de 6 h:* {{ fromJson(outputs.atoradas.body).total }} {% for e in fromJson(outputs.atoradas.body).results %}[{{ e.flowId }} {{ e.id }} {{ e.state.current }}] {% endfor %}\nNo mates ejecuciones de facturacion/cobros a mano. Ver docker/kestra-ops/README.md."
           }
 
 triggers:
