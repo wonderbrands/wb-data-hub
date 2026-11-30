@@ -869,24 +869,43 @@ def emparejar_cfdi_con_envios(cursor, order_id):
     # Emparejamiento por importe. Ambas listas vienen ordenadas por fecha, asi
     # que cuando todos los importes son iguales (el caso frecuente: N piezas
     # del mismo SKU) el orden cronologico ya resuelve.
-    libres = list(range(len(envios)))
-    parejas = []
-    for c in sorted(cfdis, key=lambda x: (str(x['date']), str(x['folio']))):
-        total_cfdi = a_float(c['total'])
-        elegido = None
-        for i in libres:
-            if abs(envios[i]['total'] - total_cfdi) <= TOLERANCIA_TOTAL:
-                elegido = i
-                break
-        if elegido is None:
-            disponibles = ', '.join(f"{envios[i]['total']:,.2f}" for i in libres)
-            return [], (f"El CFDI {c['series']}-{c['folio']} por "
-                        f"{total_cfdi:,.2f} no cuadra con ningun envio "
-                        f"pendiente ({disponibles}).")
-        libres.remove(elegido)
-        parejas.append({'cfdi': c, 'envio': envios[elegido]})
+    #
+    # Promocion pagada por Amazon (Jero, 26-nov: AB-1275/1277, 1290/1313/1314,
+    # 1291/1312 sin importar): el CFDI va por lo que pago el cliente y el envio
+    # por el precio completo. En los tres casos todos los CFDI eran el 85% de
+    # su envio. Si el emparejamiento exacto falla, se intenta con el envio
+    # escalado por la proporcion total (CFDI / envios); cada pareja tiene que
+    # cuadrar igual con la tolerancia de siempre.
+    def emparejar(factor):
+        libres = list(range(len(envios)))
+        parejas = []
+        for c in sorted(cfdis, key=lambda x: (str(x['date']), str(x['folio']))):
+            total_cfdi = a_float(c['total'])
+            elegido = next((i for i in libres
+                            if abs(envios[i]['total'] * factor - total_cfdi) <= TOLERANCIA_TOTAL),
+                           None)
+            if elegido is None:
+                disponibles = ', '.join(f"{envios[i]['total']:,.2f}" for i in libres)
+                return [], (f"El CFDI {c['series']}-{c['folio']} por "
+                            f"{total_cfdi:,.2f} no cuadra con ningun envio "
+                            f"pendiente ({disponibles}).")
+            libres.remove(elegido)
+            parejas.append({'cfdi': c, 'envio': envios[elegido]})
+        return parejas, None
 
-    return parejas, None
+    parejas, motivo = emparejar(1.0)
+    if parejas:
+        return parejas, None
+    total_cfdis = sum(a_float(c['total']) for c in cfdis)
+    total_envios = sum(e['total'] for e in envios)
+    if total_envios > 0 and total_cfdis < total_envios - TOLERANCIA_TOTAL:
+        factor = total_cfdis / total_envios
+        parejas, _ = emparejar(factor)
+        if parejas:
+            log.info(f"{order_id}: CFDI de Amazon emparejados con promocion pagada por "
+                     f"Amazon ({factor:.0%} del precio de los envios).")
+            return parejas, None
+    return [], motivo
 
 
 def total_cobrado_cliente(row):
@@ -2421,8 +2440,14 @@ def resolver_partner_b2b(odoo, cfdi, so, catalogos, cache):
     y el receptor es un dato del SAT, no una suposicion nuestra.
     """
     rfc = (cfdi.get('receiver_rfc') or '').strip().upper()
-    if not rfc or rfc == 'XAXX010101000':
+    if not rfc:
         return None
+    # Desde el 27-nov-2026 Amazon factura TODAS las ordenes Business (Finanzas
+    # cambio el modelo en Seller Central): si el cliente no pidio factura, el
+    # CFDI de Amazon sale a publico en general. Se registra igual, al cliente
+    # Publico en General de Odoo. Antes se apartaba en B2B_NO_RECEPTOR.
+    if rfc == 'XAXX010101000':
+        return PARTNER_ID_PUBLICO_GENERAL
 
     if rfc in cache:
         return cache[rfc]
@@ -3628,12 +3653,46 @@ def crear_parte(odoo, db_conn, record, so, parte, account_cxc, stats,
             f"CFDI Amazon Business {cfdi.get('series') or ''}-"
             f"{cfdi.get('folio') or ''} | UUID {uuid_amazon}").strip(' |-')
 
+    # Se confirma LEYENDO que quedaron. INV/2026/286552 (AB-1317, 23-nov): el
+    # write devolvio 502, solo se registro el aviso y la factura se publico
+    # sin UUID. Reescribir los mismos valores es inofensivo, asi que se
+    # reintenta una vez; si sigue sin quedar, el borrador se borra y la orden
+    # va a ERROR. Nunca se publica una B2B sin el UUID de Amazon.
+    def escritura_ok():
+        r = odoo.execute_kw('account.move', 'read', [[inv_id]],
+                            {'fields': ['l10n_mx_edi_cfdi_uuid']})[0]
+        if uuid_amazon and (r['l10n_mx_edi_cfdi_uuid'] or '').upper() != uuid_amazon.upper():
+            return False
+        cuentas = odoo.execute_kw('account.move.line', 'search_read',
+                                  [[('move_id', '=', inv_id),
+                                    ('account_type', '=', 'asset_receivable')]],
+                                  {'fields': ['account_id']})
+        return all(c['account_id'][0] == account_cxc for c in cuentas)
+
     if update_vals:
-        try:
-            odoo.execute_kw('account.move', 'write', [[inv_id], update_vals],
-                            {'context': {'tracking_disable': True}})
-        except OdooWriteUncertain as e:
-            log.warning(f"{so_name}: write incierto de CxC/UUID: {e}")
+        for intento in (1, 2):
+            try:
+                odoo.execute_kw('account.move', 'write', [[inv_id], update_vals],
+                                {'context': {'tracking_disable': True}})
+            except OdooWriteUncertain as e:
+                log.warning(f"{so_name}: write incierto de CxC/UUID (intento {intento}): {e}")
+            except xmlrpc.client.Fault as e:
+                log.warning(f"{so_name}: Odoo rechazo el write de CxC/UUID: {e}")
+            if escritura_ok():
+                break
+        else:
+            try:
+                odoo.execute_kw('account.move', 'unlink', [[inv_id]])
+            except Exception as e:
+                log.error(f"{so_name}: no se pudo borrar el borrador {inv_id}: {e}")
+            # Es un fallo de red, no de datos: vuelve a pendiente y la
+            # siguiente corrida reintenta (hasta 3 veces, retry_count_loader).
+            update_staging(db_conn, record['id'],
+                           'PENDING_B2B_LINK' if es_b2b else 'PENDING_WB_INVOICE',
+                           sumar_retry=True,
+                           error_log='No quedo la CxC de Amazon o el UUID en la factura; '
+                                     'se borro el borrador sin publicar y se reintenta.')
+            return None
 
     # --- B2B, paso 2: el IVA (y el total) tiene que ser el del CFDI ---
     ajuste_cfdi = 0.0

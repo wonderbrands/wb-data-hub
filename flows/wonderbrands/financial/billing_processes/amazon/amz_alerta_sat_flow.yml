@@ -1,0 +1,88 @@
+id: amz_alerta_sat_flow
+namespace: wonderbrands.financial.billing_processes.amazon
+description: |
+  Correo diario (L–V) a Finanzas con los documentos de Odoo (toda la compañía)
+  que tienen el CFDI cancelado ante el SAT y el asiento todavía publicado. El
+  cron de Odoo no los cancela si el periodo está bloqueado. Solo lee Odoo. Sin
+  documentos, no sale correo.
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  scripts: "processes/wonderbrands/financial/billing_processes/amazon"
+  # Jero, 26-nov.
+  destinatarios: "carlos.hinojosa@wonderbrands.co, jeronimo@wonderbrands.co, luisgonzalez@wonderbrands.co, rodrigo@somos-reyes.com"
+  copia: "sergio@wonderbrands.co"
+
+tasks:
+  - id: working_env_sat
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: sat_cancelado
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT15M
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+        env:
+          AMZ_ENTORNO: "prod"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+        commands:
+          - "python {{ vars.scripts }}/22_alerta_sat_cancelado.py"
+        outputFiles:
+          - "sat_cancelado.csv"
+          - "email_body_sat.html"
+
+      # Sin documentos el script no escribe archivos y el correo no sale (allowFailure).
+      - id: enviar_sat
+        type: io.kestra.plugin.email.MailSend
+        allowFailure: true
+        host: smtp.gmail.com
+        port: 587
+        transportStrategy: SMTP_TLS
+        username: "{{ secret('SMTP_USERNAME') }}"
+        password: "{{ secret('SMTP_PASSWORD') }}"
+        from: "data@wonderbrands.co"
+        to: "{{ vars.destinatarios }}"
+        cc: "{{ vars.copia }}"
+        subject: "Odoo: CFDI cancelado ante el SAT con asiento publicado"
+        htmlTextContent: |
+          {{ read(outputs.sat_cancelado.outputFiles['email_body_sat.html']) }}
+        attachments:
+          - name: "cfdi_cancelado_asiento_publicado.csv"
+            uri: "{{ outputs.sat_cancelado.outputFiles['sat_cancelado.csv'] }}"
+
+triggers:
+  # Lunes a viernes 08:30 CDMX: después del cron nocturno de Odoo que actualiza
+  # el estado SAT y lejos de las corridas de facturación.
+  - id: diario
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "30 8 * * 1-5"
+    timezone: America/Mexico_City
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en la alerta de CFDI cancelado con asiento publicado* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
+      }

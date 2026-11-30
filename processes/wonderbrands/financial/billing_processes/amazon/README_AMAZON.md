@@ -24,6 +24,7 @@ Las copias de trabajo y los scripts de un solo uso (saneamiento 12, centavos 13,
 | `amz_billing_payments_flow` | 00 → 01 → 02 → 03 | 02:30 y 15:00 diario |
 | `amz_cierre_mercFacNoEnv_flow` | 11 + correo de kits | día 2, 09:00 |
 | `amz_alerta_sin_so_flow` | 19: correo con las órdenes cobradas sin SO (2+ días) para darle seguimiento con Yuju | L–V 09:00 |
+| `amz_alerta_sat_flow` | 22: correo a Finanzas con los documentos (toda la compañía) con CFDI cancelado ante el SAT y asiento publicado | L–V 08:30 |
 
 `concurrency: FAIL` y sin retry: nunca dos corridas a la vez (incidente del 26-jul-2026, 549 dobles CFDI). Los horarios esquivan ML (00/06/12/18 h), el 1a1 (04:30 y 19:30) y el housekeeping (03:15). Una corrida manual larga que se traslape hace fallar la del cron.
 
@@ -45,7 +46,8 @@ El flujo clona la rama de `vars.branch` (`main`): lo que no esté en `main` no c
 
 **Miner.** Lee desde el día 1 del mes anterior (`start_date` vacío) y siembra una fila por orden:
 - **B2B (Amazon Business):** una orden es Business si tiene `IsBusinessOrder` o si Amazon ya emitió su CFDI. **Las Business las factura solo Amazon.**
-  - Con CFDI: se replica en Odoo con su UUID, receptor, uso, forma de pago y fecha. **No se timbra**, porque Amazon no da el XML.
+  - Con CFDI: se replica en Odoo con su UUID, receptor, uso, forma de pago y fecha. **No se timbra**, porque Amazon no da el XML. Desde el 27-nov Amazon factura todas las Business: si el cliente no pidió factura, su CFDI viene a RFC genérico (XAXX010101000) y se registra al cliente Público en General (13436), igual en AMZB.
+  - Varios CFDI por orden: uno por envío, emparejados por importe. Si Amazon pagó una promoción proporcional (CFDI = 85 % del envío, AB-1275/1277), se emparejan con el envío escalado por la proporción total.
   - Sin CFDI: `B2B_SIN_CFDI`. No se factura; en cuanto Amazon emita el CFDI, se vincula.
 - **B2C:** lo timbramos nosotros a público general (partner 13436). Antes espera **6 días de gracia desde la compra** (`PurchaseDate`) por si el cliente autofactura, y la orden tiene que estar cobrada.
 
@@ -75,6 +77,7 @@ Luego, por orden, con candado `PROCESSING`:
 5b. **Liberación parcial** (24-nov): la SO coincide con lo que pagó el cliente pero Amazon solo liberó parte de las piezas → `LIBERACION_PARCIAL`, se reevalúa cada corrida y se factura cuando Amazon libera todo. En el cierre de mes la venta del mes anterior se factura por lo que pagó el cliente, con fecha del último día.
 6. **Kits:** en SO cancelada, la línea se crea sin liga a la SO (para que tome costo) y se religa después de publicar.
 7. **Centavo:** en B2B se ajusta la línea de IVA al CFDI de Amazon. **En B2C nunca**: el PAC lo rechaza (CFDI40119). Ese centavo lo salda 03.
+7b. **UUID y CxC confirmados leyendo** (27-nov): si el write del UUID de Amazon o de la CxC no quedó (502 de Odoo, INV/2026/286552), se reintenta una vez; si sigue sin quedar, el borrador se borra y la orden vuelve a pendiente. Nunca se publica una B2B sin UUID.
 8. Publica, timbra (B2C) y concilia la 205.06.003 contra la salida de almacén (`conciliar_salida`).
 9. **B2B en el diario AMZB** (24-nov): la factura que replica el CFDI de Amazon va al diario `AMZB` (`AMZ_B2B_JOURNAL_CODE`) y se llama como el CFDI (`AB-1245`). Lleva la fecha de factura del CFDI; la fecha contable la pone Odoo y respeta el candado (si el mes del CFDI está cerrado, cae en el primer día abierto). Las anteriores, que quedaron en INV/, se pasan con `test/.../amazon/16_traslado_amzb.py` (uso único).
 
@@ -89,7 +92,8 @@ Luego, por orden, con candado `PROCESSING`:
 
 - `payment_id = <settlement_id>:<order_id>`. Un cobro es una orden en un settlement. Amazon libera **por pieza**, así que una factura puede quedar pagada parcialmente hasta el siguiente settlement.
 - 03 registra el pago por lo liberado en el diario AMZ (102.02.008 LIBERACIONES AMAZON PENDIENTES DE PROCESAR).
-  - **Hasta ±$0.15 por factura** contra lo liberado: se salda en el mismo pago contra 704.23.001.
+  - **Hasta ±$1.00 por factura** contra lo liberado (desde el 27-nov; antes $0.15): se salda en el mismo pago contra 704.23.001. Es el mismo margen con el que 01 valida el total antes de timbrar.
+  - **Cobro híbrido** (Jero, 26-nov): las facturas que creó el portal (usuario Public user) desde el 1-oct con la 105.01.001 se cobran contra esa cuenta; el débito sigue en 102.02.008. `AMZ_COBRO_HIBRIDO_HASTA` = fecha desde la que el portal ya pone 105.01.006.
   - **Excedente:** si es promoción confirmada, va a un asiento `AUTOPROMO:<settlement>:<orden>` (403.01.002 + 208.01.001). Nunca se aplica a la factura más que su saldo.
 - 03 busca la SO en `mkp_billing_prod`. Un cobro de una orden que 01 nunca leyó queda en `NO_INVOICE`.
 - **Business sin el CFDI de Amazon vinculado** (`PENDING_B2B_LINK`, `B2B_FACTURADA_PG`, `B2B_SIN_CFDI`, o cualquier orden con `IsBusinessOrder` que no esté en `ODOO_B2B_LINKED`): el cobro espera en `NO_INVOICE`. Así nunca se aplica a una factura nuestra que Finanzas va a cancelar. El resto de los cobros sigue aplicándose.
