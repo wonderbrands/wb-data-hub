@@ -152,6 +152,9 @@ SIN_REEMBOLSO_ORDERS = {o.strip() for o in os.getenv("SIN_REEMBOLSO_ORDERS", ","
 # Reconsulta de la orden en MeLi cuando la NC relaciona una factura que no está en Odoo (fila 7).
 # APAGADA por defecto: el 06 corre solo en productivo, y las sustituciones entran con el VoBo de Finanzas
 # (ventana de reapertura). Se enciende con RECONSULTA=true en el flujo. Apagada, todo queda como antes.
+# Reapertura de periodos: con CANDADO_EXCEPCION=true se respetan las excepciones al candado vigentes en Odoo
+# (account.lock_exception, para todos o para este usuario). Apagado por defecto: Kestra sigue con el candado general.
+CANDADO_EXCEPCION = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
 RECONSULTA        = os.getenv("RECONSULTA", "false").strip().lower() == "true"
 ML_SALE_URL       = "https://api.mercadolibre.com/invoices/io/documents/stream/order/{order_id}/xml"
 JOURNAL_CODE_INV  = os.getenv("JOURNAL_CODE_INV", STORE.get('invoice_journal_code') or "MELI")   # F2 de la sustitución
@@ -352,6 +355,18 @@ def load_config(odoo):
         if not odoo.one('account.account', acc(code), ['reconcile'])['reconcile']:
             raise RuntimeError(f"La cuenta {code} no permite conciliación")
     company = odoo.read('res.company', [], ['fiscalyear_lock_date', 'tax_lock_date', 'sale_lock_date'])[0]
+    if CANDADO_EXCEPCION:
+        now_utc = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        for f in ('fiscalyear_lock_date', 'tax_lock_date', 'sale_lock_date'):
+            if not company[f]:
+                continue
+            exc = odoo.read('account.lock_exception', [('company_id', '=', company['id']), ('lock_date_field', '=', f),
+                                                       '|', ('user_id', '=', False), ('user_id', '=', odoo.uid),
+                                                       '|', ('end_datetime', '=', False), ('end_datetime', '>', now_utc)], ['lock_date'])
+            dates = [e['lock_date'] for e in exc if e.get('lock_date')]
+            if dates and min(dates) < company[f]:
+                log.info(f"Excepción al candado en {f}: {company[f]} -> {min(dates)}")
+                company[f] = min(dates)
     cfg['lock_date'] = max([d for d in (company['fiscalyear_lock_date'], company['tax_lock_date'], company['sale_lock_date']) if d] or [''])
     return cfg
 

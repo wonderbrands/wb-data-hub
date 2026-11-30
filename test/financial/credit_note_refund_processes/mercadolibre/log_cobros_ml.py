@@ -57,26 +57,48 @@ else:
 db.close()
 
 memo_field = "memo" if "memo" in M.execute_kw(DB, UID, PWD, "account.payment", "fields_get", [], {"attributes": ["type"]}) else "communication"
-out = []
+journal_mp = sr("account.journal", [("code", "=", os.getenv("MP_JOURNAL_CODE", "MP"))], ["id"])[0]["id"]
+PAY_FIELDS = [memo_field, "name", "amount", "move_id", "reconciled_invoice_ids", "date"]
+out, used = [], set()
 for i in range(0, len(found), 200):
     chunk = found[i:i + 200]
-    pays = {p[memo_field]: p for p in sr("account.payment", [(memo_field, "in", [f"MP {r[0]}" for r in chunk])],
-                                         [memo_field, "name", "amount", "move_id", "reconciled_invoice_ids", "date"])}
+    pays = {p[memo_field]: p for p in sr("account.payment", [(memo_field, "in", [f"MP {r[0]}" for r in chunk])], PAY_FIELDS)}
+    # Pagos sin memo 'MP <id>': el 04 anterior (hasta el 23-nov ~17:00 CDMX) no lo ponía. Se cruzan como el 04
+    # detecta duplicados: diario MP + fecha de liberación + monto + conciliado con la factura de la SO.
+    sin_memo = [r for r in chunk if f"MP {r[0]}" not in pays and r[2] and r[4] and str(r[5]).startswith("ODOO_PAID")]
+    invs, cands = {}, []
+    if sin_memo:
+        for v in sr("account.move", [("invoice_origin", "in", list({r[2] for r in sin_memo})), ("move_type", "=", "out_invoice"),
+                                     ("state", "=", "posted")], ["id", "invoice_origin"]):
+            invs.setdefault(v["invoice_origin"], set()).add(v["id"])
+        cands = sr("account.payment", [("journal_id", "=", journal_mp), ("state", "!=", "canceled"),
+                                       ("date", "in", list({r[4].strftime("%Y-%m-%d") for r in sin_memo})),
+                                       ("amount", "in", list({round(float(r[3]), 2) for r in sin_memo}))], PAY_FIELDS)
     for pid, order, so, amount, rel, status, note, created in chunk:
-        p = pays.get(f"MP {pid}")
+        p, cruce = pays.get(f"MP {pid}"), "memo MP"
+        if not p and so and rel:
+            p = next((c for c in cands if c["id"] not in used and not str(c[memo_field] or "").startswith("MP ")
+                      and c["date"] == rel.strftime("%Y-%m-%d") and abs(c["amount"] - float(amount)) < 0.005
+                      and invs.get(so, set()) & set(c["reconciled_invoice_ids"])), None)
+            cruce = "diario+fecha+monto+factura" if p else ""
+        if p:
+            used.add(p["id"])
+        else:
+            cruce = ""
         inv = sr("account.move", [("id", "in", p["reconciled_invoice_ids"])], ["name"]) if p and p["reconciled_invoice_ids"] else []
         out.append({"Pago MP": pid, "Orden": order, "SO": so or "", "Factura": ", ".join(x["name"] for x in inv),
                     "Monto MP": float(amount), "Liberado": rel, "Estado flujo": status, "Nota": note or "",
                     "Carrito": "Sí" if (note or "").startswith("Carrito:") else "",
                     "Pago Odoo": p["name"] if p else "", "Asiento": p["move_id"][1] if p and p["move_id"] else "",
-                    "Monto aplicado": p["amount"] if p else "", "Fecha pago Odoo": p["date"] if p else "", "Registrado": created})
+                    "Monto aplicado": p["amount"] if p else "", "Fecha pago Odoo": p["date"] if p else "", "Cruce": cruce,
+                    "Registrado": created})
 for pid in missing:
     out.append({"Pago MP": pid, "Estado flujo": "NO REGISTRADO TODAVÍA"})
 stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
 path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "finanzas", f"Log_cobros_ML_{MODO}_{stamp}.csv")
 os.makedirs(os.path.dirname(path), exist_ok=True)   # finanzas/ no está en el repo
 cols = ["Pago MP", "Orden", "SO", "Factura", "Monto MP", "Liberado", "Estado flujo", "Nota", "Carrito", "Pago Odoo", "Asiento",
-        "Monto aplicado", "Fecha pago Odoo", "Registrado"]
+        "Monto aplicado", "Fecha pago Odoo", "Cruce", "Registrado"]
 with open(path, "w", newline="", encoding="utf-8-sig") as f:
     w = csv.DictWriter(f, fieldnames=cols)
     w.writeheader()
@@ -86,6 +108,9 @@ for r in out:
     k = r["Estado flujo"]
     n, a = summary.get(k, (0, 0.0))
     summary[k] = (n + 1, a + float(r.get("Monto MP") or 0))
+sin_pago = [r for r in out if str(r.get("Estado flujo", "")).startswith("ODOO_PAID") and not r.get("Pago Odoo")]
+print(f"Cruce: memo {sum(r.get('Cruce') == 'memo MP' for r in out)} | diario+fecha+monto+factura "
+      f"{sum(r.get('Cruce') == 'diario+fecha+monto+factura' for r in out)} | aplicados sin pago encontrado {len(sin_pago)}")
 print(f"Pagos: {len(out)} | " + " | ".join(f"{k}: {n} (${a:,.2f})" for k, (n, a) in sorted(summary.items(), key=lambda x: -x[1][0])))
 print(f"CSV: {path}")
 sys.exit(0)
