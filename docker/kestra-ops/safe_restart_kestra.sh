@@ -14,15 +14,18 @@
 # Que hace:
 #   1. Lista las ejecuciones activas (con minutos transcurridos) y pide confirmacion.
 #   2. SIGTERM a Kestra con `stop -t`: el scheduler deja de lanzar ejecuciones nuevas y el worker
-#      espera a que terminen las que lleva. Los crons que caigan durante el drenado SE SALTAN
-#      (recoverMissedSchedules: NONE); no se atrasan.
+#      espera a que terminen las que lleva. Los crons que caigan durante el drenado se SALTAN o se
+#      RECUPERAN al volver segun `recoverMissedSchedules` de cada trigger (NO validado: el 30-nov un
+#      trigger desbloqueado repitio todos los slots perdidos pese a la config global). La prueba de
+#      sandbox (test_drenado_cron) lo aclara; ver README.
 #   3. Candado: si despues de bajar Kestra queda algun contenedor de tarea vivo (un script de Python
 #      todavia corriendo), NO levanta Kestra (evita la doble corrida del incidente del 26-jul).
 #   4. Cierra las huerfanas y recrea Kestra (--force-recreate: toma el .env nuevo).
 #
-# Requisito: `stop_grace_period` y `kestra.server.terminationGracePeriod` en el compose/config de
-# Kestra iguales o mayores a --max-min (ver docker/kestra-ops/README.md). NO PROBADO en v2.0.3:
-# validar primero con el flujo de sandbox descrito en el README.
+# Requisito: `stop_grace_period` (compose) Y `kestra.server.terminationGracePeriod` (dentro de
+# KESTRA_CONFIGURATION) iguales o mayores a --max-min. Sin el segundo, Kestra se apaga solo a los
+# 5 min aunque Docker espere 4 h (ver docker/kestra-ops/README.md). NO PROBADO en v2.0.3: validar
+# primero con el flujo de sandbox descrito en el README.
 set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin
 COMPOSE_DIR="${COMPOSE_DIR:-/home/ubuntu}"
@@ -75,7 +78,12 @@ act=$(activas)
 if [ -n "$act" ]; then echo "flujo | estado | id | minutos"; echo "$act"; else echo "(ninguna)"; fi
 [ "${#huerfanas[@]}" -gt 0 ] && echo "Huerfanas a cerrar: ${huerfanas[*]}"
 echo
-echo "Aviso: los crons que caigan durante el drenado se SALTAN (no se atrasan)."
+echo "Aviso: durante el drenado no arranca nada nuevo; los crons perdidos se saltan o se recuperan"
+echo "       al volver segun recoverMissedSchedules (NO validado, ver README)."
+if ! docker compose config 2>/dev/null | grep -qi 'terminationGracePeriod'; then
+  echo "AVISO: no encontre terminationGracePeriod en la config de Kestra: Kestra se apagara a los"
+  echo "       5 min y matara lo que siga corriendo. Agregalo en KESTRA_CONFIGURATION (kestra.server)."
+fi
 echo "Aviso: espera maxima ${MAX_MIN} min; pasado ese tiempo Docker mata lo que siga vivo."
 
 [ "$DRY" -eq 1 ] && { echo "(--dry-run: no se toco nada)"; exit 0; }
@@ -138,4 +146,5 @@ docker compose up -d --force-recreate kestra
 rm -f "$OPS_DIR/.maintenance"
 echo "Kestra levantado. Espera ~1 min antes de usar la UI."
 echo "Verifica: contadores de concurrencia y que git_sync_flows vuelva a correr (cada 15 min)."
+[ "${#huerfanas[@]}" -gt 0 ] && echo "Si fix_execution.sh listo triggers ligados: Administracion > Triggers > Actions > Delete."
 exit "$rc"

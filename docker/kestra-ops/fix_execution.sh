@@ -154,3 +154,30 @@ else
   echo "ERROR: la correccion fallo y se hizo rollback. No se cambio nada."
   exit 1
 fi
+
+# Un trigger Schedule queda BLOQUEADO con el id de la ejecucion que lanzo. Cerrar la ejecucion en
+# la base no lo libera (el scheduler no se entera): el flujo deja de correr solo. Caso 25-30-nov-2026:
+# git_sync_flows estuvo 5 dias sin correr por esto. Solo se DETECTA (lectura); no se escribe en
+# `triggers` porque su esquema no esta validado. Si la consulta falla se avisa y se sigue.
+echo
+echo "=== Triggers ligados a estas ejecuciones (solo lectura) ==="
+hay=0
+for id in "$@"; do
+  if filas=$(pg -tA -F ' | ' 2>/dev/null <<SQL
+SELECT key FROM triggers WHERE value::text LIKE '%${id}%';
+SQL
+  ); then
+    [ -n "$filas" ] && { echo "$filas"; hay=1; }
+  else
+    echo "(no se pudo consultar la tabla triggers; revisalos a mano en la UI)"
+    hay=1
+  fi
+done
+if [ "$hay" -eq 1 ]; then
+  echo "AVISO: esos triggers siguen BLOQUEADOS por una ejecucion ya cerrada; su flujo NO correra solo."
+  echo "Al levantar Kestra: Administracion > Triggers > fila del trigger > Actions > Delete"
+  echo "(borra solo el estado del trigger y lo reinicia desde 'ahora'). Unlock, sin"
+  echo "recoverMissedSchedules: NONE en el flujo, repite TODOS los slots perdidos (paso el 30-nov)."
+else
+  echo "(ninguno)"
+fi
