@@ -41,7 +41,7 @@ class ErrorsAndSummaryFilter(logging.Filter):
 
 
 # ── Parámetros por variables de entorno ────────────────────────
-# Credenciales Odoo (definidas en flows/wonderbrands/financial/mercadolibre/ml_billing_process_flow.yml
+# Credenciales Odoo (definidas en flows/wonderbrands/financial/billing_processes/mercadolibre/ml_billing_process_flow.yml
 # y ml_oficiales_billing_process_flow.yml)
 ODOO_URL      = os.getenv("ODOO_URL")
 ODOO_DB       = os.getenv("ODOO_DB")
@@ -65,9 +65,19 @@ if LOG_ERRORS_AND_SUMMARY:
 STORE                   = get_store_config()
 MKP_MARKETPLACE         = STORE['marketplace']
 ACCOUNT_CODE_CXC_ML     = STORE['account_code_cxc']
+# Finanzas (12/24-nov): los CFDI de terceros entran a su diario (MELI / MLOF) con nombre = serie-folio del CFDI,
+# nunca al diario de facturas de Somos Reyes (Odoo numera el diario desde el folio más alto). Sin serie-folio
+# en el XML, la factura entra al diario por defecto como hasta hoy y se reporta. THIRD_PARTY_JOURNAL=false lo apaga.
+INVOICE_JOURNAL_CODE    = os.getenv("INVOICE_JOURNAL_CODE", STORE.get('invoice_journal_code') or '')
+THIRD_PARTY_JOURNAL     = os.getenv("THIRD_PARTY_JOURNAL", "true").strip().lower() == "true"
 
 PARTNER_ID_PUBLICO_GENERAL = int(os.getenv("PARTNER_ID_PUBLICO_GENERAL", "13436"))
-TAX_ID_MARKETPLACES     = int(os.getenv("TAX_ID_MARKETPLACES", "38"))
+# IVA 16% de venta AL COBRO (Finanzas, correo de Jero del 25-nov-2026, A1): el IVA de la factura queda en la
+# transitoria 209.01.001 (trasladado NO cobrado) y Odoo lo pasa a la 208.01.001 cuando 04 concilia el cobro
+# (asiento de base de flujo). Antes era el 38 "IVA(16%) Marketplaces", directo a la 208.01.001 al facturar.
+# validar_impuesto() aborta la corrida si el impuesto no es así en Odoo.
+TAX_ID_MARKETPLACES     = int(os.getenv("TAX_ID_MARKETPLACES", "14"))
+ACCOUNT_IVA_NO_COBRADO  = "209.01.001"
 BATCH_LIMIT             = int(os.getenv("BATCH_LIMIT", "40"))            # Facturas por lote
 MAX_WORKERS             = int(os.getenv("MAX_WORKERS", "1"))             # Hilos concurrentes
 SLEEP_BETWEEN_BATCHES   = int(os.getenv("SLEEP_BETWEEN_BATCHES", "10"))  # Segundos de respiro tras cada lote
@@ -209,6 +219,24 @@ def get_account_id(models, db, uid, pwd, code):
     if not acc:
         raise Exception(f"¡ALERTA! No se encontró la cuenta contable con código {code} en Odoo.")
     return acc[0]
+
+
+def validar_impuesto(models):
+    """El IVA tiene que ser al cobro y pasar por la 209.01.001 (A1 de Finanzas). Si alguien cambia el
+    impuesto en Odoo, no se factura con el equivocado: la corrida se detiene antes de tomar registros."""
+    t = models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.tax', 'read', [[TAX_ID_MARKETPLACES]],
+                          {'fields': ['name', 'amount', 'type_tax_use', 'tax_exigibility',
+                                      'cash_basis_transition_account_id']})
+    if not t:
+        raise Exception(f"No existe el impuesto {TAX_ID_MARKETPLACES} (TAX_ID_MARKETPLACES) en {ODOO_DB}.")
+    t = t[0]
+    transitoria = (t['cash_basis_transition_account_id'] or [None, ''])[1] or ''
+    if (t['type_tax_use'] != 'sale' or float(t['amount']) != 16 or t['tax_exigibility'] != 'on_payment'
+            or not transitoria.startswith(ACCOUNT_IVA_NO_COBRADO)):
+        raise Exception(f"El impuesto {TAX_ID_MARKETPLACES} ({t['name']}) no es IVA 16% de venta al cobro "
+                        f"con transitoria {ACCOUNT_IVA_NO_COBRADO} (exigibilidad {t['tax_exigibility']}, "
+                        f"transitoria {transitoria or 'ninguna'}). Revisar TAX_ID_MARKETPLACES.")
+    return t
 
 
 # -------------------------------------------------------------------------------
@@ -437,6 +465,9 @@ def process_single_invoice(record, context):
                 'l10n_mx_edi_payment_policy': metodo_pago,
             }
 
+            if context.get('invoice_journal_id') and xml_parsed.get('serie') and xml_parsed.get('folio'):
+                invoice_vals['journal_id'] = context['invoice_journal_id']
+                invoice_vals['name'] = f"{xml_parsed['serie']}-{xml_parsed['folio']}"   # serie-folio del CFDI de MeLi
             if invoice_date:
                 invoice_vals['invoice_date'] = invoice_date
                 invoice_vals['date'] = invoice_date
@@ -586,6 +617,14 @@ def process_batch_concurrently():
         # Cache de Métodos de pago
         pm_data = models.execute_kw(odoo_db, uid, odoo_pwd, 'l10n_mx_edi.payment.method', 'search_read', [[]], {'fields': ['id', 'code']})
         payment_methods_cache = {pm['code']: pm['id'] for pm in pm_data}
+
+        invoice_journal_id = False
+        if THIRD_PARTY_JOURNAL and INVOICE_JOURNAL_CODE:
+            j = models.execute_kw(odoo_db, uid, odoo_pwd, 'account.journal', 'search',
+                                  [[('code', '=', INVOICE_JOURNAL_CODE), ('type', '=', 'sale')]], {'limit': 1})
+            invoice_journal_id = j[0] if j else False
+            if not j:
+                log.warning(f"No existe el diario {INVOICE_JOURNAL_CODE}: las facturas entran al diario por defecto.")
 
     except Exception as e:
         log.error(f"Error de conexión inicial con Odoo: {e}")
@@ -737,6 +776,8 @@ def process_batch_concurrently():
                 ns = {'cfdi': 'http://www.sat.gob.mx/cfd/4', 'tfd': 'http://www.sat.gob.mx/TimbreFiscalDigital'}
 
                 parsed['forma_pago_code'] = root.get('FormaPago', '03')
+                parsed['serie'] = root.get('Serie') or ''
+                parsed['folio'] = root.get('Folio') or ''
                 parsed['metodo_pago'] = root.get('MetodoPago', 'PUE')
                 parsed['total_xml'] = float(root.get('Total', 0.0))
 
@@ -801,7 +842,8 @@ def process_batch_concurrently():
         'models': models,
         'so_map': so_map, 'lines_map': lines_map, 'invoice_map': invoice_map,
         'partner_map': partner_map, 'xml_parsed_map': xml_parsed_map,
-        'payment_methods_cache': payment_methods_cache
+        'payment_methods_cache': payment_methods_cache,
+        'invoice_journal_id': invoice_journal_id,
     }
 
     ready_to_post_list = []
@@ -930,6 +972,13 @@ if __name__ == "__main__":
     log.info(f"=== Iniciando Inyección CONCURRENTE de Facturas ML a Odoo "
              f"| {STORE['seller_name']} ({STORE['seller_id']}) -> {MKP_MARKETPLACE}, CxC {ACCOUNT_CODE_CXC_ML} ===")
     validate_env()
+
+    # IVA al cobro (209.01.001): FAIL-CLOSED. Si no se puede confirmar, no se factura.
+    try:
+        validar_impuesto(OdooModelProxy(ODOO_URL, ODOO_DB, ODOO_USER, ODOO_PASSWORD))
+    except Exception as e:
+        log.error(f"ABORTADO antes de facturar: {e}")
+        raise SystemExit(1)
 
     # Al arrancar la ejecución, se limpia el set de IDs especiales reintentados
     with retried_lock:

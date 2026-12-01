@@ -24,7 +24,7 @@ El descuadre contra el deposito real son las comisiones de Amazon.
 Dos asientos adicionales (revision del lote 4, oct-2026):
 
   Centavo de redondeo -- dentro del mismo pago, write-off nativo del wizard:
-    105.01.006 contra AMZ_ACCOUNT_REDONDEO hasta +-0.15. La factura queda
+    105.01.006 contra AMZ_ACCOUNT_REDONDEO hasta +-1.00. La factura queda
     "Pagado" y el pago es exactamente lo liberado.
 
   Promocion pagada por Amazon -- asiento aparte, ref AUTOPROMO:<stl>:<orden>,
@@ -124,7 +124,30 @@ TOLERANCE = 0.02        # centavos de tolerancia al comparar importes
 # 3,398) porque el precio de la SO no coincide con el que cobro Amazon. Antes
 # era un centavo y esas facturas quedaban abiertas por la diferencia.
 # Sin AMZ_ACCOUNT_REDONDEO la corrida aborta (ver preparar_contexto).
-TOLERANCIA_REDONDEO = 0.15
+#
+# $1.00 desde el 27-nov-2026 (sugerencia de Jero, hoja de ruta punto 6): 01
+# valida el total contra Amazon con +-$1 antes de crear y timbrar, asi que una
+# diferencia de, por ejemplo, $0.40 se timbraba y quedaba abierta en la CxC.
+# Mismo margen en la factura y en el cobro.
+TOLERANCIA_REDONDEO = float(os.getenv('AMZ_TOLERANCIA_REDONDEO', '1.00'))
+
+# =============================================================================
+# COBRO HIBRIDO: FACTURAS DEL PORTAL EN 105.01.001 (Jero, 26-nov, opcion b)
+# =============================================================================
+# El autofacturador del portal pone 105.01.001 Clientes nacionales en vez de la
+# CxC de Amazon: 385 facturas desde el 1-oct, y en octubre ya se les aplicaron
+# 140 cobros. Corregir la cuenta de cada factura implica pasarla a borrador
+# (recalcula el costo y el CFDI ya esta timbrado). Finanzas eligio no tocarlas:
+# para las facturas que creo el portal (usuario Public user) desde el 1-oct y
+# hasta que salga el autofacturador corregido, el cobro se aplica contra la
+# CxC que trae la factura. El debito sigue en 102.02.008. Cualquier otra
+# factura fuera de 105.01.006 sigue en CXC_INCORRECTA.
+# AMZ_COBRO_HIBRIDO_HASTA: fecha (AAAA-MM-DD) desde la que el portal ya pone
+# 105.01.006; vacio = sin tope.
+COBRO_HIBRIDO = os.getenv('AMZ_COBRO_HIBRIDO', '1').strip() == '1'
+COBRO_HIBRIDO_DESDE = '2026-10-01'
+COBRO_HIBRIDO_HASTA = os.getenv('AMZ_COBRO_HIBRIDO_HASTA', '').strip()
+ACCOUNT_CLIENTES_NACIONALES = '105.01.001'
 
 # =============================================================================
 # EXCEDENTE: PROMOCIONES PAGADAS POR AMAZON (D3)
@@ -390,12 +413,26 @@ def buscar_factura(odoo, so_name):
           ('move_type', '=', 'out_invoice'),
           ('state', '=', 'posted')]],
         {'fields': ['id', 'name', 'amount_total', 'amount_residual',
-                    'payment_state', 'ref', 'l10n_mx_edi_cfdi_uuid'],
+                    'payment_state', 'ref', 'l10n_mx_edi_cfdi_uuid',
+                    'create_uid', 'invoice_date'],
          'order': 'id asc'})
 
 
-def cxc_fuera_de_amazon(odoo, facturas, cuenta_cxc):
-    """[(factura, cuenta)] de las facturas cuya CxC no es la de Amazon."""
+def es_del_portal_hibrido(factura, cuenta, ctx):
+    """True si el cobro se puede aplicar contra la 105.01.001 de la factura
+    (ver COBRO HIBRIDO)."""
+    if not (COBRO_HIBRIDO and ctx.get('usuario_portal') and ctx.get('cuenta_nacionales')):
+        return False
+    fecha = str(factura.get('invoice_date') or '')
+    return (cuenta == ctx['cuenta_nacionales']
+            and (factura.get('create_uid') or [None])[0] == ctx['usuario_portal']
+            and fecha >= COBRO_HIBRIDO_DESDE
+            and (not COBRO_HIBRIDO_HASTA or fecha < COBRO_HIBRIDO_HASTA))
+
+
+def cxc_fuera_de_amazon(odoo, facturas, cuenta_cxc, ctx=None):
+    """[(factura, cuenta)] de las facturas cuya CxC no es la de Amazon (ni la
+    105.01.001 de una factura del portal, ver COBRO HIBRIDO)."""
     if not facturas:
         return []
     lineas = odoo.execute_kw(
@@ -403,9 +440,11 @@ def cxc_fuera_de_amazon(odoo, facturas, cuenta_cxc):
         [[('move_id', 'in', [f['id'] for f in facturas]),
           ('account_type', '=', 'asset_receivable')]],
         {'fields': ['move_id', 'account_id']})
-    nombres = {f['id']: f['name'] for f in facturas}
-    return sorted({(nombres[l['move_id'][0]], l['account_id'][1])
-                   for l in lineas if l['account_id'][0] != cuenta_cxc})
+    por_id = {f['id']: f for f in facturas}
+    return sorted({(por_id[l['move_id'][0]]['name'], l['account_id'][1])
+                   for l in lineas if l['account_id'][0] != cuenta_cxc
+                   and not es_del_portal_hibrido(por_id[l['move_id'][0]],
+                                                 l['account_id'][0], ctx or {})})
 
 
 def quitar_neutralizadas(odoo, so_name, facturas):
@@ -947,8 +986,21 @@ def preparar_contexto(odoo):
                         "parcial. Definirla antes de correr.")
     ctx = {'cuenta_redondeo': get_account_id(odoo, ACCOUNT_REDONDEO),
            'cuenta_cxc': get_account_id(odoo, ACCOUNT_AMAZON_CXC),
-           'cuentas': None}
-    log.info(f"Ajuste de centavo contra la cuenta {ACCOUNT_REDONDEO}.")
+           'cuentas': None, 'usuario_portal': None, 'cuenta_nacionales': None}
+    log.info(f"Ajuste de hasta ${TOLERANCIA_REDONDEO:.2f} por factura contra la cuenta "
+             f"{ACCOUNT_REDONDEO}.")
+    if COBRO_HIBRIDO:
+        portal = odoo.execute_kw('ir.model.data', 'search_read',
+                                 [[('module', '=', 'base'), ('name', '=', 'public_user')]],
+                                 {'fields': ['res_id'], 'limit': 1})
+        if not portal:
+            raise Exception("No se encontro el usuario del portal (base.public_user): "
+                            "sin el, el cobro hibrido no puede distinguir las facturas del portal.")
+        ctx['usuario_portal'] = portal[0]['res_id']
+        ctx['cuenta_nacionales'] = get_account_id(odoo, ACCOUNT_CLIENTES_NACIONALES)
+        log.info(f"Cobro hibrido: facturas del portal (usuario {ctx['usuario_portal']}) "
+                 f"desde {COBRO_HIBRIDO_DESDE} hasta {COBRO_HIBRIDO_HASTA or 'sin tope'} "
+                 f"se cobran contra su {ACCOUNT_CLIENTES_NACIONALES}.")
 
     if PROMO_MODO not in ('off', 'observar', 'asentar'):
         raise Exception(f"AMZ_PROMO_MODO='{PROMO_MODO}' invalido "
@@ -1075,7 +1127,7 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     # $878K): el cobro de Amazon terminaba ahi. Solo se cobra contra 105.01.006;
     # si no, se aparta y se avisa. CXC_INCORRECTA no se reintenta: Contabilidad
     # corrige la cuenta de la factura y regresa la fila a PENDING.
-    fuera = cxc_fuera_de_amazon(odoo, abiertas, ctx['cuenta_cxc'])
+    fuera = cxc_fuera_de_amazon(odoo, abiertas, ctx['cuenta_cxc'], ctx)
     if fuera:
         detalle = ', '.join(f"{n} ({c})" for n, c in fuera)
         log.warning(f"{so_name}: CxC distinta de {ACCOUNT_AMAZON_CXC}: {detalle}. "
