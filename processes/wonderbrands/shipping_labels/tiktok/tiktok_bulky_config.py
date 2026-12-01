@@ -414,6 +414,9 @@ SHEET_MANUAL_HEADERS = [
     'Time-stamp', 'Seller Name', 'Order date', 'ID TikTok', 'ID Odoo', 'Status',
     'Reason', 'Attemps', 'SKU(s)', 'Carrier', 'Total cost shipping',
     'Total order', 'Ratio',
+    # Columna 14: las 3 cotizaciones más baratas para que CS decida a mano
+    # (la llena _shared/manual_quote.py). Se crea sola si la pestaña no la tiene.
+    'Cotizaciones_CS',
 ]
 
 # Columna (1-based) que identifica la orden en cada pestaña. Es la llave que

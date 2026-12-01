@@ -30,6 +30,7 @@ from _00_shipping_labels_db import (
     sku_shipping_cost_from_rates,
 )
 import pricing_check
+import manual_quote
 from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run, add, count
@@ -853,10 +854,79 @@ def authenticate_google_sheets():
         return None
 
 
-def log_to_sr_sheet(sh_sr, sheet_name: str, row_data: list):
+# --- COTIZACIÓN DE REFERENCIA PARA CUSTOMER SERVICE ---
+# Hojas donde CS decide a mano (aceptar guía, generarla o reprocesar). Cada fila
+# nueva lleva en `Cotizaciones_CS` las 3 opciones más baratas, o SIN_COTIZACION.
+MANUAL_QUOTE_SHEETS = ('Sin_cobertura', 'Costo_guia_excesivo',
+                       'SO_no_bloqueadas / canceladas', 'PICK-pendiente')
+_QUOTE_COLS = {}  # hoja -> nº de columna (None = no disponible); 1 resolución por corrida
+
+
+def get_quote_col(sh_sr, sheet_name: str):
+    """
+    Columna (1-based) de `Cotizaciones_CS` en la hoja; la crea al final de los
+    encabezados si falta. En `Costo_guia_excesivo` nunca queda antes de la columna
+    siguiente a `Estado` (la usa el VoBo y, sin encabezado, se asume la I).
+    Devuelve None si no se puede garantizar: en ese caso la fila sale como siempre.
+    """
+    if sheet_name not in _QUOTE_COLS:
+        try:
+            worksheet = sh_sr.worksheet(sheet_name)
+            min_col = COSTO_EXCESIVO_ESTADO_COL + 1 if sheet_name == 'Costo_guia_excesivo' else 1
+            _QUOTE_COLS[sheet_name] = manual_quote.ensure_quote_header(worksheet, min_col=min_col)
+        except Exception as e:
+            logger.error(f"Cotización manual: no se pudo abrir '{sheet_name}': {e}")
+            _QUOTE_COLS[sheet_name] = None
+    return _QUOTE_COLS[sheet_name]
+
+
+def build_order_quote_cell(order: dict, quote_reason: str = None) -> str:
+    """
+    Cotiza la orden de Mirakl y devuelve el texto de la celda. `quote_reason`
+    se usa cuando ya se sabe que no hay precio posible (no vuelve a llamar a la
+    API). Nunca lanza: registrar la orden en la hoja es lo importante.
+    """
+    if quote_reason:
+        return manual_quote.no_quote_cell(quote_reason)
+    try:
+        customer = order.get('customer') or {}
+        shipping_addr = customer.get('shipping_address') or {}
+        full_name = f"{(customer.get('firstname') or '').strip()} {(customer.get('lastname') or '').strip()}".strip()
+        recipient_data = {
+            "name": full_name or "Cliente Coppel", "company": "",
+            "email": customer.get('customer_notification_email') or 'no-email@coppel.com',
+            "phone": (shipping_addr.get('phone') or '0000000000')[:10],
+            "street1": shipping_addr.get('street_1') or '.',
+            "street2": shipping_addr.get('street_2') or '',
+            "city": shipping_addr.get('city') or '',
+            "state": shipping_addr.get('state') or '',
+            "country": shipping_addr.get('country') or 'MX',
+            "zip": shipping_addr.get('zip_code') or '',
+        }
+        items = [{
+            "sku": line['offer_sku'], "quantity": int(line['quantity']),
+            "price": float(line['price']), "name": line.get('product_title') or 'Producto Coppel',
+        } for line in order.get('order_lines', [])]
+    except Exception as e:
+        logger.error(f"Cotización manual: datos de la orden {order.get('order_id')} no legibles: {e}")
+        return manual_quote.no_quote_cell(manual_quote.REASON_BAD_ORDER_DATA)
+
+    if not items:
+        return manual_quote.no_quote_cell(manual_quote.REASON_NO_SKUS)
+    if not recipient_data['zip']:
+        return manual_quote.no_quote_cell(manual_quote.REASON_NO_ADDRESS)
+    return manual_quote.build_quote_cell(
+        {"origin": {"zip": ORIGIN_ZIP, "country": "MX"}, "destination": recipient_data, "items": items},
+        API_URL_LIVE_RATES, API_AUTH,
+    )
+
+
+def log_to_sr_sheet(sh_sr, sheet_name: str, row_data: list, quote_cell: str = None):
     """
     Registra una fila de datos en una hoja específica del SPREADSHEET_ID_SR.
     Añade un timestamp (Fecha_Log) al inicio de la fila.
+    Con `quote_cell`, lo escribe en la columna `Cotizaciones_CS` de la hoja
+    (rellenando con vacíos hasta ella para no pisar columnas como `Estado`).
     INCLUYE: Mecanismo de seguridad para verificar dónde se escribió.
     """
     if not sh_sr:
@@ -866,6 +936,14 @@ def log_to_sr_sheet(sh_sr, sheet_name: str, row_data: list):
     # Preparar datos
     log_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     full_row_data = [log_time] + row_data
+
+    if quote_cell:
+        quote_col = get_quote_col(sh_sr, sheet_name)
+        padded = manual_quote.pad_row_to_column(full_row_data, quote_col, quote_cell) if quote_col else None
+        if padded:
+            full_row_data = padded
+        else:
+            logger.warning(f"Cotización manual: no se escribe en '{sheet_name}' (columna no disponible u ocupada).")
 
     try:
         # Refrescamos la selección de la hoja para evitar objetos 'stale'
@@ -1265,7 +1343,9 @@ def procesar_ordenes_coppel(run=None):
             continue
 
         # Función auxiliar para registrar en Sheets y DB evitando el spam
-        def smart_log(sheet_name, data):
+        def smart_log(sheet_name, data, quote_reason=None):
+            # `quote_reason`: motivo por el que ya se sabe que no hay cotización
+            # posible (evita repetir la llamada a la API que acaba de fallar).
             # Registro de la corrida: una orden por pestaña de resultado.
             count(run, sheet_name)
             if sheet_name == 'Guias_generadas':
@@ -1276,7 +1356,12 @@ def procesar_ordenes_coppel(run=None):
             if db_sheet == sheet_name:
                 logger.info(f"  -> Orden {order_id}: Ya registrada en '{sheet_name}'. Evitando spam en Sheets.")
             else:
-                log_to_sr_sheet(sh_sr, sheet_name, data)
+                # La cotización se calcula solo cuando la fila se va a crear: una
+                # orden que sigue en la misma hoja no se recotiza cada hora.
+                quote_cell = None
+                if sh_sr and manual_quote.is_enabled() and sheet_name in MANUAL_QUOTE_SHEETS:
+                    quote_cell = build_order_quote_cell(order, quote_reason)
+                log_to_sr_sheet(sh_sr, sheet_name, data, quote_cell)
                 update_order_db_sheet(conn, order_id, sheet_name, data)
 
         # Extracción de SKUs
@@ -1404,7 +1489,7 @@ def procesar_ordenes_coppel(run=None):
             reason = f"Error al extraer datos de Mirakl: {e}"
             logger.error(f"Orden {order_id}: {reason}")
             log_data = [fecha_orden, order_id, so_name, skus_str, reason]
-            smart_log('Sin_cobertura', log_data)
+            smart_log('Sin_cobertura', log_data, quote_reason=manual_quote.REASON_BAD_ORDER_DATA)
             continue
 
         # --- PASO B: Cotizar (Multi-Caja) ---
@@ -1417,7 +1502,7 @@ def procesar_ordenes_coppel(run=None):
             if best_rates_map == None:
                 reason = "API no devolvió tarifas válidas"
                 log_data = [fecha_orden, order_id, so_name, skus_str, reason]
-                smart_log('Sin_cobertura', log_data)
+                smart_log('Sin_cobertura', log_data, quote_reason=manual_quote.REASON_NO_COVERAGE)
                 continue
             elif best_rates_map == 'CONNECTION-ERROR':
                 reason = "Error conexión con API SRS"
