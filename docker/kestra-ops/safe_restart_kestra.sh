@@ -156,20 +156,22 @@ if [ -n "$extra" ]; then
 fi
 
 # --- 3. Ejecuciones que siguen "vivas" en la base con Kestra ya detenido ---
-# OJO (validado el 30-nov-2026): tras un drenado LIMPIO es NORMAL que queden aqui ejecuciones cuyo
-# trabajo ya termino (el executor se detuvo y no las cerro) o que no llegaron a iniciar su primera
-# tarea. Responder SI las marca KILLED y BLOQUEA su trigger (hay que hacer Unlock). Si se reanudan
-# al subir Kestra cuando se contesta que no, NO esta validado.
+# OJO (validado el 30-nov y el 1-dic-2026): tras un drenado LIMPIO es NORMAL que queden aqui
+# ejecuciones cuyo trabajo ya termino (el executor se detuvo y no las cerro). RESPONDER QUE NO es lo
+# recomendado: Kestra las retoma y las cierra en SUCCESS al subir (validado con coffee_etl_live).
+# Responder SI las marca KILLED y BLOQUEA su trigger (hay que hacer Unlock). Sin validar: ejecuciones
+# cuya primera tarea no llego a iniciar o con tareas de primer nivel pendientes.
 resto=$(activas)
 if [ -n "$resto" ]; then
   echo "AVISO: con Kestra detenido siguen 'vivas' en la base estas ejecuciones:"
   echo "flujo | estado | id | minutos"; echo "$resto"
   echo "Es NORMAL: durante el drenado el worker termina los scripts pero el executor ya no cierra la"
-  echo "ejecucion, y los flujos con varias tareas no avanzan a la siguiente. SI las marca KILLED (el"
-  echo "trabajo ya hecho no se pierde) pero deja BLOQUEADO el trigger de cada una: tendras que hacer"
-  echo "Unlock en Administracion > Triggers. Otra respuesta las deja (no validado si se reanudan)."
+  echo "ejecucion. RECOMENDADO: responde que NO; al subir, Kestra las retoma y las cierra en SUCCESS"
+  echo "(validado 1-dic con coffee_etl_live). SI las marca KILLED y deja BLOQUEADO el trigger de cada"
+  echo "una (tendras que hacer Unlock en Administracion > Triggers). Si ya con Kestra arriba alguna"
+  echo "no avanza, cierrala despues con: safe_restart_kestra.sh <ID>."
   echo "Si eran flujos de facturacion/cobros, revisa Odoo (OdooWriteUncertain) antes de relanzarlos."
-  read -r -p "Cerrarlas como KILLED? Escribe SI (cualquier otra cosa = dejarlas, lo seguro): " ans2
+  read -r -p "Cerrarlas como KILLED? Escribe SI (cualquier otra cosa = dejarlas, RECOMENDADO): " ans2
   if [ "$ans2" = "SI" ]; then
     ids_resto=$(echo "$resto" | awk -F' [|] ' '{print $3}')
     for id in $ids_resto; do huerfanas+=("$id"); done

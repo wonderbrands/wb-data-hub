@@ -67,9 +67,16 @@ variable `IGNORAR_CONTENEDORES`. Si despues de ~5 min siguen contenedores no ign
 - Contestar `SI` a "Cerrarlas como KILLED?" las marca KILLED (el trabajo ya hecho no se pierde) pero
   **deja BLOQUEADO el trigger de cada flujo**: despues hay que desbloquearlos (ver "Trigger
   bloqueado") o esos flujos no vuelven a correr solos.
-- **No validado:** si, contestando que no, Kestra reanuda esas ejecuciones al subir. Probarlo en el
-  proximo reinicio: contestar que no, esperar unos minutos y ver si avanzan; si siguen quietas, son
-  huerfanas y se cierran con el script.
+- **Contestar `no` (RECOMENDADO) deja que Kestra las retome al subir** (validado el 1-dic-2026 con
+  `coffee_etl_live`): la ejecucion que habia quedado `RUNNING` con el script ya terminado se cerro
+  sola en **SUCCESS** al arrancar Kestra (17:22:58 UTC, con todas sus tareas en SUCCESS), sin KILLED y
+  sin bloquear su trigger; y la ejecucion que esperaba en cola detras de ella paso a `RUNNING` en ese
+  mismo instante y trabajo normal. Se ven asi: una ejecucion "viva" nueva puede mostrar en la columna
+  de minutos del `--dry-run` el tiempo desde que se CREO (incluye la cola), no desde que empezo.
+- **Sin validar:** el mismo comportamiento para ejecuciones cuya primera tarea nunca inicio (las que
+  nacen justo en el SIGTERM) o para flujos con varias tareas de primer nivel (como `test_drenado` con
+  su `tarea_2`). Si al subir Kestra una ejecucion lleva mucho mas de su duracion normal sin avanzar, es
+  huerfana: se cierra con `safe_restart_kestra.sh <ID>`.
 
 ## Configuracion requerida en el servidor
 
@@ -99,10 +106,12 @@ debe dar `14400` (solo cubre la parte de Docker; la de Kestra se valida con la p
   `tarea_1` en 7 min 1 s.
 - Al volver, los crons perdidos se saltan y los triggers se registran de nuevo sin repetir slots.
 
-**Sin validar:** que una ejecucion entre tareas (como `test_drenado` antes de `tarea_2`) se reanude al
-subir Kestra. En la prueba se cerro con `SI`, asi que no se pudo observar. Para probarlo: lanzar
-`test_drenado`, correr `safe_restart_kestra.sh`, contestar que **no** a "Cerrarlas como KILLED?" y,
-con Kestra arriba, esperar unos minutos y ver si `tarea_2` corre y la ejecucion termina en SUCCESS.
+- Contestar `no` a "Cerrarlas como KILLED?" y dejar que Kestra retome la ejecucion al subir (1-dic,
+  `coffee_etl_live`, ver arriba).
+
+**Sin validar:** que una ejecucion con tareas de primer nivel pendientes (como `test_drenado` antes de
+`tarea_2`) avance al subir Kestra. Para probarlo, repetir `test_drenado` (sleep 420 + `tarea_2`),
+correr `safe_restart_kestra.sh`, contestar que **no** y, con Kestra arriba, ver si `tarea_2` corre.
 Al terminar, borrar los flujos de sandbox.
 
 Para ver desde otra sesion SSH (la UI cae durante la espera) que el cron no arranca nada:
