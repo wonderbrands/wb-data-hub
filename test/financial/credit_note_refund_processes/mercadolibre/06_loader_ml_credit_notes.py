@@ -170,7 +170,12 @@ ACCOUNT_CODE_CENTS  = os.getenv("ACCOUNT_CODE_CENTS", "704.23.001")
 JOURNAL_CODE_MISC   = os.getenv("JOURNAL_CODE_MISC", "MISC")     # centavos y reclasificación del retorno
 JOURNAL_CODE_COBRO  = os.getenv("JOURNAL_CODE_COBRO", STORE.get('mp_journal_code') or "MP")   # reverso del cobro
 BON_PRODUCT_CODE    = os.getenv("BON_PRODUCT_CODE", "BON_SRV")
-TAX_ID_MARKETPLACES = int(os.getenv("TAX_ID_MARKETPLACES", "38"))
+# IVA 16% de venta AL COBRO, el mismo de la factura (Finanzas, Jero 29-nov): la NC revierte exactamente lo
+# que hizo la factura y su IVA va contra la transitoria 209.01.001. Al conciliar la NC con la factura o con
+# el reverso del cobro, Odoo genera la base de flujo en CBMX. Antes era el 38 (Dr 208.01.001 directo).
+# validar_impuesto() aborta la corrida si el impuesto deja de ser así en Odoo.
+TAX_ID_MARKETPLACES = int(os.getenv("TAX_ID_MARKETPLACES", "14"))
+ACCOUNT_IVA_NO_COBRADO = "209.01.001"
 # Reventa (NC a DeRemate): entra al flujo con las mismas reglas (Finanzas, 10-nov).
 RFC_RESALE          = "DCM991109KR2"
 INCLUDE_RESALE      = os.getenv("INCLUDE_RESALE", "true").strip().lower() == "true"
@@ -313,8 +318,27 @@ def fetch_sale_document(headers, order_id):
     return None
 
 
+def validar_impuesto(odoo):
+    """Mismo candado que 02 y 01: el IVA de la NC tiene que ser el de la factura, al cobro y por la
+    209.01.001. Si alguien cambia el impuesto en Odoo, la corrida se detiene antes de tomar NC."""
+    t = odoo.call('account.tax', 'read', [TAX_ID_MARKETPLACES],
+                  fields=['name', 'amount', 'type_tax_use', 'tax_exigibility', 'cash_basis_transition_account_id'])
+    if not t:
+        raise RuntimeError(f"No existe el impuesto {TAX_ID_MARKETPLACES} (TAX_ID_MARKETPLACES) en {ODOO_DB}")
+    t = t[0]
+    transitoria = (t['cash_basis_transition_account_id'] or [None, ''])[1] or ''
+    if (t['type_tax_use'] != 'sale' or float(t['amount']) != 16 or t['tax_exigibility'] != 'on_payment'
+            or not transitoria.startswith(ACCOUNT_IVA_NO_COBRADO)):
+        raise RuntimeError(f"El impuesto {TAX_ID_MARKETPLACES} ({t['name']}) no es IVA 16% de venta al cobro con "
+                           f"transitoria {ACCOUNT_IVA_NO_COBRADO} (exigibilidad {t['tax_exigibility']}, transitoria "
+                           f"{transitoria or 'ninguna'}). Revisar TAX_ID_MARKETPLACES.")
+    return t
+
+
 def load_config(odoo):
     """IDs fijos de Odoo. Cualquier faltante es error de configuración (aborta)."""
+    validar_impuesto(odoo)
+
     def one(model, domain, label):
         res = odoo.call(model, 'search', domain, limit=1)
         if not res:
@@ -1148,7 +1172,7 @@ def main():
     odoo = Odoo()
     cfg = load_config(odoo)
     log.info(f"Odoo OK (uid {odoo.uid}) | diarios {cfg['journals']} | cuentas {cfg['accounts']} | posición fiscal B {cfg['fp_b']} | "
-             f"bloqueo hasta {cfg['lock_date'] or '-'}")
+             f"impuesto {TAX_ID_MARKETPLACES} (al cobro, {ACCOUNT_IVA_NO_COBRADO}) | bloqueo hasta {cfg['lock_date'] or '-'}")
 
     if RUN_MODE == "cents":
         counts = sweep_cents(odoo, cfg, dry=DRY_RUN_CENTS)
