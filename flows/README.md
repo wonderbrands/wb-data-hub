@@ -33,6 +33,7 @@ Namespaces administrados por este repo:
 | Namespace | Carpeta |
 |---|---|
 | `wonderbrands.financial.*` | `flows/wonderbrands/financial/` |
+| `wonderbrands.etl.*` | `flows/wonderbrands/etl/` |
 | `wonderbrands.shipping_labels.*` | `flows/wonderbrands/shipping_labels/` |
 | `wonderbrands.system.*` | `flows/wonderbrands/system/` |
 
