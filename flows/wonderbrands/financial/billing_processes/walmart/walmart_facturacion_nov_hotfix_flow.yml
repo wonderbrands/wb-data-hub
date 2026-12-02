@@ -1,0 +1,100 @@
+id: walmart_facturacion_nov_hotfix_flow
+namespace: wonderbrands.financial.billing_processes.walmart
+description: "HOTFIX noviembre 2026: factura 1 a 1 (a público general, timbrado desde Odoo) las SO del CSV de Finanzas. Corre el código de la RAMA fix/walmart-facturacion-nov-1a1, no de main. Manual. Borrar al cerrar noviembre."
+
+# =====================================================================
+# FLUJO TEMPORAL — CIERRE DE NOVIEMBRE 2026
+# ---------------------------------------------------------------------
+# * Clona la rama `fix/walmart-facturacion-nov-1a1` (variables.branch),
+#   NO main. Para que Kestra la encuentre, la rama debe estar en GitHub.
+# * Sin trigger: solo manual. Entra el CSV de Finanzas (columna so_name).
+# * Por seguridad arranca en DRY RUN (solo lee). Para timbrar de verdad:
+#   dry_run = false Y confirmar_timbrado = TIMBRAR.
+# * Las autofacturadas por Walmart NO van en el CSV (no se hacen aquí).
+# * Al terminar noviembre: borrar este archivo (PR) para que git_sync lo
+#   quite de Kestra.
+# =====================================================================
+
+# Exclusión mutua (incidente del 26-jul-2026: 549 doble CFDI por dos
+# corridas traslapadas). FAIL, no QUEUE: encolar solo pospone la colisión.
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: csv
+    type: FILE
+    description: "CSV de Finanzas con una columna `so_name` (una SO por fila)."
+
+  - id: dry_run
+    type: BOOLEAN
+    defaults: true
+    description: "true = solo lee y reporta qué haría (no escribe en Odoo). Poner false para facturar."
+
+  - id: max_facturas
+    type: STRING
+    defaults: "10"
+    description: "Tope de facturas NUEVAS por corrida. Vacío = sin tope."
+
+  - id: confirmar_timbrado
+    type: STRING
+    defaults: ""
+    description: "Para timbrar (dry_run = false) escribir exactamente TIMBRAR. El timbrado no se puede deshacer."
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "fix/walmart-facturacion-nov-1a1"   # <- la rama del hotfix, no main
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  script: "test/financial/billing_processes/walmart/hotfix_nov_2026/invoice_creation_1a1_local_V18.py"
+
+tasks:
+  - id: working_env_walmart
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: execute_walmart_1a1
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT8H
+        containerImage: wonderbrands-python:v1
+        # SIN retry automático: relanzar un script que factura repite el
+        # trabajo (el fallo debe ser visible y humano, no silencioso).
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:                      # regla 7 del README de flows
+            memory: "768MB"            # holgado: si el kernel mata el script a media
+            memorySwap: "1024MB"       # escritura en Odoo, el estado queda incierto
+        inputFiles:
+          facturacion_global.csv: "{{ inputs.csv }}"
+        outputFiles:
+          - "resultado_walmart_1a1_*.csv"
+        env:
+          WM_ENTORNO: "prod"
+          WM_DRY_RUN: "{{ inputs.dry_run ? '1' : '' }}"
+          WM_MAX_FACTURAS: "{{ inputs.max_facturas }}"
+          WM_CONFIRMAR_PROD: "{{ inputs.confirmar_timbrado }}"
+          WM_OUT_DIR: "."
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          odoo_user_dataV18: "{{ secret('odoo_user_dataV18') }}"
+          odoo_password_dataV18: "{{ secret('odoo_password_dataV18') }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+        commands:
+          - python {{ vars.script }} facturacion_global.csv
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en el hotfix de facturación Walmart (noviembre)* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecución sigue activa: NO relanzar a mano._"
+      }
