@@ -46,7 +46,9 @@ VARIABLES DE ENTORNO
   WM_CSV                ruta del CSV (o primer argumento). Por defecto facturacion_global.csv
                         junto al script.
   WM_MAX_FACTURAS       tope de facturas nuevas por corrida.
-  WM_FECHA_FACTURA      AAAA-MM-DD para forzar la fecha de las facturas.
+  WM_FECHA_FACTURA      AAAA-MM-DD fecha de las facturas. Por defecto 2026-11-30 (este hotfix).
+                        La fecha se fija al ARRANCAR: una corrida que cruza la medianoche
+                        sigue con la misma. Pasada la ventana del SAT (72 h) el script aborta.
   WM_DIAS_CIERRE        dias del mes que cuentan como cierre (3).
   WM_TAX_ID             impuesto (38, el del proceso original).
   WM_OUT_DIR            carpeta de la bitacora CSV (por defecto, la del script).
@@ -92,6 +94,13 @@ CODIGO_CXC_WALMART = '105.01.007'
 NOMBRE_TEAM_WALMART = 'Team_Walmart'
 IDEMPOTENCY_PREFIX = 'AUTOINV:'
 DIAS_CIERRE = int(os.getenv('WM_DIAS_CIERRE', '3'))
+FECHA_HOTFIX = '2026-11-30'   # fecha de TODAS las facturas de este hotfix (cierre de noviembre)
+
+# Caidas de Odoo (502, timeouts): con ERRORES_SEGUIDOS errores seguidos se comprueba si Odoo
+# responde; si no, la corrida espera (PAUSA_SEG entre pruebas, hasta ESPERA_MAX_SEG) y sigue.
+ERRORES_SEGUIDOS = 5
+PAUSA_SEG = 60
+ESPERA_MAX_SEG = 1800
 HORAS_SAT = 72
 
 _tope = os.getenv('WM_MAX_FACTURAS', '').strip()
@@ -170,7 +179,10 @@ def validar_entorno():
 def fecha_de_factura(hoy):
     """Fecha de las facturas: None = la de hoy. En el cierre de mes, el ultimo dia del
     mes anterior (el SAT no timbra con mas de 72 h). WM_FECHA_FACTURA la fuerza."""
-    forzada = os.getenv('WM_FECHA_FACTURA', '').strip()
+    # Este hotfix es solo de noviembre: la fecha por defecto es FECHA_HOTFIX, asi una
+    # corrida tardia (dia 4 en adelante) ABORTA por el limite de 72 h en vez de facturar
+    # en diciembre sin avisar. WM_FECHA_FACTURA="" (vacia) vuelve a la regla de cierre.
+    forzada = os.getenv('WM_FECHA_FACTURA', FECHA_HOTFIX).strip()
     if forzada:
         f = datetime.strptime(forzada, '%Y-%m-%d')
         if f.date() > hoy.date():
@@ -592,8 +604,47 @@ def procesar(odoo, cat, so_name, fecha):
 # CORRIDA
 # =============================================================================
 
-CAMPOS_BITACORA = ['so_name', 'resultado', 'detalle', 'factura', 'uuid', 'total', 'fecha', 'timbre']
+CAMPOS_BITACORA = ['so_name', 'resultado', 'detalle', 'factura', 'uuid', 'total', 'fecha', 'timbre', 'intento']
 RESULTADOS_A_REVISAR = ('ERROR', 'TIMBRADO_FALLIDO', 'DUPLICADO_FISCAL', 'DUPLICADO_EVITADO', 'FACTURA_AJENA')
+A_REINTENTAR = ('ERROR', 'TIMBRADO_FALLIDO')   # se vuelven a intentar una vez al final
+
+
+def procesar_seguro(odoo, cat, so_name, fecha):
+    """procesar() sin que una excepcion inesperada corte la corrida."""
+    try:
+        return procesar(odoo, cat, so_name, fecha)
+    except Exception as e:
+        log.exception(f"{so_name}: error inesperado")
+        return fila_resultado(so_name, 'ERROR', f"Inesperado: {str(e)[:400]}")
+
+
+def odoo_responde(odoo):
+    """True si Odoo autentica y contesta una lectura barata."""
+    try:
+        odoo._conectar()
+        odoo.execute_kw('res.users', 'search_count', [[('id', '=', odoo.uid)]], max_retries=1)
+        return True
+    except Exception as e:
+        log.warning(f"Odoo no responde: {str(e)[:150]}")
+        return False
+
+
+def esperar_odoo(odoo, limite):
+    """Si Odoo no responde, espera a que vuelva. False si se acaba la espera o la ventana del SAT."""
+    if odoo_responde(odoo):
+        return True
+    notify_slack('Walmart 1a1 (hotfix nov): Odoo no responde; la corrida espera y reanuda sola.')
+    espera = 0
+    while espera < ESPERA_MAX_SEG:
+        if limite and ahora_cdmx() >= limite:
+            return False
+        log.warning(f"Esperando a Odoo ({espera // 60} de {ESPERA_MAX_SEG // 60} min)...")
+        tm.sleep(PAUSA_SEG)
+        espera += PAUSA_SEG
+        if odoo_responde(odoo):
+            log.info('Odoo volvio: se reanuda.')
+            return True
+    return False
 
 
 def main():
@@ -628,7 +679,8 @@ def main():
         raise Exception(f"ABORTADO: existe {LOCK_PATH}. Hay otra corrida en curso o una anterior se "
                         f"corto. Si estas seguro de que no hay otra, borra ese archivo.")
 
-    stats, creadas, salida = Counter(), 0, None
+    stats, creadas, salida, abortada = Counter(), 0, None, False
+    fallidas = {}     # so_name -> resultado con ERROR / TIMBRADO_FALLIDO (para el reintento final)
     try:
         odoo = OdooModelProxy()
         cat = cargar_catalogos(odoo)
@@ -636,6 +688,7 @@ def main():
         with open(salida, 'w', newline='', encoding='utf-8-sig') as f:
             bitacora = csv.DictWriter(f, fieldnames=CAMPOS_BITACORA, extrasaction='ignore')
             bitacora.writeheader()
+            seguidos = 0      # ERROR consecutivos
             for i, so_name in enumerate(ordenes, 1):
                 if MAX_FACTURAS and creadas >= MAX_FACTURAS:
                     log.info(f"Tope de {MAX_FACTURAS} facturas alcanzado.")
@@ -643,19 +696,51 @@ def main():
                 if limite and ahora_cdmx() >= limite:
                     log.error('Se alcanzo el limite de 72 h del SAT: se detiene la corrida.')
                     break
-                try:
-                    fila = procesar(odoo, cat, so_name, fecha)
-                except Exception as e:
-                    log.exception(f"{so_name}: error inesperado")
-                    fila = fila_resultado(so_name, 'ERROR', f"Inesperado: {str(e)[:400]}")
+                if seguidos >= ERRORES_SEGUIDOS:     # ¿Odoo caido? esperar en vez de marcar ERROR en cadena
+                    if not esperar_odoo(odoo, limite):
+                        log.error('Odoo no volvio a responder: se detiene la corrida. '
+                                  'Relanza con el mismo CSV para retomar donde se quedo.')
+                        abortada = True
+                        break
+                    seguidos = 0
+                fila = procesar_seguro(odoo, cat, so_name, fecha)
+                fila['intento'] = 1
                 stats[fila['resultado']] += 1
                 if fila['creada']:
                     creadas += 1
+                if fila['resultado'] in A_REINTENTAR:
+                    fallidas[so_name] = fila['resultado']
+                seguidos = seguidos + 1 if fila['resultado'] == 'ERROR' else 0
                 bitacora.writerow(fila)
                 f.flush()
                 log.info(f"[{i}/{len(ordenes)}] {so_name}: {fila['resultado']} {fila['factura']} "
                          f"{fila['detalle'][:120]}")
                 tm.sleep(0.3)
+
+            # Reintento final, una vez: procesar() es idempotente (retoma por ref AUTOINV:<SO>).
+            if fallidas and not abortada and not (limite and ahora_cdmx() >= limite):
+                log.info(f"Reintento final de {len(fallidas)} SO con ERROR / TIMBRADO_FALLIDO.")
+                if not esperar_odoo(odoo, limite):
+                    log.error('Odoo no respondio para el reintento final.')
+                    abortada = True
+                else:
+                    for so_name, anterior in fallidas.items():
+                        if MAX_FACTURAS and creadas >= MAX_FACTURAS:
+                            break
+                        if limite and ahora_cdmx() >= limite:
+                            log.error('Se alcanzo el limite de 72 h del SAT durante el reintento.')
+                            break
+                        fila = procesar_seguro(odoo, cat, so_name, fecha)
+                        fila['intento'] = 2
+                        stats[anterior] -= 1                 # el resultado nuevo sustituye al anterior
+                        stats[fila['resultado']] += 1
+                        if fila['creada']:
+                            creadas += 1
+                        bitacora.writerow(fila)
+                        f.flush()
+                        log.info(f"[reintento] {so_name}: {anterior} -> {fila['resultado']} "
+                                 f"{fila['factura']} {fila['detalle'][:120]}")
+                        tm.sleep(0.3)
     finally:
         try:
             os.remove(LOCK_PATH)
@@ -664,11 +749,15 @@ def main():
 
     log.info('-' * 80)
     for k, v in sorted(stats.items()):
-        log.info(f"  {k:<26} {v:>6}")
+        if v:
+            log.info(f"  {k:<26} {v:>6}")
     log.info(f"Bitacora: {salida}")
-    if any(stats[k] for k in RESULTADOS_A_REVISAR):
+    if abortada or any(stats[k] for k in RESULTADOS_A_REVISAR):
         notify_slack(f"Walmart 1a1 (hotfix nov): nuevas={creadas} | "
+                     + ('CORRIDA INCOMPLETA (Odoo no respondio), relanzar con el mismo CSV | ' if abortada else '')
                      + ' | '.join(f"{k}={stats[k]}" for k in RESULTADOS_A_REVISAR if stats[k]))
+    if abortada:
+        raise Exception('Corrida incompleta: Odoo no respondio. Relanza con el mismo CSV para retomar.')
 
 
 if __name__ == '__main__':
