@@ -1,12 +1,13 @@
 id: walmart_facturacion_nov_hotfix_flow
 namespace: wonderbrands.financial.billing_processes.walmart
-description: "HOTFIX noviembre 2026: factura 1 a 1 (a público general, timbrado desde Odoo) las SO del CSV de Finanzas. Corre el código de la RAMA fix/walmart-facturacion-nov-1a1, no de main. Manual. Borrar al cerrar noviembre."
+description: "HOTFIX noviembre 2026: factura 1 a 1 (a público general, timbrado desde Odoo) las SO del CSV de Finanzas. Corre el script de test/.../walmart/hotfix_nov_2026 desde main (el hotfix se fusionó en el PR #59). Manual. Borrar al cerrar noviembre."
 
 # =====================================================================
 # FLUJO TEMPORAL — CIERRE DE NOVIEMBRE 2026
 # ---------------------------------------------------------------------
-# * Clona la rama `fix/walmart-facturacion-nov-1a1` (variables.branch),
-#   NO main. Para que Kestra la encuentre, la rama debe estar en GitHub.
+# * Clona `main` (variables.branch): el PR #59 ya fusionó el script y la rama
+#   fix/walmart-facturacion-nov-1a1 se borró. Un cambio al script entra por
+#   PR a main y lo toma la siguiente ejecución.
 # * Sin trigger: solo manual. Entra el CSV de Finanzas (columna so_name).
 # * Por seguridad arranca en DRY RUN (solo lee). Para timbrar de verdad:
 #   dry_run = false Y confirmar_timbrado = TIMBRAR.
@@ -43,7 +44,7 @@ inputs:
 
 variables:
   repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
-  branch: "fix/walmart-facturacion-nov-1a1"   # <- la rama del hotfix, no main
+  branch: "main"
   odoo_url: "https://somosreyes.odoo.com"
   odoo_db: "wonderbrands2026-main-28990431"
   script: "test/financial/billing_processes/walmart/hotfix_nov_2026/invoice_creation_1a1_local_V18.py"
