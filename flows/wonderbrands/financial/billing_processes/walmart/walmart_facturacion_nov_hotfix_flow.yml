@@ -27,7 +27,7 @@ inputs:
     description: "CSV de Finanzas con una columna `so_name` (una SO por fila)."
 
   - id: dry_run
-    type: BOOLEAN
+    type: BOOL
     defaults: true
     description: "true = solo lee y reporta qué haría (no escribe en Odoo). Poner false para facturar."
 
