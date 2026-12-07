@@ -48,7 +48,7 @@ from _wm_common import (configurar_log, log, banner, notify_slack, get_db_connec
                         ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR, ST_WM_CANCELADO,
                         ST_WM_CANCELADO_PARCIAL, ST_SO_INCOMPLETA, ST_DESCUENTO_RETENIDO,
                         CFDI_LIGADO, HOY_CORRIDA, a_float, a_datetime, leer_cfdi_b64, descuento_con_iva,
-                        lotes)
+                        lotes, ST_WM_BACKLOG, ST_SIN_FACTURA_ANTES)
 import _sat_descarga as sat
 
 WM_CSV_FINANZAS = os.getenv('WM_CSV_FINANZAS', '').strip()
@@ -56,19 +56,36 @@ WM_REPORTE_DIR = os.getenv('WM_REPORTE_DIR', _dir)
 SALUD_DIAS = int(os.getenv('WM_SALUD_DIAS', '35'))        # ventana de los controles de tablas
 SALUD_REZAGO_HORAS = int(os.getenv('WM_SALUD_REZAGO_HORAS', '72'))
 SAT_REVISAR_DIAS = int(os.getenv('WM_SAT_REVISAR_DIAS', '7'))   # 0 = no revisa cancelaciones
+# Revision mensual del ejercicio completo (Finanzas, 7-dic, punto 11: hay
+# cancelaciones que llegan 2 a 5 semanas despues). Ese dia del mes la ventana
+# es desde el 1-ene del ejercicio (en enero, del anterior). 0 = apagada.
+SAT_DIA_REVISION_ANUAL = int(os.getenv('WM_SAT_DIA_REVISION_ANUAL', '3'))
+
+
+def dias_revision_sat(hoy=None):
+    """Ventana (dias) de la revision de cancelados: la semanal o, el dia de la
+    revision mensual, el ejercicio."""
+    hoy = hoy or HOY_CORRIDA
+    if SAT_REVISAR_DIAS > 0 and SAT_DIA_REVISION_ANUAL and hoy.day == SAT_DIA_REVISION_ANUAL:
+        anio = hoy.year - 1 if hoy.month == 1 else hoy.year
+        return max(SAT_REVISAR_DIAS, (hoy.date() - hoy.date().replace(year=anio, month=1, day=1)).days + 1)
+    return SAT_REVISAR_DIAS
 
 
 def cancelados_despues(cur):
-    """CFDI de Walmart ya replicados (WM_LINKED en los ultimos SAT_REVISAR_DIAS
-    dias) que el SAT reporta cancelados: la factura sigue publicada en Odoo.
+    """CFDI de Walmart ya replicados (WM_LINKED en los ultimos dias_revision_sat()
+    dias) que el SAT reporta cancelados: la factura sigue publicada en Odoo y hay
+    que cancelarla y luego importar el reemplazo o mandar la SO al backlog.
     Servicio publico de consulta, un CFDI por llamada. cur es un cursor de tuplas."""
-    if SAT_REVISAR_DIAS <= 0:
+    dias = dias_revision_sat()
+    if dias <= 0:
         return []
+    log.info(f"Revision de CFDI cancelados en el SAT: ultimos {dias} dias")
     cur.execute(f"""SELECT mkp_order_id, odoo_so_name, xml_data,
                            JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.facturas_odoo[0].name'))
                     FROM {TBL_BILLING} WHERE marketplace = %s AND status = 'WM_LINKED'
                       AND processed_at >= NOW() - INTERVAL %s DAY AND xml_data IS NOT NULL""",
-                (MARKETPLACE, SAT_REVISAR_DIAS))
+                (MARKETPLACE, dias))
     filas, fallos_seguidos = [], 0
     for clave, so, xml, factura in cur.fetchall():
         try:
@@ -92,7 +109,8 @@ ATENCION = (ST_DOBLE_CFDI, ST_TOTAL_DIFF, ST_XML_INVALIDO, ST_NO_SO, ST_SO_DUPLI
             ST_SO_OTRO_EQUIPO, ST_SO_CANCELADA, ST_ORDEN_MIXTA, ST_WM_REVISAR,
             ST_WM_EXCEDENTE, ST_RECLASIFICAR, ST_MANUAL_SERIE, ST_BORRADOR_AJENO,
             ST_WM_NO_VIGENTE, ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR, ST_WM_CANCELADO,
-            ST_WM_CANCELADO_PARCIAL, ST_SO_INCOMPLETA, ST_DESCUENTO_RETENIDO)
+            ST_WM_CANCELADO_PARCIAL, ST_SO_INCOMPLETA, ST_DESCUENTO_RETENIDO, ST_WM_BACKLOG,
+            ST_SIN_FACTURA_ANTES)
 
 
 def salud_tablas(cur):

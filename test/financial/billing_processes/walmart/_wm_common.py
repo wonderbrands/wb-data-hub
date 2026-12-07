@@ -130,6 +130,8 @@ TOLERANCIA_CUADRE_CFDI = 0.05
 # Filas:
 #   mkp_order_id = <customer_order_id>          una por orden (WB o en espera)
 #   mkp_order_id = <customer_order_id>:<UUID>   una por CFDI de Walmart (pieza)
+#   mkp_order_id = <customer_order_id>:PO<purchase_order_id>
+#                  pedido partido: una por orden de compra (una SO cada una)
 #
 # Pendientes que toma un loader
 ST_PENDING_WB = 'PENDING_WB_INVOICE'     # la emite WB (04)
@@ -184,6 +186,20 @@ ST_SO_INCOMPLETA = 'SO_INCOMPLETA'
 ST_DESCUENTO_RETENIDO = 'WM_DESCUENTO_RETENIDO'
 DESCUENTO_WALMART = os.getenv('WM_DESCUENTO_WALMART', 'replicar').strip().lower()
 IVA_TASA = 0.16
+# La SO tuvo un CFDI de Walmart (a nombre del cliente) que se cancelo y no hay
+# reemplazo vigente (correo de Finanzas del 7-dic, punto 11): no se factura a
+# publico general; va al backlog que Finanzas revisa en el cierre anual. Si
+# aparece el CFDI de reemplazo, el miner crea su fila y 03 lo importa.
+ST_WM_BACKLOG = 'WM_BACKLOG_CFDI_CANCELADO'
+# Venta anterior a WM_PUSH_DESDE (noviembre de 2026, que timbro el proceso
+# manual) sin ninguna factura: 04 no la emite (con fecha de hoy ya no es su
+# mes); la decide Finanzas. Estado cerrado: el miner no la reabre.
+ST_SIN_FACTURA_ANTES = 'WM_SIN_FACTURA_ANTES_ARRANQUE'
+# Lineas de la master que son de otro vendedor (p. ej. 'Mexico City DC 5976'):
+# no son nuestras y no se facturan (Finanzas, 7-dic, punto 9). SOMOS-REYES son
+# los nodos WFS y 'Bodega Tlanepantla' el nodo propio (SellerFulfilled).
+VENDEDORES_WB = tuple(s.strip().upper() for s in
+                      os.getenv('WM_VENDEDORES', 'SOMOS-REYES,Bodega Tlanepantla').split(',') if s.strip())
 
 # Finales
 ST_WB_INVOICED = 'WB_INVOICED'            # factura de WB publicada (y timbrada en prod)
@@ -201,7 +217,7 @@ REFRESCABLES = (ST_PENDING_WB, ST_PENDING_WM_UUID, ST_PENDING_WM_XML, ST_PENDING
                 ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DOBLE_CFDI,
                 ST_RECLASIFICAR, ST_MANUAL_SERIE, ST_BORRADOR_AJENO,
                 ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR, ST_WM_CANCELADO,
-                ST_WM_CANCELADO_PARCIAL, ST_SO_INCOMPLETA, ST_DESCUENTO_RETENIDO)
+                ST_WM_CANCELADO_PARCIAL, ST_SO_INCOMPLETA, ST_DESCUENTO_RETENIDO, ST_WM_BACKLOG)
 
 
 # =============================================================================
@@ -417,9 +433,12 @@ def mismo_sku(sku_odoo, sku_walmart):
     renombrado con sufijo -OLD (SO10018292: Walmart SOFALUXE-BEI, Odoo
     SOFALUXE-BEI-OLD) y combo con prefijo ARCH- (Walmart COMBO-RUMBO-1, Odoo
     ARCH-COMBO-RUMBO-1; 45 lineas en 2026). El UPC no sirve aqui: en kits el
-    codigo de barras de Odoo es otro (Finanzas, 29-nov)."""
-    a, b = (sku_odoo or '').upper(), (sku_walmart or '').upper()
-    return bool(b) and a in (b, f"{b}-OLD", f"ARCH-{b}")
+    codigo de barras de Odoo es otro (Finanzas, 29-nov). Paquetes: Walmart vende
+    TOLIXKIT#4-BA2BLA y la SO trae el kit TOLIXKIT (lo de antes del '#')."""
+    a = (sku_odoo or '').upper()
+    b = (sku_walmart or '').upper()
+    base = b.split('#')[0].strip()
+    return bool(b) and a in (b, f"{b}-OLD", f"ARCH-{b}", base, f"{base}-OLD", f"ARCH-{base}")
 
 
 # =============================================================================
@@ -664,6 +683,26 @@ def facturas_existentes(odoo, so_name, so=None):
                                    ('state', '!=', 'cancel')]],
                                  {'fields': campos, 'order': 'id asc'})
     return [f for f in filas if f.get('payment_state') != 'reversed']
+
+
+def cfdis_cliente_cancelados(odoo, so_name, so=None):
+    """Facturas CANCELADAS de la SO con UUID y a nombre de un cliente (no de
+    publico general): un CFDI de Walmart que el cliente o Walmart cancelo
+    (INV/2026/00370, 123124...). Si la SO no tiene otra factura viva, no se
+    factura a publico general: va al backlog (Finanzas, 7-dic, punto 11)."""
+    domain = ['&', '&', ('move_type', '=', 'out_invoice'), ('state', '=', 'cancel'),
+              ('partner_id', '!=', PARTNER_ID_PUBLICO_GENERAL),
+              '|', ('invoice_origin', '=', so_name), ('ref', 'like', f'{IDEMPOTENCY_PREFIX}{so_name}%')]
+    campos = ['id', 'name', 'state', 'ref', 'amount_total', 'l10n_mx_edi_cfdi_uuid', 'partner_id']
+    filas = odoo.execute_kw('account.move', 'search_read', [domain], {'fields': campos})
+    vistas = {f['id'] for f in filas}
+    ligadas = [i for i in (so or {}).get('invoice_ids') or [] if i not in vistas]
+    if ligadas:
+        filas += odoo.execute_kw('account.move', 'search_read',
+                                 [[('id', 'in', ligadas), ('move_type', '=', 'out_invoice'),
+                                   ('state', '=', 'cancel'), ('partner_id', '!=', PARTNER_ID_PUBLICO_GENERAL)]],
+                                 {'fields': campos})
+    return [f for f in filas if f.get('l10n_mx_edi_cfdi_uuid')]
 
 
 def resumen_factura(f):
@@ -911,7 +950,7 @@ def reset_stuck_processing(db_conn):
     cur = db_conn.cursor()
     cur.execute(f"""
         UPDATE {TBL_BILLING}
-        SET status = IF(LOCATE(':', mkp_order_id) > 0,
+        SET status = IF(LOCATE(':', mkp_order_id) > 0 AND mkp_order_id NOT LIKE '%%:PO%%',
                         IF(xml_data IS NULL, %s, %s), %s)
         WHERE marketplace = %s AND status = %s
           AND processed_at < (NOW() - INTERVAL %s HOUR)

@@ -1,7 +1,7 @@
-# BORRADOR (rama feat/facturacion-walmart). NO va en flows/ hasta pasar a
-# produccion.
+# Copia de trabajo. La de produccion es
+# flows/wonderbrands/financial/billing_processes/walmart/wm_carga_xml_flow.yml.
 id: wm_carga_xml_flow
-namespace: wonderbrands.financial.walmart
+namespace: wonderbrands.financial.billing_processes.walmart
 description: |
   Carga el ZIP de XML del SAT (el que hoy descarga Finanzas) a la tabla de
   control: las filas PENDING_WM_XML con ese UUID pasan a PENDING_WM_LINK y la

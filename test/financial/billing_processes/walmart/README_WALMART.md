@@ -429,6 +429,22 @@ Emparejar por fecha en lugar de folio cruzaba 8 de 24. Un CFDI en la orden equiv
 | SO con líneas faltantes (2026, `odoo_master_txns_c`, kits sin `#BOX`) | 148 líneas de Walmart en 142 SO ($369,487) sin el producto en la SO, 36 de oct–nov; incluye los 3 de Finanzas y productos cambiados (KHCESPIB vs KHCESPMB). 45 combos `ARCH-<sku>` eran falsos y ahora los acepta `mismo_sku` |
 | 05 | Salud (35 días): 0 pedidos faltantes en `wm_order_line` y en la master (los 337 que no están en la master nacieron cancelados), 547 y 760 pedidos con rezago de más de 72 h, 218 líneas con estado distinto (128 `Cancelled` que la master no tiene), 2 líneas con filas sin UUID, crawler 28 días atrasado. Cuadre: 520 líneas cuadran (55 con descuento, $12,530.54), 0 diferencias |
 
+## Respuesta de Finanzas (7-dic-2026), cambios y arranque
+
+| Punto | Lo que dijeron | Cambio |
+|---|---|---|
+| 4 | Descuentos: importar el CFDI tal cual; en cobros, la diferencia contra 401.01.001 con su IVA en 208.01.001 | Ninguno (`WM_DESCUENTO_WALMART=replicar` ya era el defecto). El asiento de cobro queda para la fase de cobros (transitoria 102.03.008) |
+| 5 | Arrancar en producción con noviembre | `WM_PUSH_DESDE=2026-12-01`: el flujo barre noviembre para **importar los CFDI de Walmart** (01-03); 04 factura a público general solo desde el 1-dic. Noviembre lo timbró el hotfix con fecha de noviembre; lo que quedó sin factura lo cierra 04 en `WM_SIN_FACTURA_ANTES_ARRANQUE` (estado cerrado, decide Finanzas) y lo ya facturado en `ALREADY_ODOO_INVOICED` (la réplica descarta primero las SO facturadas) |
+| 7 | Pedido partido en órdenes de compra; CFDI por línea del pedido del cliente | 01: si el pedido tiene varias órdenes de compra, una fila `<pedido>:PO<orden>` por cada una, con la SO cuyo `channel_order_id` = orden de compra. FTM.so no sirve ahí (pone la misma SO en las dos). Noviembre: `SO_DUPLICADA` de 30 a 1 |
+| 9 | Líneas faltantes: comparar contra todas las SO del pedido y solo líneas nuestras | 01: `WM_VENDEDORES` (SOMOS-REYES = nodos WFS, Bodega Tlanepantla = nodo propio); las 15 de "Mexico City DC 5976" no son nuestras. `mismo_sku` acepta paquetes (`TOLIXKIT#4-BA2BLA` contra el kit `TOLIXKIT`). Base nueva: **6 líneas reales** ($15,078, productos distintos: KHCESPIG/KHCESPIB, RUMB30/RUM30, SH4-BLM/SH4-BLA, LOUNGE-GRO/KHLOUNGERLG), 1 SO sin código en la réplica, 31 líneas sin SO; 6,067 de Odoo 15 fuera |
+| 10 | 77 `WM_CFDI_REVISAR` | 01: si la petición a Walmart solo tiene `CON_ERROR`/`NUEVO` (sin CFDI vigente), espera todo el mes; con el mes cerrado pasa a WB. Si Walmart timbra después, 03 lo marca `DOBLE_CFDI` |
+| 10 | 30 CFDI sin ligar | Causa: el ETL de Fénix (00b) llevaba días sin correr. Al correrlo se ligaron 85. Los que quedan son CFDI por pieza de pedidos de varias piezas del mismo producto y precio, pedidos en el mismo minuto por dos clientes: con UPC, monto y hora no hay cómo saber de quién es cada uno (falta el pedido o el RFC en la API) |
+| 11 | CFDI de Walmart cancelado sin reemplazo → backlog, no público general | 04: `cfdis_cliente_cancelados()` busca facturas canceladas de la SO con UUID y cliente distinto de público general; si no hay factura viva → `WM_BACKLOG_CFDI_CANCELADO`. Fail-closed |
+| 11 | Importar 2 refacturaciones (87CAD2D9, FI-3227) | XML de la carpeta de Luis al repositorio, ligados por el crawler y 01 con `WM_SOLO_PEDIDOS` (nuevo: pedidos puntuales fuera de la ventana) |
+| 11 | Reconsulta periódica del SAT | 05: además de los 7 días diarios, el día `WM_SAT_DIA_REVISION_ANUAL` (3) revisa el ejercicio. Detecta y avisa; la cancelación en Odoo sigue manual (cancelar una factura importada dispara la cancelación ante el PAC: falta probarlo) |
+
+**Prueba del 7-dic** (staging + Odoo pruebas 7-12-2026, copia de producción con las facturas del hotfix; timbrado apagado): 03 importó **523 CFDI** (incluye las 2 refacturaciones), 0 errores, 0 diferencias, 62 con descuento; **82 CFDI en `DOBLE_CFDI`** (60 SO, $147,375.66): el hotfix los timbró a público general y Walmart también; 19 esperan respuesta del SAT. 04: de 4,693 ventas anteriores al 1-dic, 4,590 ya facturadas y **103 sin factura** ($249,591.28).
+
 ## Cobros (fuera de esta fase; se hacen en otra sesión)
 
 Este flujo **solo factura**. Walmart no tiene cobros automáticos (CLAUDE.md §7). Mientras tanto Finanzas los sigue aplicando como hoy. En Odoo una factura queda pagada cuando su línea de CxC (105.01.007) se concilia con un pago (`account.payment.register`): `payment_state` pasa a `paid`, o a `partial`. Así lo hacen ML (04) y Amazon (03).
