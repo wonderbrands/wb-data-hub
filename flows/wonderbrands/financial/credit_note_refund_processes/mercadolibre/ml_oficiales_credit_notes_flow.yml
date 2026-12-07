@@ -5,8 +5,7 @@ description: "Pipeline Notas de Crédito ML OFICIALES (seller 160190870): extrae
 #   CxC 105.01.005, diario de NC MLONC, reverso del cobro contra 102.03.007 (diario MPO), equipo
 #   Team_MercadoLibreOficiales, reembolsos fuera de MeLi en MLORM. Corte: 17-sep-2026 (Finanzas, 24-nov:
 #   las ventas anteriores no se consideran).
-# APAGADO hasta el VoBo de Finanzas al piloto de 10 NC de Oficiales en productivo.
-disabled: true
+# ENCENDIDO el 7-dic: VoBo de Finanzas al piloto de 10 NC de Oficiales (cuadró al centavo).
 
 concurrency:
   limit: 1
@@ -106,6 +105,8 @@ tasks:
           # Explícitos: en Kestra nunca aplican los LOCAL_* del script
           RUN_MODE: "pending"
           ODOO_TARGET: "prod"
+          # Reconsulta de la orden (sustituciones, refacturas, NC cargadas como factura): OK de Finanzas, 3-dic
+          RECONSULTA: "true"
           NC_TABLE: "finance.mkp_credit_notes_prod"
           NC_SCAN_TABLE: "finance.mkp_credit_notes_scan"
           JOURNAL_CODE_DEV: "MLONC"
