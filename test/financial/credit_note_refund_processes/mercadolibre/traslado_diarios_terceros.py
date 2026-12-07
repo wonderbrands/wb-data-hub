@@ -84,6 +84,10 @@ ALL_SERIE_JOURNAL = dict(SERIE_JOURNAL)
 # Reapertura de periodos: con CANDADO_EXCEPCION=true se respetan las excepciones al candado vigentes en Odoo
 # (account.lock_exception, para todos o para este usuario). Apagado por defecto: Kestra sigue con el candado general.
 CANDADO_EXCEPCION = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
+# Folio repetido (MeLi reinició el folio de la serie MELI el 13-nov; Reventa y otras): si el serie-folio ya existe
+# en el diario destino, con NOMBRE_OCUPADO_SUFIJO=true el documento entra como serie-folio-AAAAMM (año y mes de su
+# fecha). Apagado por defecto: el documento se omite como NOMBRE_OCUPADO y se reporta.
+NOMBRE_OCUPADO_SUFIJO = os.getenv("NOMBRE_OCUPADO_SUFIJO", "false").strip().lower() == "true"
 SERIES = [x.strip().upper() for x in os.getenv("SERIES", "").split(",") if x.strip()]
 if SERIES:
     SERIE_JOURNAL = {k: v for k, v in SERIE_JOURNAL.items() if k in SERIES}
@@ -248,6 +252,9 @@ def read_cfdi(att_ids):
 
 def lock_date(journal_ids):
     """Fecha de candado más alta de la(s) compañía(s) de los diarios de origen."""
+    if DRY_RUN and os.getenv("SECO_SIN_CANDADO", "false").strip().lower() == "true":
+        log.info("SECO_SIN_CANDADO: corrida en seco sin candado (para medir un mes cerrado antes de abrirlo)")
+        return ""
     companies = {j["company_id"][0] for j in odoo("account.journal", "read", journal_ids, fields=["company_id"])}
     fields = ["fiscalyear_lock_date", "tax_lock_date", "sale_lock_date", "hard_lock_date"]
     dates = []
@@ -430,6 +437,12 @@ def main():
         row = {"Nombre anterior": m["name"], "Nombre nuevo": new_name, "Diario anterior": origen,
                "Diario nuevo": dest_code or "", "Tipo": m["move_type"], "UUID": uuid, "Fecha": m["date"]}
         cat, motivo = "", ""
+        if (NOMBRE_OCUPADO_SUFIJO and dest_code in dest_ids and folio
+                and (dest_ids[dest_code], new_name) in taken):
+            alt = f"{new_name}-{str(m['date'])[:7].replace('-', '')}"
+            if (dest_ids[dest_code], alt) not in taken:
+                new_name = alt
+                row["Nombre nuevo"] = alt
         if kind is None and serie.upper() in ALL_SERIE_JOURNAL:
             cat, motivo = "OMITIDO fuera de SERIES", f"serie '{serie}' fuera del filtro SERIES={','.join(SERIES)}"
         elif kind is None:
