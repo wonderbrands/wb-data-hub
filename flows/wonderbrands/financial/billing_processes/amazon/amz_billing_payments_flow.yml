@@ -42,14 +42,17 @@ inputs:
     type: STRING
     defaults: "2000"
     displayName: "Máximo de cobros que aplica 03 en la corrida"
-  # PAUSA DE COBROS (18-nov-2026, a pedido de Finanzas, correo de Jero del
-  # 17-nov, punto 6): 02 y 03 no corren en las corridas programadas hasta que
-  # se corrija el portal de refacturación (ítem 11 de la auditoría). Un cobro
-  # aplicado a una factura que el portal cancela después queda colgado. Para
-  # reanudar: volver a true por PR. Una corrida manual puede mandar true.
+  # COBROS: pausados desde el 18-nov-2026 hasta este PR, a pedido de Finanzas
+  # (correo de Jero del 17-nov, punto 6) mientras el portal de refacturación
+  # facturaba ventas de Amazon Business. Se reanudan porque el portal ya
+  # bloquea Amazon Business (cambio de Tech en Odoo 18, sin documentos del
+  # portal sobre ventas Business desde el 26-nov) y las SO Business de 2026
+  # están marcadas con is_amazon_business (1-dic). Las facturas del portal en
+  # 105.01.001 se cobran con la regla híbrida de 03. Para pausar otra vez:
+  # false por PR; una corrida manual puede mandar false.
   - id: cobros
     type: BOOL
-    defaults: false
+    defaults: true
     displayName: "Correr 02 y 03 (false = solo facturación)"
   - id: dias_cierre_mes
     type: STRING
