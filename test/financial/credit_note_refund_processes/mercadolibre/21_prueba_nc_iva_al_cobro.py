@@ -18,12 +18,13 @@ flujo CBMX) y se escribe cada linea a un CSV, mas el saldo final de 105.x, 208.0
   T1/T2 Transicion: factura emitida antes del cambio (impuesto 38, IVA en la 208), sin cobrar
       (T1) y cobrada (T2), con NC nueva del 06 (impuesto 14).
   P1/P4 (PROPUESTA=true, por defecto): C1 y C4 otra vez publicando la NC (y conciliandola con
-      su factura) con contexto no_cash_basis (propuesta, no esta en el 06; ver con_propuesta).
+      su factura) con contexto no_cash_basis (ya en el 06 desde el 7-dic: C1/C4 la prueban; ver con_propuesta).
   PT1 T1 con la propuesta: el candado no la aplica a una factura con impuesto 38.
 
 Uso (desde esta carpeta):
   ..\\..\\..\\..\\.venv\\Scripts\\python.exe 21_prueba_nc_iva_al_cobro.py
-Variables opcionales: OUT_DIR (carpeta de los CSV), REPO_DIR (raiz del repo), LOADER_06 (ruta del 06).
+Variables opcionales: OUT_DIR (carpeta de los CSV), REPO_DIR (raiz del repo), LOADER_06 (ruta del 06),
+  PRUEBA_SUFIJO (corrida nueva en la misma base: refs y folios distintos), PROPUESTA (true/false).
 """
 import os
 import sys
@@ -47,7 +48,9 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(
                     handlers=[logging.StreamHandler(sys.stdout)])
 log = logging.getLogger('prueba_nc_iva')
 
-TAG = 'PRUEBA-IVA-NC:'
+# PRUEBA_SUFIJO (opcional): otra corrida en la misma base sin reutilizar documentos (refs y folios nuevos)
+SUF = os.getenv('PRUEBA_SUFIJO', '').strip().upper()
+TAG = f'PRUEBA-IVA-NC{SUF}:'
 HOY = date.today().isoformat()
 NS_UUID = uuid.UUID('6f1c2a3e-5b7d-4e2a-9c1f-209010010000')
 PAGO_METODO = 3   # transferencia
@@ -189,13 +192,13 @@ def factura_ml(caso, n, usadas, impuesto_anterior=None):
     so, ls = so_libre(usadas)
     prod = [l for l in ls if not l['display_type'] and 'ENVIO' not in (l['name'] or '').upper()]
     inv_uuid = uuid_de(ref)
-    xml_b64, sub, iva = cfdi_xml('I', 'MELI', f'PRUEBANC{n}', inv_uuid,
+    xml_b64, sub, iva = cfdi_xml('I', 'MELI', f'PRUEBANC{SUF}{n}', inv_uuid,
                                  [(l['product_uom_qty'], l['price_unit'], 'Producto') for l in prod])
     proxy = ml02.OdooModelProxy(ml02.ODOO_URL, ml02.ODOO_DB, ml02.ODOO_USER, ml02.ODOO_PASSWORD)
     pm = {p['code']: p['id'] for p in ODOO.read('l10n_mx_edi.payment.method', [], ['code'])}
     parsed = {'uso_cfdi': 'S01', 'forma_pago_code': '03', 'metodo_pago': 'PUE',
               'fecha_timbrado_str': f'{HOY}T12:00:00', 'rfc_receptor': 'XAXX010101000',
-              'serie': 'MELI', 'folio': f'PRUEBANC{n}', 'total_xml': round(sub + iva, 2)}
+              'serie': 'MELI', 'folio': f'PRUEBANC{SUF}{n}', 'total_xml': round(sub + iva, 2)}
     record = {'id': -1, 'mkp_order_id': so['channel_order_reference'], 'cfdi_uuid': inv_uuid, 'xml_data': xml_b64}
     ctx = {'odoo_db': ml02.ODOO_DB, 'uid': proxy.uid, 'odoo_pwd': ml02.ODOO_PASSWORD, 'odoo_url': ml02.ODOO_URL,
            'odoo_user': ml02.ODOO_USER, 'acc_cxc_ml': acc(ml02.ACCOUNT_CODE_CXC_ML), 'models': proxy,
@@ -253,9 +256,9 @@ def nc_ml(caso, n, inv_id, so, enviada, proporcion=None):
     else:
         conceptos = [(ln['quantity'], ln['price_unit'], 'Producto') for ln in lineas]
     nc_uuid = uuid_de(f"{TAG}{caso}:NC")
-    xml_b64, sub, iva = cfdi_xml('E', 'MELINC', f'PRUEBANC{n}', nc_uuid, conceptos, inv['l10n_mx_edi_cfdi_uuid'])
+    xml_b64, sub, iva = cfdi_xml('E', 'MELINC', f'PRUEBANC{SUF}{n}', nc_uuid, conceptos, inv['l10n_mx_edi_cfdi_uuid'])
     rec = {'id': -1, 'mkp_order_id': so['channel_order_reference'], 'cfdi_uuid': nc_uuid,
-           'related_invoice_uuid': inv['l10n_mx_edi_cfdi_uuid'].upper(), 'serie': 'MELINC', 'folio': f'PRUEBANC{n}',
+           'related_invoice_uuid': inv['l10n_mx_edi_cfdi_uuid'].upper(), 'serie': 'MELINC', 'folio': f'PRUEBANC{SUF}{n}',
            'subtotal': sub, 'tax_amount': iva, 'total_amount': round(sub + iva, 2), 'fecha_timbrado': datetime.now(),
            'xml_data': xml_b64, 'nc_scope': 'TOTAL' if not proporcion else 'PARCIAL', 'status': 'PENDING',
            'rfc_receptor': 'XAXX010101000'}
@@ -271,7 +274,7 @@ def nc_ml(caso, n, inv_id, so, enviada, proporcion=None):
 
 
 def con_propuesta(activa):
-    """Propuesta para que la NC de una factura NO cobrada no toque la 208.01.001 (no está en el 06).
+    """Propuesta para que la NC de una factura NO cobrada no toque la 208.01.001 (ya está en el 06, 7-dic; esto la simula sobre un 06 anterior).
     Odoo concilia sola la NC con su factura (reversed_entry_id) al publicarla y en ese momento crea
     dos bases de flujo que se cancelan (factura 209->208 y NC 208->209). Con el contexto
     no_cash_basis en ese action_post (y en la conciliación NC <-> factura del paso 1 del 06, por si
@@ -312,7 +315,7 @@ def factura_b2b(caso, n):
                                          ('display_type', '=', 'product'), ('product_id', '!=', False)],
                    ['product_id'], limit=1, order='id desc')
     vals = {'move_type': 'out_invoice', 'partner_id': amz.PARTNER_ID_PUBLICO_GENERAL, 'journal_id': journal('AMZB'),
-            'name': f'AB-PRUEBANC{n}', 'invoice_date': HOY, 'invoice_date_due': HOY, 'ref': ref,
+            'name': f'AB-PRUEBANC{SUF}{n}', 'invoice_date': HOY, 'invoice_date_due': HOY, 'ref': ref,
             'l10n_mx_edi_usage': 'G03', 'l10n_mx_edi_payment_method_id': PAGO_METODO,
             'invoice_payment_term_id': False,
             'invoice_line_ids': [(0, 0, {'product_id': ln[0]['product_id'][0], 'quantity': 1, 'price_unit': 1206.29,
@@ -324,12 +327,12 @@ def factura_b2b(caso, n):
     b2b_uuid = uuid_de(ref)
     ODOO.call('account.move', 'write', [inv_id], {
         'line_ids': [(1, r['id'], {'account_id': acc(amz.ACCOUNT_AMAZON_CXC)}) for r in rec],
-        'l10n_mx_edi_cfdi_uuid': b2b_uuid, 'narration': f"CFDI Amazon Business AB-PRUEBANC{n} | UUID {b2b_uuid}"},
+        'l10n_mx_edi_cfdi_uuid': b2b_uuid, 'narration': f"CFDI Amazon Business AB-PRUEBANC{SUF}{n} | UUID {b2b_uuid}"},
         context={'tracking_disable': True}, retry=False)
     b = ODOO.one('account.move', inv_id, ['amount_total', 'amount_tax', 'amount_untaxed'])
     cfdi = {'total': round(b['amount_total'] + 0.01, 2), 'taxes': round(b['amount_tax'] + 0.01, 2),
             'subtotal': b['amount_untaxed'], 'discount': 0}
-    ajuste = amz01.cuadrar_con_cfdi(amz_odoo, inv_id, cfdi, f'{caso} AB-PRUEBANC{n}')
+    ajuste = amz01.cuadrar_con_cfdi(amz_odoo, inv_id, cfdi, f'{caso} AB-PRUEBANC{SUF}{n}')
     publicar(inv_id)
     log.info(f"{caso}: factura {ODOO.one('account.move', inv_id, ['name'])['name']} ajuste IVA {ajuste:+.2f}")
     return inv_id, ajuste
