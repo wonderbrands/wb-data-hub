@@ -127,6 +127,7 @@ triggers:
   # producción (25 documentos OK, costo idéntico, diferencia 0.00). Apagar al terminar oct–nov.
   - id: after_midnight_ml_chain
     type: io.kestra.plugin.core.trigger.Flow
+    disabled: true   # oct–nov terminado el 7-dic; para jun–ago se corre a mano en cada ventana
     states:
       - SUCCESS
       - WARNING

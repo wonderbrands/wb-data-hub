@@ -20,7 +20,7 @@
 #
 # Controles: asiento igual (nc_como_factura) o F1 = XML sin costo (refactura), conciliaciones y cobro.
 # Entrada: CASES_FILE = CSV orden,uuid ; XML_DIR = carpeta con <uuid>.xml. DRY_RUN=True por defecto.
-# CANDADO: solo corre contra ODOO_TEST_URL (staging).
+# CANDADO: staging por defecto; producción con LOCAL_ODOO=prod y CONFIRMAR_PROD=CORREGIR.
 import os
 import sys
 import csv
@@ -65,12 +65,21 @@ OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "finanzas")
 if MODO not in ("nc_como_factura", "refactura"):
     raise SystemExit(f"MODO '{MODO}' inválido (nc_como_factura | refactura)")
 os.makedirs(OUT_DIR, exist_ok=True)   # finanzas/ no está en el repo
-ODOO_URL = (os.getenv("ODOO_TEST_URL") or os.getenv("odoo_url_testV18") or "").strip()
-ODOO_DB  = (os.getenv("ODOO_TEST_DB") or os.getenv("odoo_db_testV18") or "").strip()
+# Producción (Finanzas 3-dic: OK a corregir INV/2026/159368 e INV/2026/260341): LOCAL_ODOO=prod y, para
+# escribir, CONFIRMAR_PROD=CORREGIR. Sin eso, solo staging.
+LOCAL_ODOO = os.getenv("LOCAL_ODOO", "test").strip().lower()
+if LOCAL_ODOO == "prod":
+    ODOO_URL = (os.getenv("odoo_urlV18") or "").strip()
+    ODOO_DB  = (os.getenv("odoo_dbV18") or "").strip()
+    if not DRY_RUN and os.getenv("CONFIRMAR_PROD") != "CORREGIR":
+        raise SystemExit("Escritura en producción: falta CONFIRMAR_PROD=CORREGIR")
+else:
+    ODOO_URL = (os.getenv("ODOO_TEST_URL") or os.getenv("odoo_url_testV18") or "").strip()
+    ODOO_DB  = (os.getenv("ODOO_TEST_DB") or os.getenv("odoo_db_testV18") or "").strip()
+    if ".dev.odoo.com" not in ODOO_URL and "test" not in ODOO_DB:
+        raise SystemExit(f"CANDADO: LOCAL_ODOO=test pero la URL no es de pruebas ('{ODOO_URL}')")
 ODOO_USER     = os.getenv("ODOO_USER") or os.getenv("odoo_user_dataV18")
 ODOO_PASSWORD = os.getenv("ODOO_PASSWORD") or os.getenv("odoo_password_dataV18")
-if ".dev.odoo.com" not in ODOO_URL and "test" not in ODOO_DB:
-    raise SystemExit(f"CANDADO: este script solo corre en staging (ODOO_TEST_URL); recibido '{ODOO_URL}'")
 if not CASES_FILE or not XML_DIR:
     raise SystemExit("Faltan CASES_FILE (CSV orden,uuid) y XML_DIR (carpeta con <uuid>.xml)")
 
