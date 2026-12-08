@@ -63,11 +63,13 @@ def cfdis_de_amazon(db):
 
 
 def candado(odoo):
+    """Candado efectivo para este usuario. Odoo 18 permite excepciones
+    temporales (Finanzas abre un periodo por 24 h): los campos user_* ya las
+    descuentan; los de la compania no."""
+    campos = ('user_fiscalyear_lock_date', 'user_sale_lock_date', 'user_hard_lock_date')
     co = odoo.execute_kw('res.company', 'search_read', [[]],
-                         {'fields': ['fiscalyear_lock_date', 'sale_lock_date', 'hard_lock_date'],
-                          'limit': 1})[0]
-    fechas = [str(co[k]) for k in ('fiscalyear_lock_date', 'sale_lock_date', 'hard_lock_date')
-              if co.get(k)]
+                         {'fields': list(campos), 'limit': 1})[0]
+    fechas = [str(co[k]) for k in campos if co.get(k) and not str(co[k]).startswith('1-01-01')]
     return max(fechas) if fechas else ''
 
 
