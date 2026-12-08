@@ -2249,6 +2249,8 @@ def religar_kits(odoo, inv_id, religar, so_name):
 # estan bloqueadas: se desbloquea, se agrega la linea, se liga y se vuelve a
 # bloquear. APAGADO por defecto (AMZ_ENVIO_EN_SO=0) hasta el OK de Tech (Will y
 # Demian): una resincronizacion de Yuju podria tocar la SO.
+# Las SO canceladas no se tocan (Demian, 8-dic: las 80 confirmadas se ligaron;
+# las 5 canceladas esperan su NC tipo A).
 # =============================================================================
 ENVIO_EN_SO = os.getenv('AMZ_ENVIO_EN_SO', '0').strip() == '1'
 
@@ -2264,6 +2266,10 @@ def ligar_envio_a_so(odoo, so_id, inv_id, producto_envio):
         return None, f"la factura tiene {len(l_inv)} lineas C-ENVIO sin ligar"
     l_inv = l_inv[0]
     so = odoo.execute_kw('sale.order', 'read', [[so_id]], {'fields': ['name', 'state', 'locked']})[0]
+    # SO cancelada: no se le agregan lineas. Su factura espera la NC tipo A,
+    # que la revierte completa con el envio (criterio de Tech, 8-dic-2026).
+    if so.get('state') == 'cancel':
+        return None, 'SO cancelada: no se toca (la factura espera su NC tipo A)'
     # Si la SO ya trae una linea de envio sin facturar, se liga a esa.
     previa = odoo.execute_kw('sale.order.line', 'search_read',
                              [[('order_id', '=', so_id), ('product_id', '=', producto_envio)]],
