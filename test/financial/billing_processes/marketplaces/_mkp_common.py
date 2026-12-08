@@ -64,8 +64,31 @@ MARKETPLACE = FUENTE['marketplace']      # valor de la columna marketplace
 # =============================================================================
 # CONFIGURACION CONTABLE (comun a todos los marketplaces)
 # =============================================================================
-TAX_ID_MARKETPLACES = 38          # IVA 16% trasladado
 PARTNER_ID_PUBLICO_GENERAL = 13436       # XAXX010101000
+
+# IVA (Finanzas, 7-dic, punto 1): el criterio de MeLi, Amazon y Walmart. IVA
+# 16% exigible AL COBRO: al facturar va a la 209.01.001 IVA TRASLADADO NO
+# COBRADO y Odoo lo pasa a la 208.01.001 al conciliar el cobro. En Odoo es el
+# impuesto 14 ("16%"); el 38 de la primera prueba era exigible al facturar.
+#
+# PRECIO CON IVA INCLUIDO: TikTok y Coppel venden con IVA incluido y la factura
+# tiene que dar EXACTAMENTE lo que pago el cliente (punto 1: "la factura de
+# Coppel por exactamente total_price"). Con el IVA aparte no siempre se puede:
+# 6,199.00 no sale con ninguna base de 2 decimales (5,343.97 -> 6,199.01;
+# 5,343.96 -> 6,198.99). Por eso las lineas llevan el precio con IVA y un
+# impuesto que es copia del 14 con "precio incluido": mismo IVA al cobro, misma
+# 209.01.001. Se localiza por su configuracion, no por id (cambia entre bases),
+# y si no existe NO se factura (FAIL-CLOSED). MKP_TAX_ID_INCLUIDO lo fija a mano.
+TAX_ID_AL_COBRO = int(os.getenv('MKP_TAX_ID', '14'))
+TAX_ID_INCLUIDO_ENV = os.getenv('MKP_TAX_ID_INCLUIDO', '').strip()
+ACCOUNT_IVA_NO_COBRADO = '209.01.001'
+
+# Control de integridad de la fuente (Finanzas, insumos): si el dato mas
+# reciente de la tabla del marketplace es mas viejo que esto, no se factura y
+# se avisa. Las tablas _master se cargan una vez al dia (~05:30) y traen las
+# ordenes hasta la madrugada del dia anterior: lo normal son 24-42 h. 48 h
+# deja pasar ese rezago y detiene una carga que no corrio.
+MAX_HORAS_FUENTE = int(os.getenv('MKP_MAX_HORAS_FUENTE', '48'))
 
 # Transitoria del costo: la factura la acredita y la salida de almacen (OUT)
 # la debita. Igual que Amazon: se factura sin esperar el OUT.
@@ -240,6 +263,56 @@ def get_account_id(odoo, code):
     if not acc:
         raise Exception(f"No existe la cuenta contable {code} en {ODOO_DB}.")
     return acc[0]
+
+
+def _es_iva_al_cobro(t):
+    transitoria = (t.get('cash_basis_transition_account_id') or [None, ''])[1] or ''
+    return (t['type_tax_use'] == 'sale' and a_float(t['amount']) == 16
+            and t['tax_exigibility'] == 'on_payment'
+            and transitoria.startswith(ACCOUNT_IVA_NO_COBRADO))
+
+
+def resolver_impuesto(odoo):
+    """Id del impuesto de las facturas: IVA 16% al cobro (209.01.001) con
+    precio incluido. FAIL-CLOSED: si no existe o hay mas de uno, no se factura."""
+    campos = ['id', 'name', 'amount', 'type_tax_use', 'tax_exigibility',
+              'cash_basis_transition_account_id', 'price_include']
+    base = odoo.execute_kw('account.tax', 'read', [[TAX_ID_AL_COBRO]], {'fields': campos})
+    if not base or not _es_iva_al_cobro(base[0]):
+        raise Exception(f"El impuesto {TAX_ID_AL_COBRO} no es IVA 16% de venta al cobro con "
+                        f"transitoria {ACCOUNT_IVA_NO_COBRADO}. Revisar MKP_TAX_ID.")
+    if TAX_ID_INCLUIDO_ENV:
+        cand = odoo.execute_kw('account.tax', 'read', [[int(TAX_ID_INCLUIDO_ENV)]], {'fields': campos})
+    else:
+        cand = odoo.execute_kw('account.tax', 'search_read', [[
+            ('type_tax_use', '=', 'sale'), ('amount', '=', 16),
+            ('tax_exigibility', '=', 'on_payment')]], {'fields': campos})
+    cand = [t for t in cand if t['price_include'] and _es_iva_al_cobro(t)]
+    if len(cand) != 1:
+        raise Exception(
+            f"Se necesita UN impuesto IVA 16% al cobro (209.01.001) con precio incluido "
+            f"(copia del {TAX_ID_AL_COBRO}); hay {len(cand)} en {ODOO_DB}. Sin el, la factura no "
+            f"puede dar exactamente lo que pago el cliente. Crearlo o fijar MKP_TAX_ID_INCLUIDO.")
+    log.info(f"Impuesto de las facturas: {cand[0]['name']} (id {cand[0]['id']}), al cobro, "
+             f"precio incluido.")
+    return cand[0]['id']
+
+
+def validar_frescura(db_conn, tabla, columna):
+    """Control de integridad: la tabla del marketplace tiene que haberse
+    actualizado en las ultimas MAX_HORAS_FUENTE horas. Devuelve el motivo si no."""
+    cur = db_conn.cursor()
+    cur.execute(f"SELECT MAX({columna}) FROM somos_reyes.{tabla}")
+    ultima = cur.fetchone()[0]
+    cur.close()
+    if not ultima:
+        return f"{tabla} vacia"
+    horas = (datetime.now() - ultima).total_seconds() / 3600
+    log.info(f"Frescura de {tabla}: ultima actualizacion {ultima} ({horas:.0f} h).")
+    if horas > MAX_HORAS_FUENTE:
+        return (f"{tabla} no se actualiza desde {ultima} ({horas:.0f} h > "
+                f"{MAX_HORAS_FUENTE} h). No se factura con datos viejos.")
+    return None
 
 
 def ejecutar_sin_retorno(odoo, model, method, ids):

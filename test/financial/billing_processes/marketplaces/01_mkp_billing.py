@@ -17,37 +17,43 @@ QUE HACE
 ===============================================================================
   MINER   Lee las ventas del marketplace (mkp_sources), les cruza la SO por la
           replica de Odoo en MySQL (odoo_new_sale_order_live, al dia) y las
-          siembra en finance.mkp_billing_{entorno}, una fila por orden.
-  LOADER  Por cada orden pendiente, contra Odoo:
+          siembra en finance.mkp_billing_{entorno}, una fila por orden. Relee
+          tambien las REEMBOLSADA_SIN_FACTURA de cualquier fecha: siguen en
+          revision hasta que el reembolso se pague o desaparezca.
+  LOADER  Control de integridad: si la tabla del marketplace no esta al dia,
+          no factura nada. Despues, por cada orden pendiente, contra Odoo:
             1. SO por nombre. Sin SO -> NO_SO_IN_ODOO (solo alerta: la crea Yuju).
             2. La SO tiene que ser del equipo del marketplace.
             3. Re-validacion FAIL-CLOSED: si ya hay factura viva (de este
                script, del 1a1 o global) -> ALREADY_ODOO_INVOICED. Se revisa
                que este en la CxC del marketplace (CXC_INCORRECTA en la nota).
-            4. Reembolsada al 100% antes de facturar -> no se factura.
-            5. Lista para facturar: con salida de almacen (OUT) o pasados
-               grace_days desde la venta. Si no, sigue pendiente.
-            6. SO en borrador -> se confirma. SO cancelada -> se factura igual
-               (la venta se cobro; la NC sale por el flujo de devoluciones).
-            7. Total de la SO contra lo que pago el cliente (+-1 peso). Si no
-               cuadra -> TOTAL_DIFF, no se factura.
+            4. Reembolso del 100% decidido y SIN salida en Odoo -> no se
+               factura (REEMBOLSADA_SIN_FACTURA, se reevalua). Con salida se
+               factura y la NC sale por devoluciones.
+            5. Lista para facturar: con salida de Odoo o pasados 3 dias desde la
+               fecha del marketplace. Si no, sigue pendiente.
+            6. SO en borrador -> se confirma. SO cancelada -> se factura igual.
+            7. Lineas con PRECIO CON IVA INCLUIDO (impuesto al cobro, 209.01.001)
+               mas C-ENVIO si el cliente pago envio y la SO no lo trae. El total
+               tiene que ser EXACTAMENTE producto + envio del marketplace; hasta
+               $1 de diferencia se ajusta en una linea de 1 pieza, mas que eso
+               -> TOTAL_DIFF (no se factura).
             8. Factura a publico general, CxC del marketplace, publicada (el
                costo va a la 205.06.003 y se concilia con la salida). Timbra
                solo en produccion.
 
 
 ===============================================================================
-REGLAS (Playbook Soporte de Ventas v2.6 + propuesta del 24-nov-2026)
+REGLAS (Playbook v2.6 + respuesta de Finanzas del 7-dic-2026)
 ===============================================================================
   * Toda venta cobrada se factura, haya salida o no (sin restriccion de OUT).
-  * La venta se factura en su mes: los primeros MKP_DIAS_CIERRE_MES dias del
-    mes, la venta del mes anterior sale con fecha del ultimo dia, sin gracia.
-  * Muestras ($0) no se facturan: no son venta.
-  * La promocion que paga TikTok (platform_discount) NO va en la factura: la
-    factura es por lo que pago el cliente (= la SO). Como en Amazon, la
-    promocion se registra al aplicar el cobro (403.01.004 + 208.01.001).
-  * Envio: si el cliente pago envio y la SO no lo trae, la orden sale en
-    TOTAL_DIFF (pendiente de confirmar con Finanzas si va en el CFDI).
+  * Cierre: los dias 1 a MKP_DIAS_CIERRE_MES (3) del mes, las ventas del mes
+    anterior (por fecha del marketplace) que van calificando salen con fecha
+    del ultimo dia del mes anterior. El ultimo dia de cierre se barre el
+    remanente sin esperar la gracia: al cierre, toda venta confirmada y no
+    reembolsada tiene su factura.
+  * Importe $0 / muestras: no se factura nada hasta que Finanzas decida.
+  * El cupon de TikTok NO va en el CFDI: se registra al aplicar el cobro.
 
 
 ===============================================================================
@@ -58,32 +64,33 @@ BLINDAJES (incidente del 26-jul-2026)
   3. ref = 'AUTOINV:<SO>', el mismo prefijo del 1a1 y de Amazon.
   4. Re-validacion FAIL-CLOSED antes del create.
   5. Escrituras sin reintento ciego (OdooWriteUncertain -> se busca por ref).
+  6. Impuesto validado al arrancar (al cobro, 209.01.001, precio incluido).
+  7. Fuente al dia (validar_frescura) o no se factura.
 
 
 ===============================================================================
 ESTADOS EN finance.mkp_billing_{staging|prod}
 ===============================================================================
-  PENDING                  por facturar (incluye las que esperan OUT o gracia)
+  PENDING                  por facturar (incluye las que esperan salida o gracia)
   PROCESSING               tomada por una corrida (candado)
   ODOO_INVOICED            factura creada por este script (raw_json.facturas_odoo)
   ALREADY_ODOO_INVOICED    ya tenia factura viva (1a1, global u otra corrida)
-  REEMBOLSADA_SIN_FACTURA  el cliente recibio el 100% antes de facturar: no
-                           hay venta que soportar, ni factura ni NC
-  MUESTRA                  venta de $0
-  NO_VENTA                 el marketplace no la cobro (UNPAID, CANCELLED,
-                           sin debited_date). Se reevalua.
+  REEMBOLSADA_SIN_FACTURA  reembolso del 100% decidido y sin salida. Se reevalua
+                           en cada corrida, sin limite de fecha.
+  MUESTRA                  importe $0 o pedido de muestra. No se factura.
+  NO_VENTA                 el marketplace no la cobro. Se reevalua.
   NO_SO_IN_ODOO            sin SO. Solo alerta. Se reevalua.
-  SO_MULTIPLE              la orden tiene mas de una SO vigente. Se reevalua.
+  SO_MULTIPLE              mas de una SO vigente. Se reevalua.
   EQUIPO_DISTINTO          la SO es de otro equipo de ventas. Se reevalua.
   SO_DRAFT                 SO en borrador que Odoo no dejo confirmar. Se reevalua.
-  TOTAL_DIFF               la SO no cuadra con lo que pago el cliente. Se reevalua.
+  TOTAL_DIFF               la SO no cuadra con el marketplace. Se reevalua.
   ERROR                    fallo recuperable (hasta 3 intentos)
 
 Uso:
   MKP=TIKTOK MKP_ENTORNO=staging python 01_mkp_billing.py
   Variables: MKP_START_DATE, MKP_END_DATE (AAAA-MM-DD, fin exclusivo),
-  MKP_ORDER_IDS (lista separada por comas: alcance de pruebas),
-  MKP_MAX_FACTURAS (tope de facturas por corrida; staging 10 por defecto).
+  MKP_ORDER_IDS (alcance de pruebas), MKP_MAX_FACTURAS (staging 10 por defecto),
+  MKP_HOY (solo staging: simula el dia de la corrida, ej. '2026-12-03 08:00').
 """
 
 import os
@@ -104,11 +111,11 @@ if _dir not in sys.path:
 
 from _mkp_common import (
     ENTORNO, TBL_BILLING, MARKETPLACE, FUENTE,
-    TAX_ID_MARKETPLACES, PARTNER_ID_PUBLICO_GENERAL, ACCOUNT_MERC_NO_ENVIADA,
+    PARTNER_ID_PUBLICO_GENERAL, ACCOUNT_MERC_NO_ENVIADA,
     IDEMPOTENCY_PREFIX, KESTRA_EXECUTION_ID, UTC_local,
     validar_entorno, banner, notify_slack, get_db_connection, ahora_cdmx,
     OdooModelProxy, OdooWriteUncertain, get_account_id, a_float,
-    ejecutar_sin_retorno,
+    ejecutar_sin_retorno, resolver_impuesto, validar_frescura,
 )
 
 
@@ -119,8 +126,15 @@ RUN_MINER = os.getenv('MKP_RUN_MINER', '1') == '1'
 RUN_LOADER = os.getenv('MKP_RUN_LOADER', '1') == '1'
 
 # El dia de la corrida se fija una sola vez (incidente del 3-nov-2026 en
-# Amazon: una corrida que pasa la medianoche no puede cambiar de fecha).
-HOY_CORRIDA = ahora_cdmx()
+# Amazon: una corrida que pasa la medianoche no cambia de fecha). En staging
+# MKP_HOY lo simula para probar el cierre de mes; el reloj avanza desde ahi.
+_ARRANQUE_REAL = ahora_cdmx()
+_HOY_PRUEBA = os.getenv('MKP_HOY', '').strip() if ENTORNO == 'staging' else ''
+HOY_CORRIDA = datetime.strptime(_HOY_PRUEBA, '%Y-%m-%d %H:%M') if _HOY_PRUEBA else _ARRANQUE_REAL
+
+
+def ahora():
+    return HOY_CORRIDA + (ahora_cdmx() - _ARRANQUE_REAL)
 
 
 def inicio_de_mes(hoy=None):
@@ -128,12 +142,10 @@ def inicio_de_mes(hoy=None):
 
 
 # Ventana. Produccion: desde el dia 1 del mes anterior hasta hoy. Staging: la
-# base de Odoo de pruebas es una copia congelada; su ultima SO es del 13-nov.
-_DEFECTO_INICIO = '' if ENTORNO == 'prod' else '2026-11-01'
-_DEFECTO_FIN = '' if ENTORNO == 'prod' else '2026-11-14'
-START_DATE = os.getenv('MKP_START_DATE', _DEFECTO_INICIO).strip() \
+# base de Odoo de pruebas es una copia de produccion; se prueba por alcance.
+START_DATE = os.getenv('MKP_START_DATE', '').strip() \
     or f"{inicio_de_mes() - timedelta(days=1):%Y-%m}-01"
-END_DATE = os.getenv('MKP_END_DATE', _DEFECTO_FIN).strip() \
+END_DATE = os.getenv('MKP_END_DATE', '').strip() \
     or f"{HOY_CORRIDA + timedelta(days=1):%Y-%m-%d}"
 
 ORDER_IDS = [o.strip() for o in os.getenv('MKP_ORDER_IDS', '').split(',') if o.strip()]
@@ -141,50 +153,64 @@ ORDER_IDS = [o.strip() for o in os.getenv('MKP_ORDER_IDS', '').split(',') if o.s
 _DEFECTO_MAX = '0' if ENTORNO == 'prod' else '10'
 MAX_FACTURAS = int(os.getenv('MKP_MAX_FACTURAS', _DEFECTO_MAX) or 0) or None
 
-DIAS_CIERRE_MES = int(os.getenv('MKP_DIAS_CIERRE_MES', '1'))
+DIAS_CIERRE_MES = int(os.getenv('MKP_DIAS_CIERRE_MES', '3'))
 if not 0 <= DIAS_CIERRE_MES <= 3:
     raise Exception("MKP_DIAS_CIERRE_MES debe estar entre 0 y 3 (72 h del SAT).")
+# Barrido del remanente: el ultimo dia de cierre, o cuando se pide a mano.
+BARRIDO = os.getenv('MKP_BARRIDO', '0') == '1'
 
 GRACE_DAYS = int(os.getenv('MKP_GRACE_DAYS', str(FUENTE['grace_days'])))
-TOLERANCIA_TOTAL = float(os.getenv('MKP_TOLERANCIA_TOTAL', '1.00'))
+# Diferencia maxima que se ajusta en una linea para que la factura de
+# EXACTAMENTE lo que pago el cliente (tolerancia de +-1 de todos los canales).
+AJUSTE_MAXIMO = float(os.getenv('MKP_AJUSTE_MAXIMO', '1.00'))
 DO_STAMPING = (ENTORNO == 'prod')
 STUCK_PROCESSING_HORAS = 6
+PRODUCTO_ENVIO = 'C-ENVIO'
 
-# Estados que el miner puede refrescar con los datos nuevos del marketplace,
-# y los que ademas regresa a PENDING (todos menos ERROR, que tiene su propio
-# conteo de reintentos).
-REFRESCABLES = ('PENDING', 'NO_VENTA', 'NO_SO_IN_ODOO', 'SO_MULTIPLE',
-                'EQUIPO_DISTINTO', 'SO_DRAFT', 'TOTAL_DIFF', 'ERROR')
+# Estados que el miner refresca con los datos nuevos del marketplace, y los que
+# ademas regresa a PENDING (todos menos ERROR, que tiene su conteo de reintentos).
+REFRESCABLES = ('PENDING', 'NO_VENTA', 'NO_SO_IN_ODOO', 'SO_MULTIPLE', 'EQUIPO_DISTINTO',
+                'SO_DRAFT', 'TOTAL_DIFF', 'REEMBOLSADA_SIN_FACTURA', 'ERROR')
 REABRIBLES = tuple(s for s in REFRESCABLES if s != 'ERROR')
 
 
 # =============================================================================
-# CIERRE DE MES (mismas reglas que 01_amz_billing.py)
+# CIERRE DE MES (la venta se factura en su mes; fecha del marketplace)
 # =============================================================================
 def en_cierre_de_mes(hoy=None):
     return (hoy or HOY_CORRIDA).day <= DIAS_CIERRE_MES
 
 
-def fecha_cdmx(valor_utc):
-    """date_order de Odoo (UTC, texto) -> datetime en CDMX."""
-    return datetime.strptime(str(valor_utc)[:19], '%Y-%m-%d %H:%M:%S') + timedelta(hours=UTC_local)
+def es_barrido(hoy=None):
+    """Ultimo dia de cierre (o MKP_BARRIDO=1): el remanente del mes anterior se
+    factura sin esperar la gracia."""
+    return BARRIDO or (en_cierre_de_mes(hoy) and (hoy or HOY_CORRIDA).day == DIAS_CIERRE_MES)
 
 
-def venta_de_mes_anterior(so, hoy=None):
-    if not so.get('date_order'):
-        return False
-    return fecha_cdmx(so['date_order']) < inicio_de_mes(hoy)
+def fecha_venta(raw):
+    return datetime.strptime(str(raw.get('fecha_venta'))[:19], '%Y-%m-%d %H:%M:%S')
 
 
-def fecha_factura(so, hoy=None):
-    """invoice_date. None = la de la corrida (Odoo la pone al publicar)."""
-    if not en_cierre_de_mes(hoy) or not venta_de_mes_anterior(so, hoy):
+def venta_de_mes_anterior(raw, hoy=None):
+    return fecha_venta(raw) < inicio_de_mes(hoy)
+
+
+def fecha_factura(raw, hoy=None):
+    """invoice_date. None = la de la corrida (Odoo la pone al publicar).
+    Solo la venta del MES ANTERIOR sale con fecha de su ultimo dia. Una mas
+    vieja ya no puede ir en su mes (72 h del SAT): sale con la del dia y se
+    reporta como fuera de cierre, en vez de caer en un mes que no es el suyo."""
+    if not en_cierre_de_mes(hoy) or not venta_de_mes_anterior(raw, hoy):
         return None
-    return (inicio_de_mes(hoy) - timedelta(days=1)).strftime('%Y-%m-%d')
+    ultimo_dia = inicio_de_mes(hoy) - timedelta(days=1)
+    if fecha_venta(raw) < ultimo_dia.replace(day=1):
+        return None
+    return ultimo_dia.strftime('%Y-%m-%d')
 
 
 def limite_72h(hoy=None):
-    """Ultimo momento para timbrar con fecha del ultimo dia del mes anterior."""
+    """Ultimo momento para timbrar con fecha del ultimo dia del mes anterior
+    (23:59:59 + 72 h), con 20 min de margen."""
     return inicio_de_mes(hoy) + timedelta(days=3) - timedelta(minutes=20)
 
 
@@ -225,7 +251,7 @@ def clasificar_miner(orden, sos):
     if not orden['cobrada']:
         return 'NO_VENTA', None, f"El marketplace no la cobro ({orden['estado_mkp']})"
     if orden['muestra']:
-        return 'MUESTRA', (sos[0]['name'] if sos else None), 'Venta de $0: no es venta'
+        return 'MUESTRA', (sos[0]['name'] if sos else None), 'Importe $0 o muestra: no se factura'
     vigentes = [s for s in sos if s['state'] in ('sale', 'done')]
     if len(vigentes) > 1:
         return 'SO_MULTIPLE', None, f"SO vigentes: {', '.join(s['name'] for s in vigentes)}"
@@ -237,13 +263,27 @@ def clasificar_miner(orden, sos):
     return 'NO_SO_IN_ODOO', None, 'Sin SO en la replica de Odoo'
 
 
+def reembolsadas_en_revision(cur):
+    """Ordenes en REEMBOLSADA_SIN_FACTURA de cualquier fecha (Finanzas punto 2:
+    siguen en revision en cada corrida; en Coppel hay reembolsos en espera
+    desde enero)."""
+    cur.execute(f"SELECT mkp_order_id FROM {TBL_BILLING} "
+                f"WHERE marketplace = %s AND status = 'REEMBOLSADA_SIN_FACTURA'", (MARKETPLACE,))
+    return [r['mkp_order_id'] for r in cur.fetchall()]
+
+
 def run_miner(db_conn):
     cur = db_conn.cursor(dictionary=True)
     if ORDER_IDS:
         log.info(f"[MINER] Alcance de pruebas: {len(ORDER_IDS)} orden(es) de MKP_ORDER_IDS.")
+        ordenes = FUENTE['leer'](cur, None, None, ORDER_IDS)
     else:
         log.info(f"[MINER] Ventana {START_DATE} a {END_DATE} (exclusivo).")
-    ordenes = FUENTE['leer'](cur, START_DATE, END_DATE, ORDER_IDS or None)
+        ordenes = FUENTE['leer'](cur, START_DATE, END_DATE)
+        revision = [o for o in reembolsadas_en_revision(cur) if o not in ordenes]
+        if revision:
+            ordenes.update(FUENTE['leer'](cur, None, None, revision))
+            log.info(f"[MINER] {len(revision)} reembolsada(s) fuera de la ventana, en revision.")
     sos = buscar_so_replica(cur, ordenes) if ordenes else {}
     log.info(f"[MINER] {len(ordenes)} orden(es) leidas de {FUENTE['etiqueta']}.")
 
@@ -267,10 +307,11 @@ def run_miner(db_conn):
     for oid, o in ordenes.items():
         status, so_name, nota = clasificar_miner(o, sos.get(oid, []))
         raw = {
-            'marketplace': MARKETPLACE, 'fecha_venta': str(o['fecha']),
-            'estado_mkp': o['estado_mkp'], 'cobrada': o['cobrada'],
-            'muestra': o['muestra'], 'reembolso_total': o['reembolso_total'],
-            'referencia': o['referencia'], 'referencias_alt': o['referencias_alt'],
+            'marketplace': MARKETPLACE, 'fecha_venta': str(o['fecha'])[:19],
+            'estado_mkp': o['estado_mkp'], 'cobrada': o['cobrada'], 'muestra': o['muestra'],
+            'reembolso_decidido': o['reembolso_decidido'],
+            'producto': o['producto'], 'envio': o['envio'], 'cupon': o['cupon'],
+            'referencia': o['referencia'],
             'so_replica': [f"{s['name']}:{s['state']}/{s['invoice_status']}/{s['team_name']}"
                            for s in sos.get(oid, [])],
             'detalle': o['detalle'],
@@ -410,44 +451,77 @@ def buscar_por_ref(odoo, ref):
         {'fields': ['id', 'name'], 'order': 'id asc'})
 
 
-def armar_lineas(odoo, so):
-    """Lineas de factura sobre la cantidad PEDIDA (sin restriccion de OUT)."""
+def armar_lineas(odoo, so, ctx):
+    """Lineas de factura sobre la cantidad PEDIDA (sin restriccion de OUT), con
+    PRECIO CON IVA INCLUIDO: precio de la SO (neto de descuento) x 1.16,
+    redondeado al centavo. Devuelve (comandos, total_producto, total_envio)."""
     lineas = odoo.execute_kw('sale.order.line', 'search_read', [[('id', 'in', so['order_line'])]],
                              {'fields': ['id', 'name', 'sequence', 'display_type', 'product_id',
                                          'product_uom', 'product_uom_qty', 'qty_invoiced',
                                          'qty_delivered', 'price_unit', 'discount', 'tax_id']})
-    comandos = []
+    comandos, producto, envio = [], 0.0, 0.0
     for l in lineas:
-        qty = l['product_uom_qty']
-        if l['display_type'] or l['qty_invoiced'] >= qty:
+        qty = l['product_uom_qty'] - l['qty_invoiced']
+        if l['display_type'] or qty <= 0:
             continue
+        es_envio = bool(l.get('product_id')) and l['product_id'][0] == ctx['producto_envio']
         # C-ENVIO no genera movimiento de inventario: se marca entregado.
-        pname = l['product_id'][1].upper() if l.get('product_id') else ''
-        if 'C-ENVIO' in pname and l['qty_delivered'] < qty:
+        if es_envio and l['qty_delivered'] < l['product_uom_qty']:
             try:
-                odoo.execute_kw('sale.order.line', 'write', [[l['id']], {'qty_delivered': qty}])
+                odoo.execute_kw('sale.order.line', 'write',
+                                [[l['id']], {'qty_delivered': l['product_uom_qty']}])
             except Exception as e:
                 log.warning(f"{so['name']}: no se pudo marcar C-ENVIO: {e}")
+        precio = round(l['price_unit'] * (1 - (l['discount'] or 0) / 100.0)
+                       * (1.16 if l.get('tax_id') else 1.0), 2)
         comandos.append((0, 0, {
             'display_type': 'product',
             'sequence': int(l['sequence']) if l.get('sequence') else 10,
             'name': l['name'],
             'product_uom_id': l['product_uom'][0] if l.get('product_uom') else False,
             'product_id': l['product_id'][0] if l.get('product_id') else False,
-            'quantity': qty - l['qty_invoiced'],
-            'discount': l['discount'],
-            'price_unit': l['price_unit'],
-            'tax_ids': [(6, 0, [TAX_ID_MARKETPLACES])] if l.get('tax_id') else False,
+            'quantity': qty,
+            'discount': 0.0,
+            'price_unit': precio,
+            'tax_ids': [(6, 0, [ctx['impuesto']])] if l.get('tax_id') else False,
             'sale_line_ids': [(4, l['id'])],
         }))
-    return comandos
+        if es_envio:
+            envio += qty * precio
+        else:
+            producto += qty * precio
+    return comandos, round(producto, 2), round(envio, 2)
 
 
-def total_estimado(comandos):
-    """Total con IVA que producira Odoo (estimado; Odoo redondea por linea)."""
-    base = sum(c[2]['quantity'] * c[2]['price_unit'] * (1 - (c[2]['discount'] or 0) / 100.0)
-               for c in comandos)
-    return round(base * 1.16, 2)
+def comando_envio(total, ctx):
+    """Linea C-ENVIO (401.01.002 por la cuenta del producto) por el envio que
+    pago el cliente, con IVA incluido. La SO no se toca: es de Yuju."""
+    return (0, 0, {
+        'display_type': 'product',
+        'sequence': 999,
+        'name': f"Costo de envio cobrado por {FUENTE['etiqueta']}",
+        'product_id': ctx['producto_envio'],
+        'quantity': 1.0,
+        'discount': 0.0,
+        'price_unit': total,
+        'tax_ids': [(6, 0, [ctx['impuesto']])],
+    })
+
+
+def total_de(comandos):
+    """Total de la factura: con precio incluido es exactamente la suma."""
+    return round(sum(c[2]['quantity'] * c[2]['price_unit'] for c in comandos), 2)
+
+
+def ajustar_centavos(comandos, diferencia, ctx):
+    """Lleva el total a lo que pago el cliente moviendo el precio de UNA linea de
+    producto de 1 pieza. Devuelve el nombre de la linea o None si no hay donde."""
+    for c in sorted(comandos, key=lambda c: -c[2]['price_unit']):
+        if c[2]['quantity'] == 1 and c[2]['product_id'] != ctx['producto_envio'] \
+                and c[2]['price_unit'] + diferencia > 0:
+            c[2]['price_unit'] = round(c[2]['price_unit'] + diferencia, 2)
+            return c[2]['name']
+    return None
 
 
 def es_kit(odoo, product_id, cache):
@@ -501,7 +575,6 @@ def timbrar(odoo, inv_id, etiqueta):
 
 def conciliar_salida(odoo, so, inv_id, cuenta):
     """Concilia la 205.06.003 de la factura con la de la salida de almacen.
-    Version corta de la de Amazon (aqui no hay facturas reemplazadas):
       CONCILIADA | SIN_SALIDA | PARCIAL | SIN_LINEAS | ERROR"""
     try:
         de_factura = odoo.execute_kw('account.move.line', 'search_read', [[
@@ -548,22 +621,23 @@ def conciliar_salida(odoo, so, inv_id, cuenta):
 
 def postear_chatter(odoo, inv_id, record, raw, inv, notas):
     """Log de conciliacion en el chatter, en texto plano (Odoo escapa el HTML
-    que llega por XML-RPC). Acordado con Finanzas mientras no existan campos
-    personalizados en account.move."""
+    que llega por XML-RPC)."""
     det = raw.get('detalle', {})
     lineas = [
         f"FACTURACION AUTOMATICA {FUENTE['etiqueta'].upper()}",
         f"order_id: {record['mkp_order_id']}",
         f"SO Odoo: {record['odoo_so_name']}",
-        f"Fecha de la venta: {raw.get('fecha_venta')}",
+        f"Fecha de la venta (marketplace, hora CDMX): {raw.get('fecha_venta')}",
         f"Estado en el marketplace: {raw.get('estado_mkp')}",
         f"Factura Odoo: base {a_float(inv.get('amount_untaxed')):,.2f} | IVA "
         f"{a_float(inv.get('amount_tax')):,.2f} | total {a_float(inv.get('amount_total')):,.2f}",
-        f"Pagado por el cliente segun el marketplace: {a_float(raw.get('referencia')):,.2f}",
+        f"Pagado por el cliente: producto {a_float(raw.get('producto')):,.2f} + envio "
+        f"{a_float(raw.get('envio')):,.2f} = {a_float(raw.get('referencia')):,.2f}",
     ]
     if MARKETPLACE == 'TIKTOK':
-        lineas.append(f"Promocion pagada por TikTok (platform_discount): "
-                      f"{a_float(det.get('promo_plataforma')):,.2f} (se registra al aplicar el cobro)")
+        lineas.append(f"Tienda TikTok: {det.get('tienda')}")
+        lineas.append(f"Cupon pagado por TikTok (platform_discount): {a_float(raw.get('cupon')):,.2f}"
+                      f" (no va en el CFDI; se registra al aplicar el cobro)")
         if det.get('statement_id'):
             lineas.append(f"statement_id: {det['statement_id']}")
     if MARKETPLACE == 'COPPEL':
@@ -591,6 +665,10 @@ def procesar(odoo, db_conn, record, ctx, stats):
         update_control(db_conn, record['id'], status, error_log=nota, sumar_retry=retry)
         stats['estados'][status] = stats['estados'].get(status, 0) + 1
         stats['detalle'].setdefault(status, []).append(f"{oid} | {so_name or '-'} | {nota or ''}")
+
+    def esperar(nota, contador):
+        update_control(db_conn, record['id'], 'PENDING', error_log=nota)
+        stats[contador] += 1
 
     if not so_name:
         return cerrar('NO_SO_IN_ODOO', 'Sin SO cruzada')
@@ -623,24 +701,36 @@ def procesar(odoo, db_conn, record, ctx, stats):
             stats['duplicadas'].append(f"{so_name}: {nombres}")
         return cerrar('ALREADY_ODOO_INVOICED', nota)
 
-    # --- Reembolsada al 100% antes de facturar: no hay venta que soportar ---
-    if raw.get('reembolso_total'):
-        return cerrar('REEMBOLSADA_SIN_FACTURA',
-                      f"Reembolso total antes de facturar ({raw.get('estado_mkp')}). "
-                      f"Sin factura ni NC.")
+    con_salida = bool(so.get('effective_date'))
+    notas = []
 
-    # --- Lista para facturar: con OUT o pasada la gracia ---
-    fecha = fecha_factura(so)
-    if not fecha and not so.get('effective_date'):
-        venta = datetime.strptime(str(raw.get('fecha_venta'))[:19], '%Y-%m-%d %H:%M:%S')
-        if (HOY_CORRIDA - venta).days < GRACE_DAYS:
-            update_control(db_conn, record['id'], 'PENDING',
-                           error_log=f"EN_GRACIA: sin salida de almacen y venta del {venta:%Y-%m-%d}")
-            stats['en_gracia'] += 1
-            return
+    # --- Reembolso del 100% decidido (Finanzas punto 2) ---
+    # Sin salida: no hay venta que soportar, ni factura ni NC. Se reevalua en
+    # cada corrida: si el reembolso se rechaza o desaparece, se factura.
+    # Con salida: va factura y la NC sale por el flujo de devoluciones.
+    if raw.get('reembolso_decidido'):
+        if not con_salida:
+            return cerrar('REEMBOLSADA_SIN_FACTURA',
+                          f"Reembolso del 100% decidido y sin salida en Odoo "
+                          f"({raw.get('estado_mkp')}). Sin factura ni NC; se reevalua.")
+        notas.append('Reembolso del 100% decidido con salida de almacen: se factura y la NC '
+                     'sale por el flujo de devoluciones')
+
+    # --- Lista para facturar: salida de Odoo o 3 dias desde la fecha del marketplace ---
+    fecha = fecha_factura(raw)
+    venta = fecha_venta(raw)
+    if not con_salida and not (fecha and es_barrido()):
+        if (HOY_CORRIDA - venta) < timedelta(days=GRACE_DAYS):
+            return esperar(f"EN_GRACIA: sin salida en Odoo; venta del {venta:%Y-%m-%d %H:%M}",
+                           'en_gracia')
+    if fecha and ahora() >= limite_72h():
+        stats['fuera_72h'].append(so_name)
+        return esperar(f"FUERA_72H: ya no se puede timbrar con fecha {fecha}", 'en_gracia')
+    if not fecha and venta_de_mes_anterior(raw):
+        notas.append(f"Venta del mes anterior ({venta:%Y-%m-%d}) facturada fuera del cierre")
+        stats['mes_anterior_fuera_cierre'].append(so_name)
 
     # --- Estado de la SO: toda venta cobrada se factura ---
-    notas = []
     so_cancelada = so['state'] == 'cancel'
     if so_cancelada:
         notas.append('SO cancelada en Odoo: se factura porque el marketplace cobro la venta; '
@@ -651,34 +741,43 @@ def procesar(odoo, db_conn, record, ctx, stats):
             return cerrar('SO_DRAFT', motivo, retry=True)
         notas.append('La SO estaba en borrador y se confirmo para facturarla')
 
-    lineas = armar_lineas(odoo, so)
+    lineas, producto_so, envio_so = armar_lineas(odoo, so, ctx)
     if not lineas:
         return cerrar('ALREADY_ODOO_INVOICED', 'Sin lineas pendientes de facturar')
 
-    # Kits de SO cancelada: sin la liga a la SO el costo sale en 0. Se crean
-    # sueltas y se religan despues de publicar (mismo arreglo que Amazon).
+    # --- $0: no se crea factura hasta que Finanzas decida (punto 5) ---
+    if total_de(lineas) == 0:
+        return cerrar('MUESTRA', 'La SO suma $0: no se factura (pendiente de Finanzas)')
+
+    # --- Envio que pago el cliente (punto 4): C-ENVIO si la SO no lo trae ---
+    envio_mkp = a_float(raw.get('envio'))
+    if envio_mkp > 0 and envio_so == 0:
+        lineas.append(comando_envio(envio_mkp, ctx))
+        notas.append(f"Envio pagado por el cliente agregado a la factura: C-ENVIO {envio_mkp:,.2f}")
+        envio_so = envio_mkp
+
+    # --- Kits de SO cancelada: sin la liga a la SO el costo sale en 0 ---
     religar = []
     if so_cancelada:
         for cmd in lineas:
-            if cmd[2].get('product_id') and es_kit(odoo, cmd[2]['product_id'], ctx['kits']):
+            if cmd[2].get('product_id') and cmd[2].get('sale_line_ids') \
+                    and es_kit(odoo, cmd[2]['product_id'], ctx['kits']):
                 religar += [(cmd[2]['product_id'], l[1]) for l in cmd[2].pop('sale_line_ids')]
 
-    # --- Importe: la SO contra lo que pago el cliente ---
-    estimado = total_estimado(lineas)
-    if estimado == 0:
-        return cerrar('MUESTRA', 'La SO suma $0: no se factura')
-    referencias = [a_float(raw.get('referencia'))] + [a_float(x) for x in raw.get('referencias_alt') or []]
-    dif = min((estimado - r for r in referencias), key=abs)
-    if abs(dif) > TOLERANCIA_TOTAL:
-        return cerrar('TOTAL_DIFF', f"Odoo {estimado:,.2f} vs {MARKETPLACE} "
-                                    f"{referencias[0]:,.2f} (dif {dif:+,.2f})")
-
-    # --- Fecha: venta del mes anterior en cierre ---
-    if fecha and ahora_cdmx() >= limite_72h():
-        update_control(db_conn, record['id'], 'PENDING',
-                       error_log=f"FUERA_72H: ya no se puede timbrar con fecha {fecha}")
-        stats['fuera_72h'].append(so_name)
-        return
+    # --- Importe EXACTO: lo que pago el cliente (punto 1) ---
+    referencia = a_float(raw.get('referencia'))
+    dif = round(referencia - total_de(lineas), 2)
+    consistencia = (f"SO producto {producto_so:,.2f} / envio {envio_so:,.2f} vs {MARKETPLACE} "
+                    f"producto {a_float(raw.get('producto')):,.2f} / envio {envio_mkp:,.2f}"
+                    f" / cupon {a_float(raw.get('cupon')):,.2f}")
+    if abs(dif) >= 0.005:
+        linea = ajustar_centavos(lineas, dif, ctx) if abs(dif) <= AJUSTE_MAXIMO else None
+        if not linea:
+            return cerrar('TOTAL_DIFF', f"Factura {total_de(lineas):,.2f} vs pagado por el cliente "
+                                        f"{referencia:,.2f} (dif {dif:+,.2f}). {consistencia}")
+        notas.append(f"AJUSTE_CENTAVOS {dif:+.2f} en '{linea}' para que la factura de exactamente "
+                     f"lo que pago el cliente")
+        stats['ajuste_centavos'].append(f"{so_name} {dif:+.2f}")
 
     ref = f'{IDEMPOTENCY_PREFIX}{so_name}'
     vals = {
@@ -720,14 +819,18 @@ def procesar(odoo, db_conn, record, ctx, stats):
     except OdooWriteUncertain as e:
         log.warning(f"{so_name}: write incierto de la CxC: {e}")
 
-    # --- Candado de fecha antes de publicar ---
-    if fecha:
-        leida = odoo.execute_kw('account.move', 'read', [[inv_id]],
-                                {'fields': ['invoice_date']})[0]['invoice_date']
-        if str(leida) != fecha:
-            odoo.execute_kw('account.move', 'unlink', [[inv_id]])
-            return cerrar('ERROR', f"FECHA_INCORRECTA: traia {leida} y debe ser {fecha}. "
-                                   f"Se borro el borrador.", retry=True)
+    # --- Candados antes de publicar: total exacto y fecha ---
+    borrador = odoo.execute_kw('account.move', 'read', [[inv_id]],
+                               {'fields': ['amount_total', 'invoice_date']})[0]
+    error_previo = None
+    if abs(a_float(borrador['amount_total']) - referencia) >= 0.005:
+        error_previo = (f"TOTAL_INEXACTO: el borrador dio {a_float(borrador['amount_total']):,.2f} "
+                        f"y el cliente pago {referencia:,.2f}")
+    elif fecha and str(borrador['invoice_date']) != fecha:
+        error_previo = f"FECHA_INCORRECTA: traia {borrador['invoice_date']} y debe ser {fecha}"
+    if error_previo:
+        odoo.execute_kw('account.move', 'unlink', [[inv_id]])
+        return cerrar('ERROR', f"{error_previo}. Se borro el borrador.", retry=True)
 
     # --- POST ---
     try:
@@ -764,41 +867,57 @@ def procesar(odoo, db_conn, record, ctx, stats):
         conc = 'SO_CANCELADA'      # la 205.06.003 se concilia con la NC tipo A
     stats['conciliacion_205'][conc] = stats['conciliacion_205'].get(conc, 0) + 1
     notas.append(f"Mercancias facturadas no enviadas ({ACCOUNT_MERC_NO_ENVIADA}): {conc}")
+    notas.append(f"Consistencia: {consistencia}")
     if timbre == 'FALLIDO':
         notas.insert(0, f"TIMBRADO_FALLIDO: {(error_timbre or '')[:300]}")
     postear_chatter(odoo, inv_id, record, raw, inv, notas)
 
     total = a_float(inv['amount_total'])
     stats['facturadas'].append({
-        'order_id': oid, 'so': so_name, 'so_estado': so['state'],
-        'con_out': bool(so.get('effective_date')), 'factura': inv['name'],
-        'fecha': inv['invoice_date'], 'total_odoo': total,
-        'referencia': referencias[0], 'dif': round(total - referencias[0], 2),
+        'order_id': oid, 'so': so_name, 'so_estado': so['state'], 'con_out': con_salida,
+        'factura': inv['name'], 'fecha': inv['invoice_date'], 'total_odoo': total,
+        'referencia': referencia, 'envio': envio_so, 'dif': round(total - referencia, 2),
         'conciliacion_205': conc, 'timbre': timbre})
     update_control(db_conn, record['id'], 'ODOO_INVOICED', error_log=' | '.join(notas),
                    cfdi_uuid=uuid, facturas=[{'factura': inv['name'], 'id': inv_id,
                                               'fecha': inv['invoice_date'], 'total': total,
                                               'timbre': timbre, 'uuid': uuid}])
     stats['estados']['ODOO_INVOICED'] = stats['estados'].get('ODOO_INVOICED', 0) + 1
-    log.info(f"{so_name}: {inv['name']} total {total:,.2f} (cliente {referencias[0]:,.2f}) "
-             f"| 205.06.003 {conc} | timbre {timbre}")
+    log.info(f"{so_name}: {inv['name']} {inv['invoice_date']} total {total:,.2f} "
+             f"(cliente {referencia:,.2f}) | 205.06.003 {conc} | timbre {timbre}")
 
 
 def run_loader(db_conn):
     reset_stuck_processing(db_conn)
+
+    # --- Control de integridad de la fuente (FAIL-CLOSED) ---
+    motivo = validar_frescura(db_conn, *FUENTE['frescura'])
+    if motivo:
+        log.error(f"[LOADER] {motivo}")
+        notify_slack(f"Facturacion {FUENTE['etiqueta']} DETENIDA: {motivo}")
+        return None
+
     records = fetch_pendientes(db_conn)
     if not records:
         log.info("[LOADER] Sin registros pendientes.")
         return None
-    log.info(f"[LOADER] {len(records)} registro(s) por procesar.")
+    log.info(f"[LOADER] {len(records)} registro(s) por procesar. Dia de la corrida "
+             f"{HOY_CORRIDA:%Y-%m-%d %H:%M}{' (simulado)' if _HOY_PRUEBA else ''}"
+             f"{' | cierre de mes' if en_cierre_de_mes() else ''}{' | barrido' if es_barrido() else ''}.")
 
     odoo = OdooModelProxy(timeout=300)
+    envio = odoo.execute_kw('product.product', 'search', [[('default_code', '=', PRODUCTO_ENVIO)]],
+                            {'limit': 1})
+    if not envio:
+        raise Exception(f"No existe el producto {PRODUCTO_ENVIO} en Odoo.")
     ctx = {'cuenta_cxc': get_account_id(odoo, FUENTE['cxc']),
            'cuenta_205': get_account_id(odoo, ACCOUNT_MERC_NO_ENVIADA),
+           'impuesto': resolver_impuesto(odoo),
+           'producto_envio': envio[0],
            'kits': {}}
     stats = {'facturadas': [], 'estados': {}, 'detalle': {}, 'en_gracia': 0,
-             'fuera_72h': [], 'cxc_incorrecta': [], 'duplicadas': [],
-             'conciliacion_205': {}}
+             'fuera_72h': [], 'cxc_incorrecta': [], 'duplicadas': [], 'ajuste_centavos': [],
+             'mes_anterior_fuera_cierre': [], 'conciliacion_205': {}}
 
     for i, record in enumerate(records, 1):
         if MAX_FACTURAS and len(stats['facturadas']) >= MAX_FACTURAS:
@@ -825,22 +944,24 @@ def reportar(stats):
     if not stats:
         return
     log.info('')
-    log.info('=' * 100)
+    log.info('=' * 108)
     log.info(f"FACTURACION {FUENTE['etiqueta'].upper()} -- RESUMEN ({ENTORNO})")
-    log.info('=' * 100)
+    log.info('=' * 108)
     f = stats['facturadas']
     if f:
-        log.info(f"{'ORDEN':<22}{'SO':<13}{'ESTADO SO':<10}{'OUT':<5}{'FACTURA':<17}"
-                 f"{'TOTAL':>11}{'CLIENTE':>11}{'DIF':>7}  205.06.003")
+        log.info(f"{'ORDEN':<21}{'SO':<12}{'SO':<7}{'OUT':<4}{'FACTURA':<17}{'FECHA':<11}"
+                 f"{'TOTAL':>10}{'CLIENTE':>10}{'ENVIO':>7}{'DIF':>6}  205.06.003")
         for r in f:
-            log.info(f"{r['order_id']:<22}{r['so']:<13}{r['so_estado']:<10}"
-                     f"{'si' if r['con_out'] else 'no':<5}{r['factura']:<17}"
-                     f"{r['total_odoo']:>11,.2f}{r['referencia']:>11,.2f}{r['dif']:>+7.2f}  "
-                     f"{r['conciliacion_205']}")
-    log.info(f"Estados: {stats['estados']} | en gracia: {stats['en_gracia']}")
+            log.info(f"{r['order_id']:<21}{r['so']:<12}{r['so_estado']:<7}"
+                     f"{'si' if r['con_out'] else 'no':<4}{r['factura']:<17}{str(r['fecha']):<11}"
+                     f"{r['total_odoo']:>10,.2f}{r['referencia']:>10,.2f}{r['envio']:>7,.2f}"
+                     f"{r['dif']:>+6.2f}  {r['conciliacion_205']}")
+    log.info(f"Estados: {stats['estados']} | esperando salida/gracia: {stats['en_gracia']}")
     log.info(f"Conciliacion 205.06.003: {stats['conciliacion_205']}")
+    if stats['ajuste_centavos']:
+        log.info(f"Ajuste de centavos: {stats['ajuste_centavos']}")
     for estado in ('NO_SO_IN_ODOO', 'TOTAL_DIFF', 'EQUIPO_DISTINTO', 'SO_DRAFT', 'ERROR',
-                   'REEMBOLSADA_SIN_FACTURA', 'ALREADY_ODOO_INVOICED'):
+                   'REEMBOLSADA_SIN_FACTURA', 'MUESTRA', 'ALREADY_ODOO_INVOICED'):
         for linea in stats['detalle'].get(estado, [])[:10]:
             log.info(f"  {estado}: {linea}")
     alertas = []
@@ -853,6 +974,9 @@ def reportar(stats):
             alertas.append(f"{stats['estados'][estado]} en {estado}")
     if stats['fuera_72h']:
         alertas.append(f"{len(stats['fuera_72h'])} venta(s) del mes anterior fuera de las 72 h")
+    if stats['mes_anterior_fuera_cierre']:
+        alertas.append(f"{len(stats['mes_anterior_fuera_cierre'])} venta(s) del mes anterior "
+                       f"facturadas fuera del cierre")
     if alertas:
         notify_slack(f"Facturacion {FUENTE['etiqueta']}: {len(f)} factura(s). "
                      f"Revisar: {'; '.join(alertas)}.")
