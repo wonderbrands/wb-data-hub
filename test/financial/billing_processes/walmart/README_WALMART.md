@@ -445,6 +445,26 @@ Emparejar por fecha en lugar de folio cruzaba 8 de 24. Un CFDI en la orden equiv
 
 **Prueba del 7-dic** (staging + Odoo pruebas 7-12-2026, copia de producción con las facturas del hotfix; timbrado apagado): 03 importó **523 CFDI** (incluye las 2 refacturaciones), 0 errores, 0 diferencias, 62 con descuento; **82 CFDI en `DOBLE_CFDI`** (60 SO, $147,375.66): el hotfix los timbró a público general y Walmart también; 19 esperan respuesta del SAT. 04: de 4,693 ventas anteriores al 1-dic, 4,590 ya facturadas y **103 sin factura** ($249,591.28).
 
+## Traslado de octubre al diario WALM (8-dic-2026)
+
+`06_traslado_walm.py --mes AAAA-MM` (uso único, solo en `test/`, mismo patrón que `16_traslado_amzb.py` de Amazon). Toma los CFDI de Walmart del mes en el repositorio del SAT y, para cada factura publicada fuera de WALM: borrador → diario WALM con nombre serie-folio (FI-4077) → cliente = receptor del CFDI (`resolver_cliente` de 03) → uso y forma de pago del CFDI → CxC 105.01.007 → publicar → volver a conciliar. Compara contra una foto previa (total, IVA, líneas de producto, conciliaciones, UUID, estado del CFDI) y deja nota en el chatter. No timbra. Simulación por defecto; `--aplicar`, `--limite N`. Revisa el SAT antes de tocar cada una (fail-closed: si no responde, la deja para la siguiente corrida).
+
+**Octubre (candado al 30-sep):** 257 CFDI de Walmart en el repositorio (29 días; el 4 y el 18 sin CFDI).
+
+| Qué | CFDI | Resultado |
+|---|---|---|
+| Facturas del proceso manual en INV/ (cliente "Walmart" sin RFC, CxC 105.01.001; ya con impuesto 14, IVA en 209, XML adjunto y 205.06.003 conciliada) | 119 | **113 trasladadas** en producción (staging: 104 + 4 sin respuesta del SAT, 0 a revisar). Verificadas con un análisis independiente |
+| Total de Odoo distinto del CFDI | 5 | No se tocan: 4 parecen CFDI con descuento de Walmart ($500 a $600 menos) y 1 con el CFDI mayor que la factura (FI-4152) |
+| CFDI cancelado en el SAT con factura publicada | 1 | INV/2026/171520 (FI-4187): cancelar en Odoo (Finanzas) |
+| Sin ninguna factura en Odoo | 137 | 78 pedidos. Importados el mismo día con `01` (`WM_SOLO_PEDIDOS` = los 78) → `03`, en producción: **86 en WALM**; 33 `DOBLE_CFDI` (27 SO con factura viva a público general, $78,715.05); 14 CFDI de 4 pedidos de varias piezas iguales sin ligar a su línea (`PENDING_WM_UUID`, $11,826); 2 `WM_LINEA_REVISAR` (SO10209935 y SO10339388, producto cruzado: barrido); 2 sin respuesta del SAT (los retoma 03) |
+| Solo factura cancelada | 1 | INV/2026/171548, el caso del correo del 29-nov |
+
+03 también creó 6 CFDI de noviembre de esos pedidos y adoptó 29 facturas ya trasladadas. Cierre de octubre: **199 de 257 CFDI en WALM y correctos**. 28 de ellos están en SO con una factura a público general de agosto o septiembre ya revertida con NC (`payment_state = reversed`): no son dobles.
+
+**Ojo con los `DOBLE_CFDI` fuera de la ventana.** 01 solo refresca los pedidos de su ventana (día 1 del mes anterior). Los dobles de octubre, y los de noviembre a partir de enero, no se reimportan solos cuando Finanzas cancela la factura a público general: hay que correr `01` con `WM_SOLO_PEDIDOS` y luego `03`.
+
+Listas (carpeta `finanzas/`, ignorada por git): `WM_traslado_octubre_PROD_2026-12-08.csv` (las 113), `WM_traslado_octubre_pendientes_2026-12-08.csv` (las 6 no tocadas), `WM_dobles_cfdi_octubre_PROD_2026-12-08.csv` (33, con la factura a cancelar), `WM_octubre_sin_factura_2026-12-08.csv` (las 51 sin factura).
+
 ## Cobros (fuera de esta fase; se hacen en otra sesión)
 
 Este flujo **solo factura**. Walmart no tiene cobros automáticos (CLAUDE.md §7). Mientras tanto Finanzas los sigue aplicando como hoy. En Odoo una factura queda pagada cuando su línea de CxC (105.01.007) se concilia con un pago (`account.payment.register`): `payment_state` pasa a `paid`, o a `partial`. Así lo hacen ML (04) y Amazon (03).
