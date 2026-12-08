@@ -171,8 +171,9 @@ JOURNAL_CODE_MISC   = os.getenv("JOURNAL_CODE_MISC", "MISC")     # centavos y re
 JOURNAL_CODE_COBRO  = os.getenv("JOURNAL_CODE_COBRO", STORE.get('mp_journal_code') or "MP")   # reverso del cobro
 BON_PRODUCT_CODE    = os.getenv("BON_PRODUCT_CODE", "BON_SRV")
 # IVA 16% de venta AL COBRO, el mismo de la factura (Finanzas, Jero 29-nov): la NC revierte exactamente lo
-# que hizo la factura y su IVA va contra la transitoria 209.01.001. Al conciliar la NC con la factura o con
-# el reverso del cobro, Odoo genera la base de flujo en CBMX. Antes era el 38 (Dr 208.01.001 directo).
+# que hizo la factura y su IVA va contra la transitoria 209.01.001. Al conciliar la NC con el reverso del
+# cobro, Odoo genera la base de flujo en CBMX; contra su factura de IVA al cobro, no (no_cash_basis, Finanzas
+# 7-dic; ver execute_plan). Antes era el 38 (Dr 208.01.001 directo).
 # validar_impuesto() aborta la corrida si el impuesto deja de ser así en Odoo.
 TAX_ID_MARKETPLACES = int(os.getenv("TAX_ID_MARKETPLACES", "14"))
 ACCOUNT_IVA_NO_COBRADO = "209.01.001"
@@ -812,11 +813,17 @@ def get_or_post_entry(odoo, ref, journal, date, lines):
     return move_id
 
 
-def reconcile_lines(odoo, move_ids, account_id):
+def reconcile_lines(odoo, move_ids, account_id, context=None):
     lines = odoo.read('account.move.line', [('move_id', 'in', move_ids), ('account_id', '=', account_id),
                                             ('reconciled', '=', False), ('parent_state', '=', 'posted')], ['id', 'move_id'])
     if len({ln['move_id'][0] for ln in lines}) >= 2:
-        odoo.call('account.move.line', 'reconcile', [ln['id'] for ln in lines])
+        odoo.call('account.move.line', 'reconcile', [ln['id'] for ln in lines], context=context or {})
+
+
+def factura_al_cobro(odoo, inv_id):
+    """¿La factura trae el IVA al cobro (línea de impuesto en la 209.01.001)? Las anteriores al cambio (38) no."""
+    return bool(odoo.call('account.move.line', 'search_count', [('move_id', '=', inv_id),
+                                                                ('tax_line_id.tax_exigibility', '=', 'on_payment')]))
 
 
 def residual(odoo, move_id, account_id):
@@ -1000,6 +1007,12 @@ def execute_plan(odoo, db, rec, plan, cfg):
         set_status(db, rec['id'], 'REFUND_DRAFT', odoo_refund_id=refund_id, odoo_invoice_id=inv['id'])
 
     tax_adjusted = False
+    # NC <-> su factura SIN base de flujo (Finanzas, 7-dic): Odoo concilia la NC con su factura al publicarla y
+    # crearía dos asientos CBMX que se cancelan (factura 209->208, NC 208->209). Con no_cash_basis no los crea y la
+    # 208.01.001 no se toca; lo que la NC excede al saldo sí genera su base de flujo al conciliar el reverso del cobro.
+    # Solo si la factura es de IVA al cobro: una anterior al cambio (38, IVA ya en la 208) necesita la base de
+    # flujo de la NC para regresar ese IVA (prueba 21, casos T1/PT1).
+    ctx_nc = {'no_cash_basis': True} if factura_al_cobro(odoo, inv['id']) else {}
     if odoo.one('account.move', refund_id, ['state'])['state'] == 'draft':
         # 1) IVA al del XML (recalcula la línea por cobrar), 2) después la CxC a la de la factura
         tax_adjusted = adjust_tax_to_xml(odoo, refund_id, xml['tax'])
@@ -1021,7 +1034,7 @@ def execute_plan(odoo, db, rec, plan, cfg):
                                                      ('name', '=', f"{uuid}.xml")], limit=1):
             odoo.call('ir.attachment', 'create', {'name': f"{uuid}.xml", 'datas': rec['xml_data'],
                                                   'res_model': 'account.move', 'res_id': refund_id})
-        odoo.call('account.move', 'action_post', [refund_id], retry=False)
+        odoo.call('account.move', 'action_post', [refund_id], retry=False, context=ctx_nc)
 
     refund = odoo.one('account.move', refund_id, ['name', 'state', 'date', 'invoice_date', 'amount_total'])
     if refund['state'] != 'posted':
@@ -1035,7 +1048,7 @@ def execute_plan(odoo, db, rec, plan, cfg):
     # 1) concilia contra el saldo de la factura (Odoo ya lo hace al publicar una NC con
     #    reversed_entry_id si la factura tiene saldo; aquí se completa si faltó)
     if residual(odoo, inv['id'], cxc) > 0:
-        reconcile_lines(odoo, [inv['id'], refund_id], cxc)
+        reconcile_lines(odoo, [inv['id'], refund_id], cxc, context=ctx_nc)
     if residual(odoo, inv['id'], cxc) < inv['amount_residual'] - 0.005:
         notes.append(f"conciliada ${inv['amount_residual'] - max(residual(odoo, inv['id'], cxc), 0):,.2f} contra la factura")
     inv_res, nc_res = residual(odoo, inv['id'], cxc), residual(odoo, refund_id, cxc)
