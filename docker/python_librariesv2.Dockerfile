@@ -26,6 +26,8 @@ RUN pip install --no-cache-dir \
     gspread \
     google-auth \
     PyPDF2 \
-    cryptography==46.0.7
+    cryptography==46.0.7 \
+    openpyxl==3.1.5
 # cryptography: firma con la e.firma (FIEL) las peticiones al web service de
 # descarga masiva del SAT (test/.../walmart/_sat_descarga.py).
+# openpyxl: Excel del control mensual de CFDI (processes/.../odoo/control_cfdi_mensual.py).
