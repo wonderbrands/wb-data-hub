@@ -40,6 +40,9 @@ def configure_logging():
     logging.basicConfig(
         level=LOG_LEVEL,
         format='%(asctime)s - %(levelname)s - %(message)s',
+        # stdout: Kestra marca como ERROR todo lo que sale por stderr (el
+        # default de StreamHandler), aunque el log sea INFO.
+        handlers=[logging.StreamHandler(sys.stdout)],
     )
     return logging.getLogger()
 
@@ -55,7 +58,7 @@ def get_summary_logger():
     """
     summary = logging.getLogger('tiktok_bulky.resumen')
     if not summary.handlers:
-        handler = logging.StreamHandler()
+        handler = logging.StreamHandler(sys.stdout)
         handler.setFormatter(logging.Formatter('%(asctime)s | %(message)s'))
         summary.addHandler(handler)
         summary.setLevel(logging.INFO)
@@ -96,6 +99,9 @@ LIMIT_RATIO_PERCENTAGE = float(os.getenv('LIMIT_RATIO_PERCENTAGE', '0.21'))
 
 # Clave SAT genérica de mercancía para el complemento carta porte.
 SAT_BIENES_TRANSP = os.getenv('SAT_BIENES_TRANSP', '50161815')
+# Valor de mercancía que se declara al generar la guía de una orden con VoBo cuyo
+# valor es <= 0 (la paquetería no acepta declarar 0). No afecta al resto de órdenes.
+ZERO_VALUE_DECLARED_MXN = float(os.getenv('ZERO_VALUE_DECLARED_MXN', '1'))
 
 MARKETPLACE_NAME = 'TikTok'
 
@@ -109,9 +115,10 @@ MARKETPLACE_NAME = 'TikTok'
 # somos_reyes.tiktok_shop_tokens (de ahí sale el access/refresh token).
 # `enabled` se apaga desde el .env con TIKTOK_<SLUG>_ENABLED=false.
 _SHOP_DEFINITIONS = [
-    {'slug': 'NEON', 'seller_name': 'Neon', 'default_enabled': 'false'},          # próximamente
+    {'slug': 'NEON', 'seller_name': 'Neon', 'default_enabled': 'true'},          # próximamente
     {'slug': 'KH', 'seller_name': 'KingsHouse', 'default_enabled': 'true'},
-    {'slug': 'CDH', 'seller_name': 'ColorDreams Home', 'default_enabled': 'true'},
+    {'slug': 'NEOND', 'seller_name': 'ColorDreams Home (NEON Deportes)', 'default_enabled': 'true'},
+    {'slug': 'VOLTIO', 'seller_name': 'Voltio', 'default_enabled': 'true'},
 ]
 
 
@@ -407,6 +414,9 @@ SHEET_MANUAL_HEADERS = [
     'Time-stamp', 'Seller Name', 'Order date', 'ID TikTok', 'ID Odoo', 'Status',
     'Reason', 'Attemps', 'SKU(s)', 'Carrier', 'Total cost shipping',
     'Total order', 'Ratio',
+    # Columna 14: las 3 cotizaciones más baratas para que CS decida a mano
+    # (la llena _shared/manual_quote.py). Se crea sola si la pestaña no la tiene.
+    'Cotizaciones_CS',
 ]
 
 # Columna (1-based) que identifica la orden en cada pestaña. Es la llave que

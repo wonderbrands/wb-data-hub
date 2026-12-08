@@ -107,6 +107,8 @@ tasks:
           # Explícitos: en Kestra nunca aplican los LOCAL_* del script
           RUN_MODE: "pending"
           ODOO_TARGET: "prod"
+          # Reconsulta de la orden (sustituciones, refacturas, NC cargadas como factura): OK de Finanzas, 3-dic
+          RECONSULTA: "true"
           NC_TABLE: "finance.mkp_credit_notes_prod"
           NC_SCAN_TABLE: "finance.mkp_credit_notes_scan"
           JOURNAL_CODE_DEV: "MLNC"

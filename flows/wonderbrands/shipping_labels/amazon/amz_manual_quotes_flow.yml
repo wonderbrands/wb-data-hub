@@ -1,0 +1,76 @@
+id: amz_manual_quotes_flow
+namespace: wonderbrands.shipping_labels.amazon
+description: "Cotiza (top 3 de /live-rates) las órdenes Amazon SelfShip en revisión manual y guarda el resultado en tools.amz_manual_quotes. El reporte MANUALES de amazon_fulfillment_v2 lo muestra en la columna 'cotizaciones'. Solo lee y cotiza: no genera guías ni escribe en Sheets/Odoo."
+
+# Solo MySQL + API de cotización: no toca Odoo. Corre 15 min después del pipeline de guías
+# self-ship (minuto 30) para tomar también lo que ese pipeline acaba de rechazar.
+concurrency:
+  limit: 1
+  behavior: CANCEL
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  db_user: "kestra_bot"
+  db_name: "tools"
+  db1_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+
+tasks:
+  - id: working_env_amazon_quotes
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: quote_manual_orders
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          # Credenciales de la API de cotización
+          AUTH_USER: "{{ secret('AUTH_USER') }}"
+          AUTH_PASS: "{{ secret('AUTH_PASS') }}"
+
+          # Base de datos
+          DB_HOST: "{{ vars.db1_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+
+          # Cotización de referencia
+          AMZ_QUOTE_DRY_RUN: "false"
+          AMZ_QUOTE_LOOKBACK_DAYS: "45"
+          AMZ_QUOTE_MAX_ORDERS: "60"
+          MANUAL_QUOTE_TOP_N: "3"
+          MANUAL_QUOTE_TTL_HOURS: "12"
+          MANUAL_QUOTE_IVA_FACTOR: "1.0"   # total_price de /live-rates ya incluye IVA
+
+          # Nivel de logs
+          LOG_LEVEL: "INFO"
+        commands:
+          - cd processes/wonderbrands/shipping_labels/amazon/ && python _02_amz_manual_quotes.py
+
+triggers:
+  - id: cron_amazon_manual_quotes
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "45 * * * *"
+    timezone: "America/Mexico_City"
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en la cotización de órdenes manuales de Amazon SelfShip* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
+      }

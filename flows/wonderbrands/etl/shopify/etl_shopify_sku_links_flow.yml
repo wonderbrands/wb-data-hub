@@ -1,0 +1,76 @@
+id: etl_shopify_sku_links_flow
+namespace: wonderbrands.etl.shopify
+description: "Reconstruye somos_reyes.sku_links_marketplace y sube los links de publicaciones por SKU a Shopify (metafields marketplace_links.* de la variante)."
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  db_user: "kestra_bot"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+
+tasks:
+  - id: working_dir
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: build_links_table
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+        commands:
+          - python processes/wonderbrands/etl/shopify/sku_links/01_build_sku_links_table.py
+
+      - id: push_links_to_shopify
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          SHOP_URL: "{{ secret('SHOPIFY_URL') }}"
+          CLIENT_ID_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_ID') }}"
+          CLIENT_SECRET_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_SECRET') }}"
+          SHOPIFY_API_VERSION: "2026-10"
+        commands:
+          - python processes/wonderbrands/etl/shopify/sku_links/02_push_sku_links_to_shopify.py
+
+triggers:
+  - id: cron_diario
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "30 5 * * *"
+    timezone: "America/Mexico_City"
+    recoverMissedSchedules: NONE
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en etl_shopify_sku_links_flow* 🚨\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
+      }

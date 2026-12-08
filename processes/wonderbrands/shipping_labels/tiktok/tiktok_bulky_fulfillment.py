@@ -52,8 +52,15 @@ from _00_shipping_labels_db import (
     sku_shipping_cost_from_rates,
 )
 import pricing_check
+import manual_quote
 from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
+from _02_automation_run_log import track_run
+
+AUTOMATION_ID = 'tiktok_bulky_labels'  # id en tools.automation_run_log
+# Detalle de la corrida para tools.automation_run_log (se llenan durante la corrida).
+RUN_FAILED_SHOPS = []        # tiendas sin token válido o con error fatal
+RUN_MANUAL_REASONS = {}      # {motivo: nº de órdenes} de las órdenes que quedaron manuales
 
 # Órdenes con VoBo humano (sheet de reproceso). Se carga en el main.
 # TikTok ya no escribe BLOQUEADA_VALIDACION: toda falla queda REINTENTO_FALLIDO.
@@ -1337,6 +1344,13 @@ def build_sheet_report(worksheet, headers: list, attempts_header=None) -> dict:
         'attempts': {},
         'attempts_col': (headers.index(attempts_header) if attempts_header in headers
                          else None),
+        # Cotizaciones ya escritas (ID TikTok -> texto de la celda) para no
+        # recotizar en cada corrida. `quote_enabled` lo activa setup_report_sheets
+        # solo si la columna `Cotizaciones_CS` quedó en su posición.
+        'quote_idx': (headers.index(manual_quote.QUOTE_COLUMN_HEADER)
+                      if manual_quote.QUOTE_COLUMN_HEADER in headers else None),
+        'quotes': {},
+        'quote_enabled': False,
     }
     if worksheet is None:
         return report
@@ -1355,6 +1369,9 @@ def build_sheet_report(worksheet, headers: list, attempts_header=None) -> dict:
         if not key:
             continue
         report['index'][key] = row_number
+        quote_idx = report['quote_idx']
+        if quote_idx is not None and len(row) > quote_idx and row[quote_idx].strip():
+            report['quotes'][key] = row[quote_idx]
         if report['attempts_col'] is not None and len(row) > report['attempts_col']:
             try:
                 report['attempts'][key] = int(row[report['attempts_col']])
@@ -1379,6 +1396,7 @@ def setup_report_sheets(gc):
         spreadsheet = None
 
     success_ws = manual_ws = None
+    quote_col = None
     if spreadsheet is not None:
         success_ws = get_or_create_worksheet(
             spreadsheet, cfg.SHEET_SUCCESS, cfg.SHEET_SUCCESS_HEADERS
@@ -1386,10 +1404,18 @@ def setup_report_sheets(gc):
         manual_ws = get_or_create_worksheet(
             spreadsheet, cfg.SHEET_MANUAL, cfg.SHEET_MANUAL_HEADERS
         )
+        # La columna de cotizaciones va SIEMPRE en la posición 14 (la que
+        # espera _write_sheet_row). Si no se puede garantizar, no se cotiza.
+        if manual_ws is not None and manual_quote.is_enabled():
+            quote_col = manual_quote.ensure_quote_header(
+                manual_ws, expected_col=len(cfg.SHEET_MANUAL_HEADERS)
+            )
 
+    manual_report = build_sheet_report(manual_ws, cfg.SHEET_MANUAL_HEADERS, 'Attemps')
+    manual_report['quote_enabled'] = quote_col is not None
     return (
         build_sheet_report(success_ws, cfg.SHEET_SUCCESS_HEADERS),
-        build_sheet_report(manual_ws, cfg.SHEET_MANUAL_HEADERS, 'Attemps'),
+        manual_report,
     )
 
 
@@ -1470,6 +1496,55 @@ def normalize_provider(provider_name) -> str:
     return 'PAQUETEXPRESS' if provider == 'PAQUETEEXPRESS' else provider
 
 
+def resolve_manual_quote(sheet_manual: dict, ctx: dict, motivo: str, write_db: bool):
+    """
+    Texto de la columna `Cotizaciones_CS` para una orden manual: las 3 opciones
+    más baratas de /live-rates, o `SIN_COTIZACION: <motivo>` si no se pudo.
+
+    Devuelve None si la columna no está habilitada (la fila queda de 13 columnas,
+    como antes). Una cotización vigente (< MANUAL_QUOTE_TTL_HOURS) ya escrita en la
+    fila se reutiliza para no recotizar en cada corrida horaria; `upsert_sheet_row`
+    reescribe la fila completa, así que hay que devolverla siempre.
+    """
+    if not sheet_manual.get('quote_enabled'):
+        return None
+    order_id = ctx['order_id']
+    previous = sheet_manual['quotes'].get(order_id, '')
+    # DRY_RUN (pasó todo) y write_db=False (la guía ya existe): no hay decisión que
+    # apoyar, solo se conserva lo que la fila ya tenía.
+    if motivo == 'DRY_RUN' or not write_db:
+        return previous
+    if ctx.get('quote_cell'):
+        return ctx['quote_cell']
+
+    if manual_quote.is_reusable(previous):
+        cell = previous
+    elif not ctx.get('items'):
+        cell = manual_quote.no_quote_cell(manual_quote.REASON_NO_SKUS)
+    else:
+        try:
+            recipient = build_recipient_data(ctx['order_raw'])
+        except Exception as e:
+            logger.error(f"Cotización manual: no se pudo leer el destinatario de {order_id}: {e}")
+            recipient = None
+        if not recipient:
+            cell = manual_quote.no_quote_cell(manual_quote.REASON_BAD_ORDER_DATA)
+        elif not recipient.get('zip'):
+            cell = manual_quote.no_quote_cell(manual_quote.REASON_NO_ADDRESS)
+        else:
+            cell = manual_quote.build_quote_cell(
+                {
+                    "origin": {"zip": cfg.ORIGIN_ZIP, "country": "MX"},
+                    "destination": recipient,
+                    "items": ctx['items'],
+                },
+                cfg.API_URL_LIVE_RATES, cfg.API_AUTH, cfg.API_TIMEOUT_RATES,
+            )
+    ctx['quote_cell'] = cell
+    sheet_manual['quotes'][order_id] = cell
+    return cell
+
+
 def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
                     shipping_cost=None, cost_ratio=None, carrier=None,
                     service_level=None, rates_map=None, write_db: bool = True):
@@ -1491,6 +1566,7 @@ def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
     forma de repartirlo y se registra el total.
     """
     order_id = ctx['order_id']
+    RUN_MANUAL_REASONS[motivo] = RUN_MANUAL_REASONS.get(motivo, 0) + 1
     # POST_LABEL_UPDATE_FAILED llega tras register_success (ya marcada GUIA_GENERADA).
     VOBO.annotate(order_id, odoo_id=ctx.get('so_name'), tienda=ctx.get('seller_name'))
     if motivo != 'DRY_RUN':
@@ -1503,6 +1579,9 @@ def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
 
     na = cfg.NOT_APPLICABLE
     attempt = get_attempt_number(sheet_manual, order_id)
+
+    # Cotización para CS (nunca lanza; None = columna no habilitada).
+    quote_cell = resolve_manual_quote(sheet_manual, ctx, motivo, write_db)
 
     upsert_sheet_row(sheet_manual, order_id, [
         now_cdmx_str(),                                              # Time-stamp
@@ -1518,7 +1597,7 @@ def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
         f"${shipping_cost:.2f}" if shipping_cost is not None else na,   # Total cost shipping
         f"${ctx['total_order_value']:.2f}" if ctx.get('total_order_value') else na,
         f"{cost_ratio:.1%}" if cost_ratio is not None else na,       # Ratio
-    ])
+    ] + ([quote_cell] if quote_cell is not None else []))            # Cotizaciones_CS
 
     if not write_db:
         return
@@ -1880,6 +1959,7 @@ def process_order(order, shop, access_token, conn, models, uid,
         'items': items,
         'total_order_value': total_order_value,
         'so_name': None,
+        'order_raw': order,   # para cotizar de referencia si la orden cae a manual
     }
 
     # --- Validaciones previas -------------------------------------------
@@ -2096,6 +2176,7 @@ def process_shop(shop, conn, models, uid, sheet_success, sheet_manual, counters)
     if not access_token:
         logger.error(f"[{seller_name}] Sin access token válido. Tienda omitida.")
         counters['shops_failed'] += 1
+        RUN_FAILED_SHOPS.append(seller_name)
         return
 
     orders = filter_bulky_orders(search_awaiting_orders(shop, access_token), seller_name)
@@ -2163,7 +2244,7 @@ def emit_run_summary(counters: dict):
     print("::" + json.dumps({"outputs": counters}) + "::", flush=True)
 
 
-def process_tiktok_bulky_labels():
+def process_tiktok_bulky_labels(run=None):
     logger.info("=== Iniciando: Guías automáticas TikTok Bulky ===")
     if cfg.DRY_RUN:
         logger.warning("MODO DRY_RUN: no se generarán guías ni se escribirá en TikTok/Odoo/BD.")
@@ -2176,17 +2257,20 @@ def process_tiktok_bulky_labels():
     shops = cfg.get_active_shops()
     if not shops:
         logger.error("No hay tiendas Bulky activas con credenciales. Fin del script.")
+        fill_run_log(run, counters, "No hay tiendas Bulky activas con credenciales.")
         return counters
 
     conn = get_db_connection()
     if not conn:
         logger.critical("Sin conexión a MySQL no se pueden leer los tokens. Fin del script.")
+        fill_run_log(run, counters, "Sin conexión a MySQL.")
         return counters
 
     models, uid = connect_to_odoo()
     if not models:
         logger.critical("Sin conexión a Odoo. Fin del script.")
         conn.close()
+        fill_run_log(run, counters, "Sin conexión a Odoo.")
         return counters
 
     gc = authenticate_google_sheets()
@@ -2206,13 +2290,41 @@ def process_tiktok_bulky_labels():
             except Exception as e:
                 logger.exception(f"Error fatal en la tienda {shop['seller_name']}: {e}")
                 counters['shops_failed'] += 1
+                RUN_FAILED_SHOPS.append(shop['seller_name'])
     finally:
         conn.close()
 
     logger.info(f"=== Fin del script === Resumen: {json.dumps(counters, sort_keys=True)}")
     emit_run_summary(counters)
+    fill_run_log(run, counters)
     return counters
 
 
+def fill_run_log(run, counters: dict, fatal_error: str = None):
+    """
+    Pasa los contadores de la corrida al registro de tools.automation_run_log.
+    Con tiendas fallidas la corrida queda PARTIAL (lo resuelve el módulo
+    compartido); con `fatal_error` (no se pudo ni empezar) queda FAILED.
+    """
+    if run is None:
+        return
+    run['orders_seen'] = counters['found']
+    run['orders_ok'] = counters['processed']
+    run['orders_blocked'] = counters['manual']
+    run['failed_shops'] = list(RUN_FAILED_SHOPS)
+    run['summary'] = {
+        'omitidas': counters['skipped'],
+        'tiendas_con_error': counters['shops_failed'],
+        # Guía generada, pero Odoo o TikTok no quedaron actualizados.
+        'post_label_update_failed': RUN_MANUAL_REASONS.get('POST_LABEL_UPDATE_FAILED', 0),
+        'manuales_por_motivo': dict(RUN_MANUAL_REASONS),
+        'dry_run': bool(cfg.DRY_RUN),
+    }
+    if fatal_error:
+        run['status'], run['error_message'] = 'FAILED', fatal_error
+
+
 if __name__ == '__main__':
-    process_tiktok_bulky_labels()
+    # Registra la corrida en tools.automation_run_log (si falla el registro, el script sigue igual).
+    with track_run(AUTOMATION_ID) as run:
+        process_tiktok_bulky_labels(run)

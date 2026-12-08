@@ -30,6 +30,7 @@ import time
 import unicodedata
 import xmlrpc.client
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 
 import gspread
@@ -43,28 +44,43 @@ logger = cfg.configure_logging()
 # Resumen operativo: siempre visible, incluso con LOG_LEVEL=ERROR en Kestra.
 resumen = cfg.get_summary_logger()
 
-# Del helper compartido sólo se reutiliza la normalización del tracking a JSON.
-# El INSERT no: esta automatización mantiene UN registro por (orden, SKU) y lo
-# actualiza en cada corrida (ver `upsert_shipping_label`).
-try:
-    from _00_shipping_labels_db import _normalize_tracking_to_json
-except ImportError:
-    logger.warning(
-        "No se pudo importar _00_shipping_labels_db; se usa la normalización local."
-    )
+# `upsert_shipping_label` (más abajo) delega en el INSERT/UPDATE inteligente
+# del módulo compartido para mantener UN registro por (orden, SKU).
+from _00_shipping_labels_db import (
+    insert_shipping_label,
+    sku_shipping_cost_from_labels,
+    sku_shipping_cost_from_rates,
+)
+import pricing_check
+import manual_quote
+from pricing_check import check_pricing
+from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
+from _02_automation_run_log import track_run
 
-    def _normalize_tracking_to_json(tracking_number):
-        if tracking_number is None:
-            return None
-        if isinstance(tracking_number, (list, dict)):
-            return json.dumps(tracking_number, ensure_ascii=False)
-        if isinstance(tracking_number, str):
-            try:
-                json.loads(tracking_number)
-                return tracking_number
-            except (json.JSONDecodeError, TypeError):
-                return json.dumps([tracking_number], ensure_ascii=False)
-        return json.dumps([tracking_number], ensure_ascii=False)
+AUTOMATION_ID = 'tiktok_bulky_labels'  # id en tools.automation_run_log
+# Detalle de la corrida para tools.automation_run_log (se llenan durante la corrida).
+RUN_FAILED_SHOPS = []        # tiendas sin token válido o con error fatal
+RUN_MANUAL_REASONS = {}      # {motivo: nº de órdenes} de las órdenes que quedaron manuales
+
+# Órdenes con VoBo humano (sheet de reproceso). Se carga en el main.
+# TikTok ya no escribe BLOQUEADA_VALIDACION: toda falla queda REINTENTO_FALLIDO.
+# `retry_states` vuelve elegibles las filas que quedaron BLOQUEADA_VALIDACION
+# cuando ODOO_ORDER_MISSING juntaba errores de Odoo y SO aún no creadas.
+VOBO = VoboSheet('TikTok', retry_states=(EST_BLOCKED,))
+# Motivos que no son culpa de la orden: se reintentan SIN gastar intento del VoBo.
+VOBO_FREE_RETRY_REASONS = ('ODOO_LOOKUP_ERROR', 'ODOO_ORDER_MISSING')
+
+# Detalle (columna Reason) de cada motivo que devuelve search_sale_order.
+ODOO_PROBLEM_DETAILS = {
+    'ODOO_LOOKUP_ERROR': "Odoo no respondió al buscar la sale.order de la orden TikTok "
+                         "{order_id}. Se reintenta en la siguiente corrida.",
+    'ODOO_ORDER_MISSING': "Aún no existe una sale.order para la orden TikTok {order_id}. "
+                          "Se reintenta en la siguiente corrida.",
+    'ODOO_ORDER_DUPLICATED': "Hay varias sale.order vigentes para la orden TikTok {order_id} "
+                             "({so}). Cancela las sobrantes; se reintenta en la siguiente corrida.",
+    'ODOO_ORDER_CANCELLED': "La sale.order {so} de la orden TikTok {order_id} está cancelada. "
+                            "No se genera guía; se reintenta en la siguiente corrida.",
+}
 
 
 # PyPDF2 sólo se usa para consolidar guías multicaja en un único PDF. Si no
@@ -186,93 +202,32 @@ def fetch_processed_order_ids(conn, seller_name: str) -> set:
 
 
 def upsert_shipping_label(conn, marketplace_id, sku, qty_ordered, status,
-                          label_generated, tracking_number=None,
-                          shipping_cost=None, carrier=None,
+                          label_generated, label_origin='SRS_GENERATED',
+                          tracking_number=None, shipping_cost=None, carrier=None,
                           carrier_service_level=None, error_log=None):
     """
-    Mantiene UN solo registro por (marketplace, marketplace_id, sku) en
-    tools.shipping_labels: si ya existe lo actualiza, si no lo inserta.
-
-    A diferencia del INSERT del módulo compartido, aquí la tabla se trata como
-    estado operativo actual ("¿esta orden ya tiene guía?"), no como bitácora:
-    el histórico de intentos vive en las pestañas de Google Sheets.
-
-    `label_generated_at` nunca se borra: si la orden ya tenía guía, una
-    actualización posterior conserva la fecha original.
+    Wrapper delgado sobre `insert_shipping_label` del módulo compartido, que
+    ya mantiene UN solo registro por (marketplace, marketplace_id, sku)
+    (UPDATE si existe, INSERT si no). Sólo fija `marketplace`; `label_generated_at`
+    se deja en manos del módulo compartido (hora del servidor), igual que en
+    Amazon/Coppel, para no mezclar horario CDMX con la hora de servidor que
+    ya usan `updated_at`/`inserted_at` en esa misma tabla.
     """
-    if conn is None:
-        logger.error(
-            f"[tools.shipping_labels] Sin conexión a BD; no se registró "
-            f"{marketplace_id} / {sku}."
-        )
-        return
-
-    tracking_json = _normalize_tracking_to_json(tracking_number)
-    generated_at = now_cdmx_str() if label_generated else None
-
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT id FROM tools.shipping_labels
-            WHERE marketplace = %s AND marketplace_id = %s AND sku = %s
-            ORDER BY id DESC LIMIT 1
-            """,
-            (cfg.MARKETPLACE_NAME, marketplace_id, sku),
-        )
-        existing = cursor.fetchone()
-
-        if existing:
-            cursor.execute(
-                """
-                UPDATE tools.shipping_labels
-                SET qty_ordered = %s,
-                    status = %s,
-                    label_generated = %s,
-                    label_generated_at = COALESCE(%s, label_generated_at),
-                    tracking_number = COALESCE(%s, tracking_number),
-                    shipping_cost = %s,
-                    carrier = %s,
-                    carrier_service_level = %s,
-                    error_log = %s,
-                    updated_at = NOW()
-                WHERE id = %s
-                """,
-                (qty_ordered, status, label_generated, generated_at,
-                 tracking_json, shipping_cost, carrier, carrier_service_level,
-                 error_log, existing[0]),
-            )
-            action = f"actualizado (id={existing[0]})"
-        else:
-            cursor.execute(
-                """
-                INSERT INTO tools.shipping_labels
-                    (marketplace_id, marketplace, sku, qty_ordered, status,
-                     label_generated, label_generated_at, tracking_number,
-                     shipping_cost, carrier, carrier_service_level, error_log)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (marketplace_id, cfg.MARKETPLACE_NAME, sku, qty_ordered, status,
-                 label_generated, generated_at, tracking_json, shipping_cost,
-                 carrier, carrier_service_level, error_log),
-            )
-            action = "insertado"
-
-        conn.commit()
-        cursor.close()
-        logger.info(
-            f"[tools.shipping_labels] Registro {action}: {marketplace_id} / "
-            f"{sku} / {status} / label_generated={label_generated}"
-        )
-    except Exception as e:
-        # Nunca debe tumbar el flujo principal por un fallo en la tabla de registro.
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        logger.error(
-            f"[tools.shipping_labels] Error registrando {marketplace_id} / {sku}: {e}"
-        )
+    insert_shipping_label(
+        conn,
+        marketplace_id=marketplace_id,
+        marketplace=cfg.MARKETPLACE_NAME,
+        sku=sku,
+        qty_ordered=qty_ordered,
+        status=status,
+        label_generated=label_generated,
+        label_origin=label_origin,
+        tracking_number=tracking_number,
+        shipping_cost=shipping_cost,
+        carrier=carrier,
+        carrier_service_level=carrier_service_level,
+        error_log=error_log,
+    )
 
 
 # =============================================================================
@@ -1155,28 +1110,55 @@ def odoo_execute(models, uid, model: str, method: str, args: list, kwargs=None):
 
 
 def search_sale_order(models, uid, tiktok_order_id: str):
-    """Busca la SO por los campos de referencia de canal. Devuelve (id, name)."""
+    """
+    Busca la SO por los campos de referencia de canal.
+
+    Devuelve (id, name, motivo). `motivo` es None si hay UNA SO vigente; si no:
+      ODOO_LOOKUP_ERROR      Odoo falló y ningún campo encontró la SO (no se sabe si existe).
+      ODOO_ORDER_DUPLICATED  Más de una SO vigente (no cancelada) para la orden.
+      ODOO_ORDER_CANCELLED   Sólo hay SO canceladas.
+      ODOO_ORDER_MISSING     Odoo respondió y no hay SO (Yuju aún no la crea).
+    Las SO canceladas se ignoran si existe otra vigente (Yuju recreó la orden).
+    """
+    lookup_failed = False
     for field in cfg.ODOO_ORDER_REFERENCE_FIELDS:
         try:
             records = odoo_execute(
                 models, uid, 'sale.order', 'search_read',
                 [[(field, '=', tiktok_order_id)]],
-                {'fields': ['id', 'name', 'state'], 'limit': 2},
+                {'fields': ['id', 'name', 'state'], 'limit': 10},
             )
         except Exception as e:
             logger.error(f"Odoo: error buscando SO por {field}={tiktok_order_id}: {e}")
+            lookup_failed = True
             continue
-        if len(records) > 1:
-            logger.error(f"Odoo: varias SO para {field}={tiktok_order_id}. Se requiere revisión.")
-            return None, None
-        if records:
-            logger.info(
-                f"Odoo: SO {records[0]['name']} (id={records[0]['id']}) "
-                f"encontrada por {field}."
+        if not records:
+            continue
+
+        active = [r for r in records if r.get('state') != 'cancel']
+        if len(active) > 1:
+            active_names = ', '.join(str(r['name']) for r in active)
+            logger.error(
+                f"Odoo: varias SO vigentes para {field}={tiktok_order_id} "
+                f"({active_names}). Se requiere revisión."
             )
-            return int(records[0]['id']), str(records[0]['name'])
+            return None, active_names, 'ODOO_ORDER_DUPLICATED'
+        if not active:
+            logger.warning(
+                f"Odoo: la orden TikTok {tiktok_order_id} sólo tiene SO cancelada(s) "
+                f"({', '.join(str(r['name']) for r in records)})."
+            )
+            return int(records[0]['id']), str(records[0]['name']), 'ODOO_ORDER_CANCELLED'
+
+        so = active[0]
+        logger.info(f"Odoo: SO {so['name']} (id={so['id']}) encontrada por {field}.")
+        return int(so['id']), str(so['name']), None
+
+    if lookup_failed:
+        logger.error(f"Odoo: no se pudo confirmar la SO de la orden TikTok {tiktok_order_id}.")
+        return None, None, 'ODOO_LOOKUP_ERROR'
     logger.warning(f"Odoo: no se encontró SO para la orden TikTok {tiktok_order_id}.")
-    return None, None
+    return None, None, 'ODOO_ORDER_MISSING'
 
 
 def update_sale_order_tracking(models, uid, so_id: int, labels: list) -> bool:
@@ -1289,8 +1271,8 @@ def attach_labels_to_odoo(models, uid, so_id: int, so_name: str, labels: list):
 
 
 def post_odoo_chatter(models, uid, so_id: int, so_name: str, order_id: str,
-                      labels: list, shipping_cost: float):
-    """Deja constancia en el chatter de la SO."""
+                      labels: list, shipping_cost: float, coupon_note=None):
+    """Deja constancia en el chatter de la SO (con la nota del cupón de TikTok, si hubo)."""
     trackings = ", ".join(l['tracking_number'] for l in labels)
     body = (
         f"{now_cdmx_str()}. Se generó automáticamente la(s) guía(s) Bulky de TikTok "
@@ -1298,6 +1280,8 @@ def post_odoo_chatter(models, uid, so_id: int, so_name: str, order_id: str,
         f"Guía(s): {trackings} | Carrier: {labels[0]['provider']} | "
         f"Costo de envío: ${shipping_cost:.2f}."
     )
+    if coupon_note:
+        body += f" {coupon_note}."
     try:
         odoo_execute(models, uid, 'sale.order', 'message_post', [[so_id]], {'body': body})
         logger.info(f"Odoo: mensaje publicado en el chatter de {so_name}.")
@@ -1360,6 +1344,13 @@ def build_sheet_report(worksheet, headers: list, attempts_header=None) -> dict:
         'attempts': {},
         'attempts_col': (headers.index(attempts_header) if attempts_header in headers
                          else None),
+        # Cotizaciones ya escritas (ID TikTok -> texto de la celda) para no
+        # recotizar en cada corrida. `quote_enabled` lo activa setup_report_sheets
+        # solo si la columna `Cotizaciones_CS` quedó en su posición.
+        'quote_idx': (headers.index(manual_quote.QUOTE_COLUMN_HEADER)
+                      if manual_quote.QUOTE_COLUMN_HEADER in headers else None),
+        'quotes': {},
+        'quote_enabled': False,
     }
     if worksheet is None:
         return report
@@ -1378,6 +1369,9 @@ def build_sheet_report(worksheet, headers: list, attempts_header=None) -> dict:
         if not key:
             continue
         report['index'][key] = row_number
+        quote_idx = report['quote_idx']
+        if quote_idx is not None and len(row) > quote_idx and row[quote_idx].strip():
+            report['quotes'][key] = row[quote_idx]
         if report['attempts_col'] is not None and len(row) > report['attempts_col']:
             try:
                 report['attempts'][key] = int(row[report['attempts_col']])
@@ -1402,6 +1396,7 @@ def setup_report_sheets(gc):
         spreadsheet = None
 
     success_ws = manual_ws = None
+    quote_col = None
     if spreadsheet is not None:
         success_ws = get_or_create_worksheet(
             spreadsheet, cfg.SHEET_SUCCESS, cfg.SHEET_SUCCESS_HEADERS
@@ -1409,10 +1404,18 @@ def setup_report_sheets(gc):
         manual_ws = get_or_create_worksheet(
             spreadsheet, cfg.SHEET_MANUAL, cfg.SHEET_MANUAL_HEADERS
         )
+        # La columna de cotizaciones va SIEMPRE en la posición 14 (la que
+        # espera _write_sheet_row). Si no se puede garantizar, no se cotiza.
+        if manual_ws is not None and manual_quote.is_enabled():
+            quote_col = manual_quote.ensure_quote_header(
+                manual_ws, expected_col=len(cfg.SHEET_MANUAL_HEADERS)
+            )
 
+    manual_report = build_sheet_report(manual_ws, cfg.SHEET_MANUAL_HEADERS, 'Attemps')
+    manual_report['quote_enabled'] = quote_col is not None
     return (
         build_sheet_report(success_ws, cfg.SHEET_SUCCESS_HEADERS),
-        build_sheet_report(manual_ws, cfg.SHEET_MANUAL_HEADERS, 'Attemps'),
+        manual_report,
     )
 
 
@@ -1493,9 +1496,58 @@ def normalize_provider(provider_name) -> str:
     return 'PAQUETEXPRESS' if provider == 'PAQUETEEXPRESS' else provider
 
 
+def resolve_manual_quote(sheet_manual: dict, ctx: dict, motivo: str, write_db: bool):
+    """
+    Texto de la columna `Cotizaciones_CS` para una orden manual: las 3 opciones
+    más baratas de /live-rates, o `SIN_COTIZACION: <motivo>` si no se pudo.
+
+    Devuelve None si la columna no está habilitada (la fila queda de 13 columnas,
+    como antes). Una cotización vigente (< MANUAL_QUOTE_TTL_HOURS) ya escrita en la
+    fila se reutiliza para no recotizar en cada corrida horaria; `upsert_sheet_row`
+    reescribe la fila completa, así que hay que devolverla siempre.
+    """
+    if not sheet_manual.get('quote_enabled'):
+        return None
+    order_id = ctx['order_id']
+    previous = sheet_manual['quotes'].get(order_id, '')
+    # DRY_RUN (pasó todo) y write_db=False (la guía ya existe): no hay decisión que
+    # apoyar, solo se conserva lo que la fila ya tenía.
+    if motivo == 'DRY_RUN' or not write_db:
+        return previous
+    if ctx.get('quote_cell'):
+        return ctx['quote_cell']
+
+    if manual_quote.is_reusable(previous):
+        cell = previous
+    elif not ctx.get('items'):
+        cell = manual_quote.no_quote_cell(manual_quote.REASON_NO_SKUS)
+    else:
+        try:
+            recipient = build_recipient_data(ctx['order_raw'])
+        except Exception as e:
+            logger.error(f"Cotización manual: no se pudo leer el destinatario de {order_id}: {e}")
+            recipient = None
+        if not recipient:
+            cell = manual_quote.no_quote_cell(manual_quote.REASON_BAD_ORDER_DATA)
+        elif not recipient.get('zip'):
+            cell = manual_quote.no_quote_cell(manual_quote.REASON_NO_ADDRESS)
+        else:
+            cell = manual_quote.build_quote_cell(
+                {
+                    "origin": {"zip": cfg.ORIGIN_ZIP, "country": "MX"},
+                    "destination": recipient,
+                    "items": ctx['items'],
+                },
+                cfg.API_URL_LIVE_RATES, cfg.API_AUTH, cfg.API_TIMEOUT_RATES,
+            )
+    ctx['quote_cell'] = cell
+    sheet_manual['quotes'][order_id] = cell
+    return cell
+
+
 def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
                     shipping_cost=None, cost_ratio=None, carrier=None,
-                    service_level=None, write_db: bool = True):
+                    service_level=None, rates_map=None, write_db: bool = True):
     """
     Marca una orden como NO automatizable: una fila en
     `Guias_automaticas_manuales` (se actualiza en cada reintento, incluyendo el
@@ -1507,8 +1559,18 @@ def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
 
     `write_db=False` se usa cuando la orden YA tiene un registro exitoso en BD
     y no debe degradarse (fallo posterior a la generación de la guía).
+
+    `shipping_cost` es el costo TOTAL de la orden y es lo que se escribe en el
+    sheet. En BD, en cambio, cada renglón es de UN SKU, así que con `rates_map`
+    (la cotización por caja) se reparte el costo por SKU; sin `rates_map` no hay
+    forma de repartirlo y se registra el total.
     """
     order_id = ctx['order_id']
+    RUN_MANUAL_REASONS[motivo] = RUN_MANUAL_REASONS.get(motivo, 0) + 1
+    # POST_LABEL_UPDATE_FAILED llega tras register_success (ya marcada GUIA_GENERADA).
+    VOBO.annotate(order_id, odoo_id=ctx.get('so_name'), tienda=ctx.get('seller_name'))
+    if motivo != 'DRY_RUN':
+        VOBO.mark(order_id, EST_FAIL, count_attempt=motivo not in VOBO_FREE_RETRY_REASONS)
     logger.warning(f"MANUAL | Orden {order_id} | {motivo}: {detalle}")
     resumen.warning(
         f"MANUAL    | {ctx.get('seller_name', '')} | TikTok {order_id} | "
@@ -1517,6 +1579,9 @@ def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
 
     na = cfg.NOT_APPLICABLE
     attempt = get_attempt_number(sheet_manual, order_id)
+
+    # Cotización para CS (nunca lanza; None = columna no habilitada).
+    quote_cell = resolve_manual_quote(sheet_manual, ctx, motivo, write_db)
 
     upsert_sheet_row(sheet_manual, order_id, [
         now_cdmx_str(),                                              # Time-stamp
@@ -1532,13 +1597,19 @@ def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
         f"${shipping_cost:.2f}" if shipping_cost is not None else na,   # Total cost shipping
         f"${ctx['total_order_value']:.2f}" if ctx.get('total_order_value') else na,
         f"{cost_ratio:.1%}" if cost_ratio is not None else na,       # Ratio
-    ])
+    ] + ([quote_cell] if quote_cell is not None else []))            # Cotizaciones_CS
 
     if not write_db:
         return
 
     items = ctx.get('items') or [{'sku': 'N/A', 'quantity': 0}]
     for item in items:
+        # El renglón es de UN SKU: se guarda el costo cotizado de SUS cajas,
+        # no el total de la orden (que inflaría el costo por nº de SKUs).
+        sku_shipping_cost = sku_shipping_cost_from_rates(
+            rates_map, item['sku'], total_fallback=shipping_cost
+        ) if rates_map else shipping_cost
+
         upsert_shipping_label(
             conn,
             marketplace_id=order_id,
@@ -1546,8 +1617,9 @@ def register_manual(conn, sheet_manual, ctx: dict, motivo: str, detalle: str,
             qty_ordered=item['quantity'],
             status=motivo,
             label_generated=False,
+            label_origin='SRS_GENERATED',
             tracking_number=None,
-            shipping_cost=shipping_cost,
+            shipping_cost=sku_shipping_cost,
             carrier=normalize_provider(carrier) or None,
             carrier_service_level=service_level,
             error_log=detalle,
@@ -1573,7 +1645,8 @@ def close_manual_row(sheet_manual: dict, ctx: dict, labels: list,
         ctx.get('so_name') or cfg.NOT_APPLICABLE,
         'RESUELTA_AUTOMATICAMENTE',
         f"Guía generada en una corrida posterior: "
-        f"{', '.join(l['tracking_number'] for l in labels)}. Ya no requiere revisión.",
+        f"{', '.join(l['tracking_number'] for l in labels)}. Ya no requiere revisión."
+        f"{VOBO.note(order_id)}",
         get_attempt_number(sheet_manual, order_id),
         ", ".join(i['sku'] for i in ctx.get('items', [])) or cfg.NOT_APPLICABLE,
         normalize_provider(labels[0]['provider']),
@@ -1592,6 +1665,8 @@ def register_success(conn, sheet_success, sheet_manual, ctx: dict, labels: list,
     main_carrier = normalize_provider(labels[0]['provider'])
     main_service = labels[0]['service_level']
     status = 'LABELS_GENERATED' if (tiktok_ok and odoo_ok) else 'LABELS_GENERATED_PARTIAL_UPDATE'
+    VOBO.annotate(order_id, odoo_id=ctx.get('so_name'), tienda=ctx.get('seller_name'))
+    VOBO.mark(order_id, EST_OK)  # la guía existe aunque falle el reporte posterior
 
     upsert_sheet_row(sheet_success, order_id, [
         now_cdmx_str(),                                              # Time-stamp
@@ -1614,6 +1689,9 @@ def register_success(conn, sheet_success, sheet_manual, ctx: dict, labels: list,
     # Un registro por SKU, con las guías que le corresponden.
     for item in ctx.get('items', []):
         labels_for_sku = [l for l in labels if l.get('sku_parent') == item['sku']] or labels
+        # Costo de envío de ESTE SKU: suma de TODAS sus cajas (mismo valor que
+        # la suma de `shipping_label_cost` del JSON de tracking_number).
+        sku_shipping_cost = sku_shipping_cost_from_labels(labels_for_sku)
         tracking_json = [{
             "tracking_number": l['tracking_number'],
             "carrier": normalize_provider(l['provider']),
@@ -1629,14 +1707,236 @@ def register_success(conn, sheet_success, sheet_manual, ctx: dict, labels: list,
             qty_ordered=item['quantity'],
             status=status,
             label_generated=True,
+            label_origin='SRS_GENERATED',
             tracking_number=tracking_json,
-            shipping_cost=shipping_cost,
+            shipping_cost=sku_shipping_cost,
             carrier=main_carrier,
             carrier_service_level=main_service,
-            error_log=None if (tiktok_ok and odoo_ok) else (
+            # Orden aprobada por cupón de TikTok: la nota queda en la tabla de guías.
+            error_log=(ctx.get('coupon_note') or None) if (tiktok_ok and odoo_ok) else (
                 f"Guía generada. TikTok actualizado={tiktok_ok}, Odoo actualizado={odoo_ok}."
+                f"{' ' + ctx['coupon_note'] if ctx.get('coupon_note') else ''}"
             ),
         )
+
+
+# =============================================================================
+# CHECK DE PRICING
+# =============================================================================
+_PRICING_SHEET_ROWS = None  # Sheet de fallback: se lee una vez por corrida.
+_PRICING_SHEET_TRIED = False
+
+
+# Tolerancia (centavos) al validar que los descuentos de TikTok cuadran con el precio.
+COUPON_IDENTITY_TOLERANCE = Decimal('0.01')
+
+
+def _to_decimal(value):
+    """Valor de la API -> Decimal. None si falta o no es un número."""
+    if value is None or str(value).strip() == '':
+        return None
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None
+
+
+# --- HOTFIX BUEN FIN ---------------------------------------------------------
+# Mínimos fijos (sin cupón) de los SKU -DPT. Mientras dure el Buen Fin SUSTITUYEN
+# al MATI y al Sheet de pricing para estos SKU, en todas las tiendas de TikTok.
+# Pasada BUEN_FIN_HASTA el mapa se ignora solo y todo vuelve al check de siempre;
+# después se puede borrar este bloque y `check_line_pricing`.
+BUEN_FIN_MINIMOS = {
+    'CLASSH2-DPT': Decimal('1699.00'),
+    'CLASSH1-DPT': Decimal('1399.00'),
+    'PLUS2-DPT': Decimal('2299.00'),
+    'CLASSICFOAM2-S-DPT': Decimal('1799.00'),
+    'PLUS4-DPT': Decimal('3399.00'),
+    'PLUS1-DPT': Decimal('1849.00'),
+    'CLASSICFOAM1-DPT': Decimal('1399.00'),
+    'DLUXEH2-DPT': Decimal('2849.00'),
+    'PLUS3-DPT': Decimal('2659.00'),
+    'PROH1-DPT': Decimal('1949.00'),
+    'PLUS4-S-DPT': Decimal('3429.00'),
+    'PLUS3-S-DPT': Decimal('2659.00'),
+    'CP3DREAM80-DPT': Decimal('899.00'),
+    'CLASSICFOAM2-DPT': Decimal('1799.00'),
+    'TOPDREAM2M-DPT': Decimal('899.00'),
+    'MAXH2-DPT': Decimal('1859.00'),
+    'MAXH3-DPT': Decimal('2159.00'),
+}
+# Vigencia en hora CDMX, evaluada al momento de procesar la orden.
+BUEN_FIN_HASTA = datetime(2026, 11, 17, 23, 59, 59, tzinfo=CDMX_TZ)
+BUEN_FIN_SOURCE = 'BUEN_FIN_HARDCODE'
+
+
+def check_line_pricing(sku, price, sale_time, conn, now=None):
+    """
+    Igual que `check_pricing`, salvo que durante el Buen Fin los SKU de
+    BUEN_FIN_MINIMOS se validan contra su mínimo fijo (precio >= mínimo).
+    Cualquier otro SKU, o cualquier momento posterior a BUEN_FIN_HASTA, va
+    directo a `check_pricing` sin cambio alguno.
+    """
+    sku = str(sku or '').strip()
+    now = now or datetime.now(timezone.utc)
+    minimum = BUEN_FIN_MINIMOS.get(sku)
+    if minimum is None or now > BUEN_FIN_HASTA:
+        return check_pricing(
+            sku, price, sale_time, conn,
+            sheet_rows=_PRICING_SHEET_ROWS, channel_id='tiktok',
+        )
+    price_dec = _to_decimal(price)
+    approved = price_dec is not None and price_dec >= minimum
+    return {
+        'approved': approved,
+        'minimum': minimum,
+        'source': BUEN_FIN_SOURCE,
+        'problem': None if approved else 'PRICE_BELOW_MINIMUM',
+    }
+
+
+def get_platform_coupon(line: dict):
+    """
+    Cupón / descuento de plataforma de UNA línea (en TikTok, una pieza).
+
+    TikTok nos paga ese descuento, pero `sale_price` (y por tanto lo que Yuju
+    pasa a Odoo) ya lo trae restado. Devuelve (monto, valido):
+      (None, False)   falta un campo de la línea -> se usa el comportamiento actual.
+      (0, False)      la línea no tiene cupón de plataforma.
+      (monto, True)   original_price - seller_discount - platform_discount
+                      = sale_price: el monto se puede sumar al precio.
+      (monto, False)  hay cupón pero NO cuadra con el precio: no se suma.
+    """
+    original = _to_decimal(line.get('original_price'))
+    seller = _to_decimal(line.get('seller_discount'))
+    platform = _to_decimal(line.get('platform_discount'))
+    sale = _to_decimal(line.get('sale_price'))
+    if None in (original, seller, platform, sale):
+        return None, False
+    if platform <= 0:
+        return Decimal('0'), False
+    cuadra = abs(original - seller - platform - sale) <= COUPON_IDENTITY_TOLERANCE
+    return platform, cuadra
+
+
+def _money(value) -> str:
+    return f"${Decimal(value):,.2f}" if value is not None else "N/D"
+
+
+def _group_texts(texts: list) -> list:
+    """Quita repetidos conservando el orden: 'Nx texto' si se repite (una línea por pieza)."""
+    counts = {}
+    for text in texts:
+        counts[text] = counts.get(text, 0) + 1
+    return [f"{n}x {t}" if n > 1 else t for t, n in counts.items()]
+
+
+def _coupon_text(note: dict) -> str:
+    """Frase sobre el cupón de TikTok de una línea que NO aprobó el pricing."""
+    coupon = note['coupon']
+    if coupon is None:
+        return "cupón TikTok no informado en la orden"
+    if coupon == 0:
+        return "sin cupón TikTok"
+    if not note['coupon_valid']:
+        return (f"cupón TikTok {_money(coupon)} no validado (no cuadra con precio "
+                f"original y descuentos), no se sumó")
+    return (f"cupón TikTok {_money(coupon)} (con cupón {_money(note['sale_price'] + coupon)}) "
+            f"tampoco alcanza")
+
+
+def describe_pricing_failure(notes: list) -> str:
+    """Detalle por SKU de las líneas que quedaron bajo el mínimo (cupón sí/no y cuánto)."""
+    texts = [
+        f"SKU {n['sku']}: precio {_money(n['sale_price'])} < mínimo {_money(n['minimum'])}; "
+        f"{_coupon_text(n)}"
+        for n in notes if n['problem'] == 'PRICE_BELOW_MINIMUM' and n['minimum'] is not None
+    ]
+    return " | ".join(_group_texts(texts))
+
+
+def describe_coupon_rescue(notes: list) -> str:
+    """Nota para orden aprobada SOLO gracias al cupón de TikTok ('' si no aplica)."""
+    texts = [
+        f"SKU {n['sku']}: precio {_money(n['sale_price'])} + cupón TikTok "
+        f"{_money(n['coupon'])} = {_money(n['sale_price'] + n['coupon'])} "
+        f">= mínimo {_money(n['minimum'])}"
+        for n in notes if n['rescued']
+    ]
+    if not texts:
+        return ''
+    return "Pricing aprobado con cupón de TikTok (lo paga TikTok): " + " | ".join(_group_texts(texts))
+
+
+def check_order_pricing(order: dict, conn, sheet_manual: dict):
+    """
+    Valida el precio de cada línea contra el Priceado (`pricing_check`).
+
+    Devuelve (problemas, notas):
+      problemas  lista de (sku, problema); vacía si todas las líneas aprueban.
+      notas      una por línea con precio, cupón, mínimo y si el cupón la rescató.
+
+    Primero se valida con el `sale_price` de siempre. SOLO si queda bajo el
+    mínimo (PRICE_BELOW_MINIMUM) y el cupón de plataforma cuadra con el precio
+    original, se reintenta sumándolo: una línea que ya aprobaba no cambia.
+    """
+    global _PRICING_SHEET_ROWS, _PRICING_SHEET_TRIED
+    order_id = order.get('id')
+    sale_time = order.get('paid_time') or order.get('create_time')
+    problems = []
+    notes = []
+    for line in order.get('line_items') or []:
+        sku = (line.get('seller_sku') or line.get('sku_id') or '').strip()
+        if not sku:
+            continue
+        if not _PRICING_SHEET_TRIED:
+            _PRICING_SHEET_TRIED = True
+            # Mismo GOOGLE_CREDS_JSON de la reportería (puede venir inline).
+            try:
+                worksheet = authenticate_google_sheets().open_by_key(
+                    pricing_check.FALLBACK_SHEET_KEY
+                ).get_worksheet_by_id(pricing_check.FALLBACK_WORKSHEET_ID)
+                _PRICING_SHEET_ROWS = worksheet.get("A:C")
+                logger.warning(
+                    f"Pricing: conexión al Sheet de pricing EXITOSA "
+                    f"({len(_PRICING_SHEET_ROWS)} filas leídas)."
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Pricing: conexión al Sheet de pricing FALLIDA: "
+                    f"{type(e).__name__}: {e!r}"
+                )
+        result = check_line_pricing(sku, line.get('sale_price'), sale_time, conn)
+        coupon, coupon_valid = get_platform_coupon(line)
+        sale_price = _to_decimal(line.get('sale_price'))
+        rescued = False
+        if (not result['approved'] and result['problem'] == 'PRICE_BELOW_MINIMUM'
+                and coupon_valid):
+            retry = check_line_pricing(sku, sale_price + coupon, sale_time, conn)
+            if retry['approved']:
+                result, rescued = retry, True
+        notes.append({
+            'sku': sku, 'sale_price': sale_price, 'coupon': coupon,
+            'coupon_valid': coupon_valid, 'minimum': result['minimum'],
+            'problem': result['problem'], 'rescued': rescued,
+        })
+        detail = (
+            f"orden {order_id} | SKU {sku} | precio {line.get('sale_price')} | "
+            f"cupón TikTok {coupon} (válido={coupon_valid}) | "
+            f"mínimo {result['minimum']} | fuente {result['source']}"
+        )
+        if result['approved']:
+            logger.info(
+                f"Pricing OK{' CON CUPÓN TIKTOK' if rescued else ''} | {detail}"
+            )
+        else:
+            problem = result['problem']
+            logger.warning(
+                f"Pricing RECHAZADO | {detail} | {problem}: "
+                f"{pricing_check.PROBLEM_DESCRIPTIONS.get(problem, problem)}"
+            )
+            problems.append((sku, problem))
+    return problems, notes
 
 
 # =============================================================================
@@ -1659,6 +1959,7 @@ def process_order(order, shop, access_token, conn, models, uid,
         'items': items,
         'total_order_value': total_order_value,
         'so_name': None,
+        'order_raw': order,   # para cotizar de referencia si la orden cae a manual
     }
 
     # --- Validaciones previas -------------------------------------------
@@ -1668,9 +1969,12 @@ def process_order(order, shop, access_token, conn, models, uid,
         return 'manual'
 
     if total_order_value <= 0:
-        register_manual(conn, sheet_manual, ctx, 'ORDER_VALUE_ZERO',
-                        "El valor de la orden es 0; no se puede validar el ratio de costo.")
-        return 'manual'
+        if order_id in VOBO:
+            logger.info(f"VoBo: la orden {order_id} tiene valor <= 0 pero tiene VoBo. Se continúa sin ratio de costo.")
+        else:
+            register_manual(conn, sheet_manual, ctx, 'ORDER_VALUE_ZERO',
+                            "El valor de la orden es 0; no se puede validar el ratio de costo.")
+            return 'manual'
 
     recipient_data = build_recipient_data(order)
     if not recipient_data['zip']:
@@ -1679,11 +1983,33 @@ def process_order(order, shop, access_token, conn, models, uid,
         return 'manual'
 
     # --- Orden de venta en Odoo -----------------------------------------
-    so_id, so_name = search_sale_order(models, uid, order_id)
+    # Ningún motivo de Odoo bloquea la orden: todos se reintentan en la
+    # siguiente corrida (ver VOBO_FREE_RETRY_REASONS para los intentos del VoBo).
+    so_id, so_name, odoo_problem = search_sale_order(models, uid, order_id)
     ctx['so_name'] = so_name
-    if not so_id:
-        register_manual(conn, sheet_manual, ctx, 'ODOO_ORDER_MISSING',
-                        f"No existe una sale.order asociada a la orden TikTok {order_id}.")
+    if odoo_problem:
+        register_manual(conn, sheet_manual, ctx, odoo_problem,
+                        ODOO_PROBLEM_DETAILS[odoo_problem].format(order_id=order_id, so=so_name))
+        return 'manual'
+
+    # --- Check de pricing (ANTES de crear paquete, cotizar o generar guía) --
+    # Va después de buscar la SO para que el Sheet de manuales lleve el ID Odoo.
+    if order_id in VOBO:
+        logger.info(f"VoBo: la orden {order_id} tiene VoBo. Se omite el check de pricing.")
+        pricing_problems, pricing_notes = [], []
+    else:
+        pricing_problems, pricing_notes = check_order_pricing(order, conn, sheet_manual)
+    # Nota de las órdenes aprobadas SOLO por el cupón de TikTok (chatter, BD, resumen).
+    ctx['coupon_note'] = describe_coupon_rescue(pricing_notes) or None
+    if pricing_problems:
+        pricing_status, pricing_message = pricing_check.resolve_pricing_outcome(pricing_problems)
+        if pricing_status == pricing_check.STATUS_PRICE_MISMATCH:
+            # Cupón sí/no y cuánto, por SKU: CS ya no necesita el reporte de ventas.
+            failure_detail = describe_pricing_failure(pricing_notes)
+            if failure_detail:
+                pricing_message = f"{pricing_message}. {failure_detail}"
+        register_manual(conn, sheet_manual, ctx, pricing_status, pricing_message)
+        logger.warning(f"Orden {order_id}: pricing no aprobado: {pricing_problems}")
         return 'manual'
 
     # --- Paquete en TikTok ----------------------------------------------
@@ -1713,7 +2039,8 @@ def process_order(order, shop, access_token, conn, models, uid,
 
     # --- Regla del 21% ---------------------------------------------------
     shipping_cost = sum(r['total_price'] for r in best_rates_map.values()) / 100.0
-    cost_ratio = shipping_cost / total_order_value
+    # Con valor <= 0 (sólo llega aquí con VoBo) no hay ratio que validar.
+    cost_ratio = shipping_cost / total_order_value if total_order_value > 0 else 0.0
 
     # Carrier cotizado: se registra aunque la guía no llegue a generarse.
     quoted_service = str(list(best_rates_map.values())[0].get('service_name') or '')
@@ -1723,9 +2050,13 @@ def process_order(order, shop, access_token, conn, models, uid,
         'cost_ratio': cost_ratio,
         'carrier': quoted_carrier,
         'service_level': quoted_service,
+        # Permite que el registro en BD reparta el costo por SKU.
+        'rates_map': best_rates_map,
     }
 
-    if cost_ratio > cfg.LIMIT_RATIO_PERCENTAGE:
+    if cost_ratio > cfg.LIMIT_RATIO_PERCENTAGE and order_id in VOBO:
+        logger.info(f"VoBo: la orden {order_id} supera el límite ({cost_ratio:.1%}) pero tiene VoBo. Se continúa.")
+    elif cost_ratio > cfg.LIMIT_RATIO_PERCENTAGE:
         register_manual(
             conn, sheet_manual, ctx, 'LIMIT_RATIO_OVERCOME',
             f"El costo de envío (${shipping_cost:.2f}) representa el {cost_ratio:.1%} "
@@ -1767,7 +2098,8 @@ def process_order(order, shop, access_token, conn, models, uid,
         return 'skipped'
 
     # --- Generación de guías ---------------------------------------------
-    labels = generate_labels(best_rates_map, recipient_data, total_order_value)
+    declared_value = total_order_value if total_order_value > 0 else cfg.ZERO_VALUE_DECLARED_MXN
+    labels = generate_labels(best_rates_map, recipient_data, declared_value)
     if not labels:
         register_manual(conn, sheet_manual, ctx, 'LABEL_GENERATION_FAILED',
                         "La API interna no generó ninguna guía para la orden.",
@@ -1786,7 +2118,8 @@ def process_order(order, shop, access_token, conn, models, uid,
     # --- Odoo -------------------------------------------------------------
     odoo_ok = update_sale_order_tracking(models, uid, so_id, labels)
     attach_labels_to_odoo(models, uid, so_id, so_name, labels)
-    post_odoo_chatter(models, uid, so_id, so_name, order_id, labels, shipping_cost)
+    post_odoo_chatter(models, uid, so_id, so_name, order_id, labels, shipping_cost,
+                      ctx.get('coupon_note'))
 
     # --- TikTok ------------------------------------------------------------
     # Si la guía terminó siendo de otro carrier que el cotizado, se vuelve a
@@ -1818,7 +2151,8 @@ def process_order(order, shop, access_token, conn, models, uid,
             f"pero Odoo actualizado={odoo_ok} y TikTok actualizado={tiktok_ok}. "
             f"{tiktok_detail}".strip(),
             carrier=labels[0]['provider'], service_level=labels[0]['service_level'],
-            shipping_cost=shipping_cost, cost_ratio=cost_ratio, write_db=False,
+            shipping_cost=shipping_cost, cost_ratio=cost_ratio,
+            rates_map=best_rates_map, write_db=False,
         )
         return 'manual'
 
@@ -1826,6 +2160,7 @@ def process_order(order, shop, access_token, conn, models, uid,
         f"GUIA OK   | {ctx['seller_name']} | TikTok {order_id} | {so_name} | "
         f"{', '.join(l['tracking_number'] for l in labels)} | "
         f"{normalize_provider(generated_carrier)} | ${shipping_cost:.2f} ({cost_ratio:.1%})"
+        f"{' | APROBADA CON CUPON TIKTOK' if ctx.get('coupon_note') else ''}"
     )
     return 'processed'
 
@@ -1841,6 +2176,7 @@ def process_shop(shop, conn, models, uid, sheet_success, sheet_manual, counters)
     if not access_token:
         logger.error(f"[{seller_name}] Sin access token válido. Tienda omitida.")
         counters['shops_failed'] += 1
+        RUN_FAILED_SHOPS.append(seller_name)
         return
 
     orders = filter_bulky_orders(search_awaiting_orders(shop, access_token), seller_name)
@@ -1908,7 +2244,7 @@ def emit_run_summary(counters: dict):
     print("::" + json.dumps({"outputs": counters}) + "::", flush=True)
 
 
-def process_tiktok_bulky_labels():
+def process_tiktok_bulky_labels(run=None):
     logger.info("=== Iniciando: Guías automáticas TikTok Bulky ===")
     if cfg.DRY_RUN:
         logger.warning("MODO DRY_RUN: no se generarán guías ni se escribirá en TikTok/Odoo/BD.")
@@ -1921,20 +2257,26 @@ def process_tiktok_bulky_labels():
     shops = cfg.get_active_shops()
     if not shops:
         logger.error("No hay tiendas Bulky activas con credenciales. Fin del script.")
+        fill_run_log(run, counters, "No hay tiendas Bulky activas con credenciales.")
         return counters
 
     conn = get_db_connection()
     if not conn:
         logger.critical("Sin conexión a MySQL no se pueden leer los tokens. Fin del script.")
+        fill_run_log(run, counters, "Sin conexión a MySQL.")
         return counters
 
     models, uid = connect_to_odoo()
     if not models:
         logger.critical("Sin conexión a Odoo. Fin del script.")
         conn.close()
+        fill_run_log(run, counters, "Sin conexión a Odoo.")
         return counters
 
-    sheet_success, sheet_manual = setup_report_sheets(authenticate_google_sheets())
+    gc = authenticate_google_sheets()
+    sheet_success, sheet_manual = setup_report_sheets(gc)
+    VOBO.load(gc)
+    resumen.info(f"VOBO      | {len(VOBO.ids())} orden(es) con VoBo para reproceso: {', '.join(VOBO.ids()) or 'ninguna'}")
     if sheet_success['worksheet'] is None or sheet_manual['worksheet'] is None:
         logger.warning(
             "Reportería de Google Sheets no disponible. El proceso continúa, "
@@ -1948,13 +2290,41 @@ def process_tiktok_bulky_labels():
             except Exception as e:
                 logger.exception(f"Error fatal en la tienda {shop['seller_name']}: {e}")
                 counters['shops_failed'] += 1
+                RUN_FAILED_SHOPS.append(shop['seller_name'])
     finally:
         conn.close()
 
     logger.info(f"=== Fin del script === Resumen: {json.dumps(counters, sort_keys=True)}")
     emit_run_summary(counters)
+    fill_run_log(run, counters)
     return counters
 
 
+def fill_run_log(run, counters: dict, fatal_error: str = None):
+    """
+    Pasa los contadores de la corrida al registro de tools.automation_run_log.
+    Con tiendas fallidas la corrida queda PARTIAL (lo resuelve el módulo
+    compartido); con `fatal_error` (no se pudo ni empezar) queda FAILED.
+    """
+    if run is None:
+        return
+    run['orders_seen'] = counters['found']
+    run['orders_ok'] = counters['processed']
+    run['orders_blocked'] = counters['manual']
+    run['failed_shops'] = list(RUN_FAILED_SHOPS)
+    run['summary'] = {
+        'omitidas': counters['skipped'],
+        'tiendas_con_error': counters['shops_failed'],
+        # Guía generada, pero Odoo o TikTok no quedaron actualizados.
+        'post_label_update_failed': RUN_MANUAL_REASONS.get('POST_LABEL_UPDATE_FAILED', 0),
+        'manuales_por_motivo': dict(RUN_MANUAL_REASONS),
+        'dry_run': bool(cfg.DRY_RUN),
+    }
+    if fatal_error:
+        run['status'], run['error_message'] = 'FAILED', fatal_error
+
+
 if __name__ == '__main__':
-    process_tiktok_bulky_labels()
+    # Registra la corrida en tools.automation_run_log (si falla el registro, el script sigue igual).
+    with track_run(AUTOMATION_ID) as run:
+        process_tiktok_bulky_labels(run)

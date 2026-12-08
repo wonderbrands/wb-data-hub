@@ -4,6 +4,7 @@ import os
 import logging
 import sys
 from collections import Counter
+from datetime import datetime
 from ml_stores import get_store_config
 
 # ── Logging setup ──────────────────────────────────────────────
@@ -37,13 +38,19 @@ MP_ACCOUNT_CODE          = STORE['mp_account_code']
 # l10n_mx_edi.payment.method: 3 = Transferencia
 EDI_PAYMENT_METHOD_ID    = int(os.getenv("EDI_PAYMENT_METHOD_ID", "3"))
 ODOO_TIMEOUT             = int(os.getenv("ODOO_TIMEOUT", "120"))  # Timeout XML-RPC en segundos
-# Diferencias de hasta $0.01 entre el pago y el saldo se saldan contra esta cuenta (Finanzas, 21-nov)
+# Diferencias de hasta $0.15 entre el pago y el saldo, a favor o en contra, se saldan contra esta cuenta
+# (Finanzas, 24-nov; antes $0.01). Mismo criterio que Amazon.
 ACCOUNT_CODE_CENTS       = os.getenv("ACCOUNT_CODE_CENTS", "704.23.001")
-CENTS_TOLERANCE          = 0.0101
+CENTS_TOLERANCE          = float(os.getenv("CENTS_TOLERANCE", "0.15")) + 0.0001
+# Una factura se da por saldada solo con menos de $0.01 de saldo: un saldo de centavos todavía recibe su pago.
+SETTLED_TOLERANCE        = 0.0101
 # Los pagos en ERROR (502, timeout, factura que llegó después, ...) se reintentan en cada corrida.
 # Antes de crear se busca si el pago ya existe en Odoo: un 502 no dice si Odoo hizo commit.
 RETRY_ERRORS             = os.getenv("RETRY_ERRORS", "true").strip().lower() == "true"
 # Corrida dirigida: solo estos payment_id (separados por coma). Vacío = todos los pendientes.
+# Reapertura de periodos: con CANDADO_EXCEPCION=true se respetan las excepciones al candado vigentes en Odoo
+# (account.lock_exception, para todos o para este usuario). Apagado por defecto: Kestra sigue con el candado general.
+CANDADO_EXCEPCION        = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
 ONLY_PAYMENT_IDS         = [p.strip() for p in os.getenv("ONLY_PAYMENT_IDS", "").split(",") if p.strip()]
 # Corrida en seco: no escribe en Odoo ni en MySQL; deja en el log qué haría con cada pago.
 DRY_RUN                  = os.getenv("DRY_RUN", "false").strip().lower() == "true"
@@ -107,7 +114,7 @@ def apply_payment(models, uid, ctx_cfg, record):
     """Aplica un cobro de MP a la factura de su SO. Devuelve (status, nota).
     Tope al saldo (Finanzas, 21-nov): nunca se aplica más que el saldo de la factura. Lo que sobra
     (envío pagado por el comprador, pago posterior a una NC, ...) queda sin aplicar y se reporta.
-    Diferencia de hasta $0.01 entre pago y saldo: se salda contra 704.23.001."""
+    Diferencia de hasta $0.15 entre pago y saldo: se salda contra 704.23.001."""
     inv, missing = find_invoice(models, uid, record['odoo_so_name'], record.get('cfdi_uuid'))
     if missing:
         return missing, f"{record['odoo_so_name']} (UUID {record.get('cfdi_uuid') or '-'})"
@@ -120,7 +127,7 @@ def apply_payment(models, uid, ctx_cfg, record):
         return 'ODOO_PAID', f"Ya estaba en Odoo (account.payment {dup}) en {inv['name']}"
 
     residual = inv['amount_residual']
-    if residual <= CENTS_TOLERANCE:
+    if residual <= SETTLED_TOLERANCE:
         return 'INVOICE_SETTLED', f"Factura {inv['name']} sin saldo al aplicar el pago de ${amount:,.2f}"
 
     vals = {
@@ -235,6 +242,20 @@ def load_ml_payments_to_odoo():
                        if f in comp_fields]
         company = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'res.company', 'search_read',
                                     [[]], {'fields': lock_fields, 'limit': 1})[0]
+        if CANDADO_EXCEPCION:
+            now_utc = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+            for f in lock_fields:
+                if f == 'hard_lock_date' or not company.get(f):
+                    continue
+                exc = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.lock_exception', 'search_read',
+                                        [[('company_id', '=', company['id']), ('lock_date_field', '=', f),
+                                          '|', ('user_id', '=', False), ('user_id', '=', uid),
+                                          '|', ('end_datetime', '=', False), ('end_datetime', '>', now_utc)]],
+                                        {'fields': ['lock_date']})
+                dates = [e['lock_date'] for e in exc if e.get('lock_date')]
+                if dates and min(dates) < company[f]:
+                    log.info(f"Excepción al candado en {f}: {company[f]} -> {min(dates)}")
+                    company[f] = min(dates)
         lock_date = max([company[f] for f in lock_fields if company.get(f)] or [''])
     except Exception as e:
         log.error(f"Error de conexión inicial con Odoo: {e}")
@@ -288,6 +309,9 @@ def load_ml_payments_to_odoo():
             log.info(f"[SECO] pago {record['payment_id']} orden {record['mkp_order_id']} "
                      f"${float(record['amount']):,.2f} -> {status} | {note or ''}")
             continue
+        prev = record.get('error_log') or ''
+        if prev.startswith('Carrito:'):   # marca del 03: la orden real del pago de carrito se conserva
+            note = prev.split(' | ')[0] + (f" | {note}" if note else '')
         cursor.execute("UPDATE finance.mkp_payments_prod SET status = %s, error_log = %s, processed_at = NOW() "
                        "WHERE id = %s", (status, note, record['id']))
         db.commit()

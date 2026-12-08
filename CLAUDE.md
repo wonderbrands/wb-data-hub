@@ -136,7 +136,7 @@ Para consultar MySQL desde aquí: el `python` del sistema no tiene `mysql.connec
 | 107.06.001 | Devoluciones en tránsito (NC tipo B) |
 | 402 (código exacto por confirmar en Odoo) | Devoluciones, descuentos o bonificaciones (NC) |
 
-Impuesto `38` (IVA 16 %). Partner público general `13436` (XAXX010101000).
+Impuestos: `14` = IVA 16 % **al cobro** (transitoria 209.01.001 → 208.01.001 al conciliar el cobro, diario CBMX); lo usan ML, Amazon y Walmart desde el A1 de Finanzas (25-nov-2026), con `validar_impuesto` que aborta si deja de ser así. `38` = IVA 16 % al facturar (directo a 208.01.001); sigue en el 1a1 y en las NC de ML (06). Partner público general `13436` (XAXX010101000).
 
 ---
 
@@ -158,6 +158,8 @@ Los crons de ML **no tienen `timezone`**: corren en UTC. Los de Amazon y el 1a1 
 | `odoo_facturacion_1a1_mkp_pipeline` | 04:30 y 19:30 |
 | `amz_billing_payments_flow` | 02:30 y 15:00 |
 | `amz_cierre_mercFacNoEnv_flow` | día 2, 09:00 |
+| `amz_alerta_sin_so_flow` (solo MySQL, correo) | L–V 09:00 |
+| `amz_alerta_sat_flow` (solo lectura de Odoo, correo a Finanzas) | L–V 08:30 |
 | `daily_dispatch_alerts` | 08:00 L–V |
 
 ⚠️ **Choques en Odoo:** Amazon 15:00 y el cierre de Amazon (día 2, 09:00) coinciden con ML Oficiales. ML Oficiales 03:00 cae dentro de la corrida larga de Amazon del día 1. No duplican CFDI (son otros equipos), pero cargan Odoo a la vez. Un flujo nuevo debe buscar hueco en esta tabla.
@@ -209,7 +211,7 @@ Volumen de SO en Odoo de sep–oct-2026 (`odoo_new_sale_order_live`, `state` en 
 - **Toda venta cobrada se factura**, aunque la SO esté en borrador (`action_confirm`) o cancelada (se factura y la NC sale por devoluciones). **Yuju crea las SO; nosotros nunca.** Sin SO → solo alerta.
 - **Sin restricción de OUT.** Se factura lo pedido; la contrapartida va a la 205.06.003 y se concilia con la salida (`conciliar_salida`). Cierre mensual del residuo de costeo contra 501.01.001 (`11_ajuste_cogs_205.py`).
 - **La venta se factura en su mes.** Los días de cierre (≤ 3 por las 72 h del SAT) la venta del mes anterior sale con fecha del último día, sin gracia. **El SAT no permite timbrar un CFDI con más de 72 h de antigüedad**: el histórico no se puede emitir con su fecha.
-- **Centavos.** En una factura que timbramos **nunca se edita la línea de IVA**: Odoo recalcula por línea y el PAC rechaza (CFDI40119). La diferencia (hasta $0.15 por factura en Amazon) se salda en el cobro contra 704.23.001.
+- **Centavos.** En una factura que timbramos **nunca se edita la línea de IVA**: Odoo recalcula por línea y el PAC rechaza (CFDI40119). La diferencia (hasta $1.00 por factura en Amazon desde el 27-nov, igual que la tolerancia del total antes de timbrar) se salda en el cobro contra 704.23.001.
 - **Cobros.** La unidad de liberación puede ser la pieza, no la orden: una factura puede quedar **parcialmente pagada** entre depósitos (no es error). La conciliación va contra la **transitoria** del marketplace.
 - **El asistente de pago usa la CxC de la factura.** Antes de aplicar, se valida que la factura esté en la CxC del marketplace (`CXC_INCORRECTA`).
 - **Un cobro aplicado a una factura que después se cancela queda colgado** y el loader lo da por aplicado. No aplicar cobros a facturas que se van a cancelar (por eso los cobros de B2B esperan a que se vincule el CFDI).
@@ -246,7 +248,7 @@ Una tienda nueva va en `ml_stores.STORES` más un par de YAML, nunca con scripts
 **Resumen:**
 - `amz_billing_payments_flow` corre 00 → 01 → 02 → 03 a las 02:30 y 15:00. `start_date` vacío = día 1 del mes anterior.
 - **01:** Business (`IsBusinessOrder` o CFDI de Amazon) = solo la factura Amazon: con CFDI se vincula (no se timbra), sin CFDI queda en `B2B_SIN_CFDI`. B2C = lo timbramos nosotros tras 6 días de gracia desde la compra.
-- **02/03:** cobros por settlement; solo contra 105.01.006; los cobros de Business esperan la vinculación del CFDI de Amazon; redondeo hasta $0.15 por factura contra 704.23.001.
+- **02/03:** cobros por settlement; solo contra 105.01.006, salvo las facturas del portal (Public user) desde el 1-oct, que se cobran contra su 105.01.001 (cobro híbrido); los cobros de Business esperan la vinculación del CFDI de Amazon; redondeo hasta $1.00 por factura contra 704.23.001.
 - **Barrido histórico** (Business A6–A9 y facturación ene–oct): brief en `test/.../amazon/BARRIDO_HISTORICO_AMAZON.md`.
 - **Autocorrección (17-nov):**
   - una factura cancelada sin reemplazo reabre la orden (la B2C se reemite con sustitución 04);
@@ -254,6 +256,13 @@ Una tienda nueva va en `ml_stores.STORES` más un par de YAML, nunca con scripts
   - `B2B_SPLIT_MISMATCH` y `NO_SO_IN_ODOO` se reevalúan en cada corrida;
   - las órdenes cobradas sin SO se siembran y alertan;
   - alerta de compañía por CFDI cancelado ante el SAT con asiento publicado.
+- **Hoja de ruta de Finanzas (24/25-nov):**
+  - `LIBERACION_PARCIAL`: la SO = lo pagado y Amazon liberó parte. Espera y se reevalúa; en el cierre se factura por lo pagado.
+  - Si `amazon_orders` no trae `OrderTotal`, se consulta `getOrder`.
+  - C-ENVIO en Business cuando cuadra con el CFDI.
+  - Las Business van al diario **AMZB** con nombre serie-folio (AB-1245), sin forzar fecha contable (respeta el candado). Las 269 anteriores se trasladaron el 25-nov (script 16).
+  - 01 marca `sale.order.is_amazon_business` para el portal.
+  - `amz_alerta_sin_so_flow` (19) manda por correo las órdenes sin SO.
 - `amz_cierre_mercFacNoEnv_flow` (11): cierre de la 205.06.003, día 2.
 
 **Datos de Amazon (`somos_reyes`):**
@@ -373,7 +382,8 @@ Las fases 1 y 2 no dependen de Finanzas.
 - 🟡 Índices: `amz_transactions(order_id)`, `amz_transaction_items(order_adjustment_item_id)`.
 - 🟡 Acceso de lectura a Odoo 15 para el histórico.
 - ⏸️ NC de Mercado Libre (sin XML).
-- ⏸️ Anular automáticamente las `B2B_FACTURADA_PG`; IVA 209 → 208 (pospuesto por Finanzas).
+- ⏸️ Anular automáticamente las `B2B_FACTURADA_PG`.
+- 🟡 IVA al cobro (A1): ML y Amazon pasan al impuesto 14 (rama `fix/iva-209-ml-amazon`). Falta decidir con Finanzas el 1a1 (TikTok, Coppel, Piso…) y las NC de ML, que siguen con el 38.
 
 ---
 
