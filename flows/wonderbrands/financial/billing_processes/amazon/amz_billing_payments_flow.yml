@@ -117,6 +117,7 @@ tasks:
           AMZ_PAYMENTS_BATCH: "{{ inputs.payments_batch }}"
           AMZ_PAYMENTS_DESDE: "{{ vars.payments_desde }}"
           AMZ_DIAS_CIERRE_MES: "{{ inputs.dias_cierre_mes }}"
+          AMZ_ENVIO_EN_SO: "1"   # C-ENVIO tambien en la SO (OK de Tech, 8-dic-2026)
         commands:
           # 00 verifica configuración (solo lectura) y corta si falta algo.
           - python {{ vars.scripts }}/00_amz_precheck_prod.py
