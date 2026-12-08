@@ -63,6 +63,8 @@ def main():
                              {'fields': ['id', 'state', 'locked', 'invoice_status']})
         if len(so) != 1:
             fila['estado'] = f"REVISAR: invoice_origin no es una sola SO ({f['invoice_origin']})"
+        elif so[0]['state'] == 'cancel':
+            fila['estado'] = 'OMITIDA: SO cancelada (la factura espera su NC tipo A)'
         elif not APLICAR or (LIMITE is not None and hechos >= LIMITE):
             fila['estado'] = f"SE_LIGARIA (SO {so[0]['state']}, bloqueada {so[0]['locked']})"
         else:
