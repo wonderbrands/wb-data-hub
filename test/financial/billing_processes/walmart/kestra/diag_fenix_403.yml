@@ -1,0 +1,41 @@
+# DIAGNOSTICO DE UN SOLO USO (no va a flows/). Pegar en la UI de Kestra,
+# ejecutar y borrar. Dice por que la API de Fenix responde 403 desde Kestra:
+#   * huella (sha256, 4 caracteres) y largo de los secrets, para compararlos
+#     con los del .env local sin mostrarlos;
+#   * IP publica de salida del worker;
+#   * codigo, cabecera Server y cuerpo de la respuesta de Fenix.
+# Con usuario o contrasena incorrectos Fenix responde 401, no 403.
+id: diag_fenix_403
+namespace: wonderbrands.diagnostico
+
+tasks:
+  - id: diag
+    type: io.kestra.plugin.scripts.python.Script
+    containerImage: wonderbrands-python:v2.0
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+    env:
+      U: "{{ secret('FENIX_WALMART_USER') }}"
+      P: "{{ secret('FENIX_WALMART_PASSWORD') }}"
+    script: |
+      import base64, hashlib, json, os, urllib.request, urllib.error
+      u, p = os.environ.get('U', ''), os.environ.get('P', '')
+      for n, v in (('usuario', u), ('contrasena', p)):
+          print(n, 'largo', len(v), 'huella', hashlib.sha256(v.encode()).hexdigest()[:4],
+                'espacios_o_saltos', v != v.strip())
+      try:
+          print('IP de salida', urllib.request.urlopen('https://api.ipify.org', timeout=15).read().decode())
+      except Exception as e:
+          print('IP de salida: no se pudo leer', e)
+      url = ('http://34.69.53.221:9301/precfdi/listRecibidosDelSeller'
+             '?inicio=2020-01-01T00:00:00&fin=2099-12-31T23:59:59')
+      tok = base64.b64encode(f'{u}:{p}'.encode()).decode()
+      req = urllib.request.Request(url, headers={'Accept': 'application/json', 'Authorization': 'Basic ' + tok})
+      try:
+          with urllib.request.urlopen(req, timeout=60) as r:
+              print('Fenix HTTP', r.status, '| registros', len(json.loads(r.read())))
+      except urllib.error.HTTPError as e:
+          print('Fenix HTTP', e.code, '| Server:', e.headers.get('Server'), '|', e.read()[:300].decode('utf-8', 'replace'))
+      except Exception as e:
+          print('Fenix sin respuesta:', e)
