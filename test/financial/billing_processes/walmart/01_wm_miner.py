@@ -14,7 +14,13 @@ Fuentes, ninguna sola (CLAUDE.md regla 6):
                         el crawler (wm_fenix_invoices_report). Un CFDI por
                         pieza (cantidad=1 por UUID).
   * Hay SO              odoo_new_sale_order_live por channel_order_reference
-                        (= customer_order_id) y por FTM.so.
+                        (= customer_order_id) y por FTM.so. PEDIDO PARTIDO (varias
+                        ordenes de compra, 609..., por nodo de envio): una fila
+                        <orden>:PO<purchase_order_id> por orden de compra, con la
+                        SO cuyo channel_order_id es esa orden de compra (Finanzas,
+                        7-dic, punto 7). FTM.so no sirve ahi.
+  * De quien es         wm_order_line.seller_name: las lineas de otro vendedor
+                        (no WM_VENDEDORES) no se facturan (Finanzas, 7-dic, punto 9).
 
 Clasificacion de cada LINEA (iderp = so_prime_line_sub_line_no):
   piezas con CFDI vigente de Walmart (CON_XML_PDF, tipo I) = q_wm
@@ -22,7 +28,9 @@ Clasificacion de cada LINEA (iderp = so_prime_line_sub_line_no):
     q_wm < cantidad y peticion RECIBIDA        -> FALTA_UUID (Walmart timbro;
                                                   falta ligar su CFDI)
     q_wm == 0 y peticion CON_ERROR/NUEVA/BLOQUEADA,
-      o el crawler en ERROR, NUEVO, CANCELADO  -> REVISAR (el cliente pidio factura)
+      o el crawler en ERROR, NUEVO, CANCELADO  -> REVISAR (el cliente pidio factura).
+                                                  Si solo son API:CON_ERROR/NUEVO
+                                                  y el mes ya cerro -> WB.
     q_wm == 0 y nadie dice nada                -> WB   (la timbramos nosotros)
     0 < q_wm < cantidad sin peticion           -> MIXTA
     q_wm > cantidad                            -> EXCEDENTE (Walmart emitio de mas)
@@ -47,6 +55,8 @@ clasificacion, las que sobran pasan a DESCARTADA.
 Variables:
   WM_START_DATE  AAAA-MM-DD. Vacio = dia 1 del mes anterior (CDMX).
   WM_END_DATE    AAAA-MM-DD exclusivo. Vacio = sin tope.
+  WM_SOLO_PEDIDOS  lista de customer_order_id separada por comas: solo esos
+                 pedidos, sin importar la fecha (reemplazos de CFDI, barrido).
   WM_DRY_RUN=1   no escribe: solo reporta lo que haria.
 """
 
@@ -67,8 +77,8 @@ from _wm_common import (configurar_log, log, banner, get_db_connection, notify_s
                         ST_MANUAL_SERIE, SKUS_FACTURA_MANUAL, USAR_CRAWLER, PRE_RECIBIDO,
                         ST_WM_CANCELADO, ST_WM_CANCELADO_PARCIAL,
                         precfdi_por_linea, cfdis_ligados_por_linea,
-                        inicio_de_mes, a_float, a_json, normalizar_uuid, lotes,
-                        llenar_xml_desde_repositorio)
+                        inicio_de_mes, a_float, a_json, normalizar_uuid, lotes, a_datetime,
+                        llenar_xml_desde_repositorio, VENDEDORES_WB)
 
 DRY_RUN = os.getenv('WM_DRY_RUN', '0').strip() in ('1', 'true', 'TRUE')
 
@@ -76,6 +86,7 @@ WM_START_DATE = os.getenv('WM_START_DATE', '').strip()
 if not WM_START_DATE:
     WM_START_DATE = f"{inicio_de_mes() - timedelta(days=1):%Y-%m}-01"
 WM_END_DATE = os.getenv('WM_END_DATE', '').strip() or None
+SOLO_PEDIDOS = sorted({p.strip() for p in os.getenv('WM_SOLO_PEDIDOS', '').split(',') if p.strip()})
 
 ESTADO_VIGENTE = 'CON_XML_PDF'
 
@@ -93,7 +104,12 @@ def leer_ftm(cur):
         WHERE type = 'Order' AND order_date >= %s
     """
     params = [WM_START_DATE]
-    if WM_END_DATE:
+    if SOLO_PEDIDOS:
+        # Pedidos puntuales fuera de la ventana (reemplazos de CFDI, barrido).
+        sql = sql.replace('AND order_date >= %s',
+                          f"AND customer_order_id IN ({','.join(['%s'] * len(SOLO_PEDIDOS))})")
+        params = list(SOLO_PEDIDOS)
+    elif WM_END_DATE:
         sql += " AND order_date < %s"
         params.append(WM_END_DATE)
     cur.execute(sql, tuple(params))
@@ -130,43 +146,67 @@ def leer_fenix(cur, pedidos):
 
 
 def leer_estados_walmart(cur, pedidos):
-    """{pedido: {iderp: status}} de wm_order_line (API de Walmart). FTM no
-    actualiza el estado (no tiene ni un Cancelled; correo de Finanzas del
-    29-nov, C4): las cancelaciones solo se ven aqui."""
-    estados = defaultdict(dict)
+    """({pedido: {iderp: status}}, {iderp: vendedor}) de wm_order_line (API de
+    Walmart). FTM no actualiza el estado (no tiene ni un Cancelled; correo de
+    Finanzas del 29-nov, C4): las cancelaciones solo se ven aqui. El vendedor
+    separa las lineas que no son nuestras (Finanzas, 7-dic, punto 9)."""
+    estados, vendedores = defaultdict(dict), {}
     for chunk in lotes(pedidos, 500):
         cur.execute(f"""
-            SELECT customer_order_id, so_prime_line_sub_line_no AS iderp, status
+            SELECT customer_order_id, so_prime_line_sub_line_no AS iderp, status, seller_name
             FROM somos_reyes.wm_order_line
             WHERE customer_order_id IN ({','.join(['%s'] * len(chunk))})
         """, tuple(chunk))
         for r in cur.fetchall():
             estados[r['customer_order_id']][r['iderp']] = r['status']
-    return estados
+            vendedores[r['iderp']] = (r['seller_name'] or '').strip().upper()
+    return estados, vendedores
 
 
-def leer_sos(cur, pedidos, so_names):
-    """SO de la replica por referencia del marketplace y por nombre."""
-    por_ref, por_nombre = defaultdict(list), {}
+def partir_por_po(lineas):
+    """{purchase_order_id: [lineas]}. Walmart parte el pedido del cliente (600...)
+    en ordenes de compra (609...) por nodo de envio, y Yuju crea una SO por
+    orden de compra con channel_order_id = purchase_order_id (Finanzas, 7-dic,
+    punto 7: 127 pedidos partidos en 2026)."""
+    grupos = defaultdict(list)
+    for l in lineas:
+        grupos[l['purchase_order_id'] or ''].append(l)
+    return dict(grupos)
+
+
+def leer_sos(cur, pedidos, so_names, pos=()):
+    """SO de la replica por referencia del marketplace, por nombre y, para los
+    pedidos partidos, por orden de compra (channel_order_id, indexada)."""
+    por_ref, por_nombre, por_po = defaultdict(list), {}, defaultdict(list)
+    campos = 'name, state, team_name, invoice_status, channel_order_reference, channel_order_id'
     for chunk in lotes(pedidos, 500):
         cur.execute(f"""
-            SELECT name, state, team_name, invoice_status, channel_order_reference
-            FROM somos_reyes.odoo_new_sale_order_live
+            SELECT {campos} FROM somos_reyes.odoo_new_sale_order_live
             WHERE channel_order_reference IN ({','.join(['%s'] * len(chunk))})
         """, tuple(chunk))
         for r in cur.fetchall():
             por_ref[r['channel_order_reference']].append(r)
             por_nombre[r['name']] = r
+            if r['channel_order_id'] in pos:
+                por_po[r['channel_order_id']].append(r)
+    faltan_po = [p for p in pos if p not in por_po]
+    for chunk in lotes(faltan_po, 200):
+        cur.execute(f"""
+            SELECT {campos} FROM somos_reyes.odoo_new_sale_order_live
+            WHERE channel_order_id IN ({','.join(['%s'] * len(chunk))})
+        """, tuple(chunk))
+        for r in cur.fetchall():
+            por_po[r['channel_order_id']].append(r)
+            por_nombre[r['name']] = r
     faltan = [n for n in so_names if n and n not in por_nombre]
     for chunk in lotes(faltan, 500):
         cur.execute(f"""
-            SELECT name, state, team_name, invoice_status, channel_order_reference
-            FROM somos_reyes.odoo_new_sale_order_live
+            SELECT {campos} FROM somos_reyes.odoo_new_sale_order_live
             WHERE name IN ({','.join(['%s'] * len(chunk))})
         """, tuple(chunk))
         for r in cur.fetchall():
             por_nombre[r['name']] = r
-    return por_ref, por_nombre
+    return por_ref, por_nombre, por_po
 
 
 def leer_filas_existentes(cur):
@@ -182,14 +222,20 @@ def leer_filas_existentes(cur):
 # CLASIFICACION
 # =============================================================================
 
-def resolver_so(pedido, lineas, por_ref, por_nombre):
+def resolver_so(pedido, lineas, por_ref, por_nombre, por_po=None, po=None):
     """Devuelve (so, estado_espera). so es un dict de la replica o un dict
     minimo con el nombre de FTM cuando la replica aun no la trae (el loader la
-    valida en Odoo)."""
-    candidatas = {r['name']: r for r in por_ref.get(pedido, [])}
-    for l in lineas:
-        if l['so'] and l['so'] in por_nombre:
-            candidatas[l['so']] = por_nombre[l['so']]
+    valida en Odoo). Con po (pedido partido) la SO es la de esa orden de
+    compra; el campo so de FTM no sirve ahi (pone la misma SO en las dos)."""
+    if po:
+        candidatas = {r['name']: r for r in (por_po or {}).get(po, [])}
+        if not candidatas:
+            return None, ST_NO_SO
+    else:
+        candidatas = {r['name']: r for r in por_ref.get(pedido, [])}
+        for l in lineas:
+            if l['so'] and l['so'] in por_nombre:
+                candidatas[l['so']] = por_nombre[l['so']]
     if not candidatas:
         nombre_ftm = next((l['so'] for l in lineas if l['so']), None)
         if nombre_ftm:
@@ -233,11 +279,15 @@ def linea_para_json(l):
                               'order_status', 'order_date', 'purchase_order_id')}
 
 
-def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estados=None):
+def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estados=None,
+                   por_po=None, po=None):
     """Lista de filas (dict) que la tabla de control debe tener para la orden.
-    estados = {iderp: status de wm_order_line} de la orden."""
-    so, espera = resolver_so(pedido, lineas, por_ref, por_nombre)
+    estados = {iderp: status de wm_order_line} de la orden. Con po (pedido
+    partido en varias ordenes de compra) la fila de la orden es <pedido>:PO<po>
+    y su SO la de esa orden de compra; las filas de CFDI siguen <pedido>:<UUID>."""
+    so, espera = resolver_so(pedido, lineas, por_ref, por_nombre, por_po, po)
     so_name = so['name'] if so else None
+    clave = f"{pedido}:PO{po}" if po else pedido
     total = round(sum(a_float(l['price_amount']) for l in lineas), 2)
     base_json = {
         'customer_order_id': pedido,
@@ -248,7 +298,7 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
     }
 
     def fila_orden(status, motivo=None, tipo='WB'):
-        return {'mkp_order_id': pedido, 'odoo_so_name': so_name, 'cfdi_uuid': None,
+        return {'mkp_order_id': clave, 'odoo_so_name': so_name, 'cfdi_uuid': None,
                 'total_amount': total, 'status': status, 'error_log': motivo,
                 'raw_json': dict(base_json, tipo=tipo,
                                  fenix={l['iderp']: fenix.get(l['iderp'], []) for l in lineas},
@@ -311,6 +361,18 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
                 })
         return filas
 
+    # Peticion a Walmart con error o sin atender (API:CON_ERROR / API:NUEVO) y
+    # sin CFDI vigente: espera todo el mes por si el cliente la corrige; con el
+    # mes cerrado se factura a publico general como cualquier venta de WB (04
+    # pone la fecha). Si Walmart timbra despues, 03 lo marca DOBLE_CFDI
+    # (Finanzas, 7-dic, punto 10).
+    if tipos <= {'WB', 'REVISAR'} and 'REVISAR' in tipos:
+        motivos = {m for v in clases.values() if v[0] == 'REVISAR' for m in v[1]}
+        if motivos <= {'API:CON_ERROR', 'API:NUEVO'} and \
+                a_datetime(lineas[0]['order_date']) < inicio_de_mes():
+            return [fila_orden(ST_PENDING_WB, f"Peticion a Walmart sin CFDI ({', '.join(sorted(motivos))}) y "
+                                              f"el mes ya cerro: se factura a publico general")]
+
     if 'EXCEDENTE' in tipos:
         status = ST_WM_EXCEDENTE
     elif 'REVISAR' in tipos:
@@ -367,10 +429,21 @@ def main():
 
     fenix = leer_fenix(cur, pedidos)
     peticiones = precfdi_por_linea(cur)
-    so_names = sorted({l['so'] for v in ordenes.values() for l in v if l['so']})
-    por_ref, por_nombre = leer_sos(cur, pedidos, so_names)
-    estados = leer_estados_walmart(cur, pedidos)
+    estados, vendedores = leer_estados_walmart(cur, pedidos)
+    # Lineas de otro vendedor: no son nuestras (Finanzas, 7-dic, punto 9).
+    ajenas = 0
+    for p in pedidos:
+        propias = [l for l in ordenes[p] if vendedores.get(l['iderp'], '') in ('',) + VENDEDORES_WB]
+        ajenas += len(ordenes[p]) - len(propias)
+        ordenes[p] = propias
+    pedidos = [p for p in pedidos if ordenes[p]]
+    grupos = {p: partir_por_po(ordenes[p]) for p in pedidos}
+    pos = sorted({po for p, g in grupos.items() if len(g) > 1 for po in g if po})
+    so_names = sorted({l['so'] for p in pedidos for l in ordenes[p] if l['so']})
+    por_ref, por_nombre, por_po = leer_sos(cur, pedidos, so_names, pos)
     existentes = leer_filas_existentes(cur)
+    log.info(f"Lineas de otro vendedor (no se facturan): {ajenas} | pedidos partidos en varias ordenes de "
+             f"compra: {sum(1 for g in grupos.values() if len(g) > 1)}")
     origenes = Counter(f.get('origen') for v in fenix.values() for f in v)
     log.info(f"CFDI de Walmart por linea: {dict(origenes)} (crawler {'SI' if USAR_CRAWLER else 'NO'}) | "
              f"lineas con peticion en la API de Fenix: {len(peticiones)} | "
@@ -382,8 +455,13 @@ def main():
 
     deseadas = []
     for pedido in pedidos:
-        deseadas.extend(filas_deseadas(pedido, ordenes[pedido], fenix, peticiones, por_ref, por_nombre,
-                                       estados.get(pedido)))
+        if len(grupos[pedido]) == 1:
+            deseadas.extend(filas_deseadas(pedido, ordenes[pedido], fenix, peticiones, por_ref, por_nombre,
+                                           estados.get(pedido)))
+            continue
+        for po, lineas_po in sorted(grupos[pedido].items()):
+            deseadas.extend(filas_deseadas(pedido, lineas_po, fenix, peticiones, por_ref, por_nombre,
+                                           estados.get(pedido), por_po, po))
 
     # Filas abiertas de estas ordenes que ya no corresponden.
     claves = {f['mkp_order_id'] for f in deseadas}

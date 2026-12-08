@@ -1,9 +1,8 @@
-# BORRADOR (rama feat/facturacion-walmart). NO va en flows/ hasta pasar a
-# produccion: main se sincroniza con Kestra cada 15 min.
-# Al promover: copiar los scripts a processes/.../walmart/ y este YAML a
-# flows/wonderbrands/financial/walmart/.
+# Copia de trabajo. La de produccion es
+# flows/wonderbrands/financial/billing_processes/walmart/wm_billing_flow.yml
+# (main se sincroniza con Kestra cada 15 min): todo cambio va en las dos.
 id: wm_billing_flow
-namespace: wonderbrands.financial.walmart
+namespace: wonderbrands.financial.billing_processes.walmart
 description: |
   Walmart 3P (Team_Walmart): ETL de la API de Fenix (00b: que lineas pidieron
   factura en Walmart), miner (01), XML de los CFDI autofacturados en Walmart
@@ -92,6 +91,12 @@ tasks:
           WM_JOURNAL_CODE: "WALM"     # diario de los CFDI de Walmart (serie-folio FI-xxxx)
           WM_DESCUENTO_WALMART: "replicar"   # CFDI con descuento de Walmart: replicar tal cual | retener
           WM_SAT_REVISAR_DIAS: "7"    # 05: CFDI replicados en 7 dias que el SAT ya da cancelados
+          WM_SAT_DIA_REVISION_ANUAL: "3"   # 05: el dia 3 de cada mes revisa todo el ejercicio
+          # Arranque 7-dic-2026: noviembre lo timbro el proceso manual (hotfix);
+          # el flujo barre noviembre solo para importar los CFDI de Walmart.
+          # 04 factura a publico general las ventas desde esta fecha.
+          WM_PUSH_DESDE: "2026-12-01"
+          WM_VENDEDORES: "SOMOS-REYES,Bodega Tlanepantla"   # lineas de otro vendedor no se facturan
           WM_DIAS_CIERRE_MES: "2"     # una corrida por dia: dias 1 y 2
           # 04 no emite si la ultima corrida buena de 00b (API de Fenix) es mas
           # vieja que esto. 00b corre en este mismo flujo minutos antes.
