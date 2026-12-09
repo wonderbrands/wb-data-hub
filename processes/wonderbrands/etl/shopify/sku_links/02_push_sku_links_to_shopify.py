@@ -14,6 +14,9 @@ except ImportError:
     pass
 
 # Sube a Shopify los links y precios de somos_reyes.sku_links_marketplace como metafields NUEVOS de la VARIANTE
+# de UNA tienda (la que indiquen SHOP_URL y su Client ID/Secret; el flujo lo corre una vez por tienda: somosreyes,
+# Rumbo, ColorDreams). Cada variante se empata por SKU con la tabla leyendo los SKUs de la propia tienda por API;
+# los SKUs de la tabla que esa tienda no tiene se omiten, y si un SKU está en varias variantes todas lo reciben.
 # (namespace marketplace_links, lectura pública en Storefront API). Por cada marketplace (meli, amazon,
 # walmart, coppel, tiktok) son 3 metafields, todos listas con el mismo orden: la posición N de las tres
 # es la misma publicación.
@@ -24,7 +27,7 @@ except ImportError:
 # Compara contra lo que Shopify ya tiene y solo escribe la diferencia: reejecutar no cambia nada.
 # NUNCA borra por defecto: un metafield que deja de aplicar queda como "obsoleto" y solo se reporta.
 #
-# Variables: DB_HOST, DB_USER, DB_PASSWORD, SHOP_URL, CLIENT_ID_SHOPIFY, CLIENT_SECRET_SHOPIFY,
+# Variables: DB_HOST, DB_USER, DB_PASSWORD, SHOP_URL, CLIENT_ID_SHOPIFY, CLIENT_SECRET_SHOPIFY (de la tienda),
 #            SHOPIFY_API_VERSION (opcional). El token de Shopify se pide en cada corrida (dura 24 h).
 #   DRY_RUN=1            solo lee e imprime el plan, no escribe nada en Shopify
 #   ONLY_SKUS=A,B,C      limita la corrida a esos SKUs (para la primera prueba real)
@@ -137,9 +140,7 @@ def leer_tabla():
                          database="somos_reyes", charset="utf8mb4")
     cursor = db.cursor()
     columnas = ", ".join("l." + col for col, _, _ in CAMPOS.values())
-    cursor.execute(f"""SELECT l.sku, v.variant_id, {columnas}
-                       FROM somos_reyes.sku_links_marketplace l
-                       LEFT JOIN somos_reyes.shopify_product_variants v ON v.sku = l.sku""")
+    cursor.execute(f"SELECT l.sku, {columnas} FROM somos_reyes.sku_links_marketplace l")
     filas = cursor.fetchall()
     db.close()
     return filas
@@ -156,16 +157,17 @@ def normalizar(tipo, valores):
     return list(valores)
 
 
-def armar_deseado(filas):
+def armar_deseado(filas, variantes_por_sku):
     # {variante_gid: {key: [valores]}}. Los links, precios y precios tachados de un marketplace van en el mismo
     # orden (lo fija la tabla con un ORDER BY común), así que NO se reordenan: la posición N es la misma
     # publicación en las tres listas. Si las tres no cuadran, ese marketplace se omite para el SKU y se reporta.
     deseado, sin_variante, urls_invalidas, desalineados = {}, [], [], []
-    for sku, variant_id, *celdas in filas:
+    for sku, *celdas in filas:
         if ONLY_SKUS and sku not in ONLY_SKUS:
             continue
-        if not variant_id:
-            sin_variante.append(sku)
+        variantes = variantes_por_sku.get(sku.strip())
+        if not variantes:
+            sin_variante.append(sku)  # SKU de otra tienda: esta no lo tiene
             continue
         valor = dict(zip(CAMPOS, celdas))
         por_key = {}
@@ -192,29 +194,31 @@ def armar_deseado(filas):
                 por_key[mkp] = [links[i] for i in quedan]
                 por_key[f"precio_{mkp}"] = normalizar("list.number_decimal", [precios[i] for i in quedan])
                 por_key[f"precio_tachado_{mkp}"] = normalizar("list.number_decimal", [tachados[i] for i in quedan])
-        deseado[f"gid://shopify/ProductVariant/{variant_id}"] = por_key
+        for gid in variantes:
+            deseado[gid] = por_key
     return deseado, sin_variante, urls_invalidas, desalineados
 
 
 def leer_shopify():
-    # Devuelve (todas las variantes que existen en Shopify, {variante_gid: {key: [urls]}} de lo que ya tienen).
+    # Devuelve ({sku: [variantes con ese SKU]} de toda la tienda, {variante_gid: {key: [valores]}} de lo que ya tienen).
     campos = " ".join(f'{k}: metafield(namespace: "{NAMESPACE}", key: "{k}") {{ value }}' for k in CAMPOS)
     q = """query($after: String) {
       productVariants(first: """ + str(PAGINA) + """, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { id """ + campos + """ }
+        nodes { id sku """ + campos + """ }
       }
     }"""
-    existentes, actual, after = set(), {}, None
+    por_sku, actual, after = {}, {}, None
     while True:
         pagina = gql(q, {"after": after})["productVariants"]
         for v in pagina["nodes"]:
-            existentes.add(v["id"])
+            if v["sku"] and v["sku"].strip():
+                por_sku.setdefault(v["sku"].strip(), []).append(v["id"])
             for key, (_, tipo, _) in CAMPOS.items():
                 if v.get(key):
                     actual.setdefault(v["id"], {})[key] = normalizar(tipo, json.loads(v[key]["value"]))
         if not pagina["pageInfo"]["hasNextPage"]:
-            return existentes, actual
+            return por_sku, actual
         after = pagina["pageInfo"]["endCursor"]
 
 
@@ -254,15 +258,10 @@ def main():
     filas = leer_tabla()
     if not filas:
         sys.exit("ERROR: sku_links_marketplace está vacía; no se toca Shopify.")
-    deseado, sin_variante, urls_invalidas, desalineados = armar_deseado(filas)
 
     validar_permiso()
-    existentes, actual = leer_shopify()
-
-    # Variantes que están en la tabla pero ya no existen en Shopify (la réplica de MySQL va atrás): se omiten.
-    sin_variante_shopify = [g for g in deseado if g not in existentes]
-    for g in sin_variante_shopify:
-        del deseado[g]
+    variantes_por_sku, actual = leer_shopify()
+    deseado, sin_variante, urls_invalidas, desalineados = armar_deseado(filas, variantes_por_sku)
 
     gids = set(deseado) if ONLY_SKUS else set(deseado) | set(actual)
     a_escribir, obsoletos, sin_cambio = [], [], 0
@@ -279,10 +278,11 @@ def main():
                 obsoletos.append({"ownerId": gid, "namespace": NAMESPACE, "key": key})
 
     total_en_shopify = sum(len(v) for v in actual.values())
-    print(f"Tabla: {len(filas)} SKUs | metafields hoy en Shopify: {total_en_shopify}")
+    print(f"Tabla: {len(filas)} SKUs | SKUs de la tienda: {len(variantes_por_sku)} | "
+          f"variantes con datos: {len(deseado)} | metafields hoy en Shopify: {total_en_shopify}")
     print(f"Plan: escribir {len(a_escribir)} | sin cambio {sin_cambio} | "
           f"obsoletos {len(obsoletos)} ({'se borran' if ALLOW_DELETE else 'no se tocan'})")
-    print(f"Omitidos: {len(sin_variante)} SKUs sin variante en MySQL, {len(sin_variante_shopify)} variantes que ya no existen en Shopify")
+    print(f"Omitidos: {len(sin_variante)} SKUs de la tabla que esta tienda no tiene")
     if urls_invalidas:
         print(f"URLs descartadas por no ser http(s): {len(urls_invalidas)}, ej. {urls_invalidas[:3]}")
     if desalineados:
@@ -313,4 +313,5 @@ def main():
         sys.exit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()
