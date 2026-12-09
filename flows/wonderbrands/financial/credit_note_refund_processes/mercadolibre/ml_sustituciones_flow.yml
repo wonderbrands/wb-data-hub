@@ -14,7 +14,7 @@ inputs:
     defaults: "3,10,25"
     description: "Edades (días) de las facturas a Público en General que se vuelven a consultar"
   - id: dry_run
-    type: BOOLEAN
+    type: BOOL
     defaults: false
 
 variables:
