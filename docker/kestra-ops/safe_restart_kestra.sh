@@ -21,6 +21,9 @@
 #      todavia corriendo), espera ~5 min y PREGUNTA antes de levantar Kestra (evita la doble corrida
 #      del incidente del 26-jul). Los contenedores del host que no son tareas (Prometheus) se ignoran.
 #   4. Cierra las huerfanas y recrea Kestra (--force-recreate: toma el .env nuevo).
+#   5. Espera VERIFICAR_SEG s (default 180; 0 la omite) y avisa de las ejecuciones que quedaron vivas
+#      y siguen sin cambios: huerfanas probables (termina con codigo 3). Antes del SIGTERM espera a
+#      estar a >60 s de un slot de cron :00/:15/:30/:45 UTC (caso 9-dic-2026, ver README).
 #
 # Requisito: `stop_grace_period` (compose) Y `kestra.server.terminationGracePeriod` (dentro de
 # KESTRA_CONFIGURATION) iguales o mayores a --max-min. Sin el segundo, Kestra se apaga solo a los
@@ -117,6 +120,24 @@ echo "Aviso: espera maxima ${MAX_MIN} min; pasado ese tiempo Docker mata lo que 
 read -r -p "Drenar y reiniciar Kestra. Escribe SI para continuar: " ans
 [ "$ans" = "SI" ] || { echo "Cancelado."; exit 1; }
 
+# El SIGTERM no debe caer en el mismo segundo que un slot de cron: el scheduler crea la ejecucion pero
+# Kestra muere antes de que un worker tome la tarea y queda huerfana (git_sync_flows y
+# tiktok_bulky_labels_pipeline, 9-dic-2026 20:45:01 UTC). Todos los crons caen en multiplos de 15 min.
+# Ventana prohibida: 60 s antes y 60 s despues de cada slot (:00/:15/:30/:45 UTC).
+espera_fuera_de_slot() {
+  local seg avisado=0
+  while :; do
+    seg=$(( (10#$(date -u +%M) % 15) * 60 + 10#$(date -u +%S) ))   # segundos desde el ultimo slot
+    if [ "$seg" -ge 840 ] || [ "$seg" -lt 60 ]; then
+      [ "$avisado" -eq 0 ] && echo "[$(date -u +%T) UTC] Cerca de un slot de cron; espero para no cruzarme con el scheduler..."
+      avisado=1; sleep 5
+    else
+      break
+    fi
+  done
+}
+espera_fuera_de_slot
+
 touch "$OPS_DIR/.maintenance"
 
 # --- 1. Drenado ---
@@ -185,10 +206,46 @@ if [ "${#huerfanas[@]}" -gt 0 ]; then
   [ "$rc" -ne 0 ] && echo "ERROR en fix_execution.sh (rollback). Se levanta Kestra igual; revisa las huerfanas a mano."
 fi
 
+# Huella (id | md5 del estado) de las ejecuciones que quedaron vivas: cambia si Kestra las retoma o las
+# cierra. Sirve para detectar, tras subir Kestra, las que nunca se mueven (caso 9-dic-2026).
+huella() {
+  local arr; arr="{$(IFS=,; echo "$*")}"
+  pg -c "SELECT key, md5(value::text) FROM executions WHERE key = ANY ('$arr'::text[]);" | sort
+}
+vivas_ids=()
+for id in $(echo "$resto" | awk -F' [|] ' '{print $3}'); do
+  cerrada=0
+  for h in "${huerfanas[@]:-}"; do [ "$h" = "$id" ] && cerrada=1; done
+  [ "$cerrada" -eq 0 ] && vivas_ids+=("$id")
+done
+antes=""
+[ "${#vivas_ids[@]}" -gt 0 ] && antes=$(huella "${vivas_ids[@]}")
+
 # --- 5. Recrear Kestra (toma el .env nuevo) ---
 docker compose up -d --force-recreate kestra
 rm -f "$OPS_DIR/.maintenance"
 echo "Kestra levantado. Espera ~1 min antes de usar la UI."
 echo "Verifica: contadores de concurrencia y que git_sync_flows vuelva a correr (cada 15 min)."
 [ "${#huerfanas[@]}" -gt 0 ] && echo "Si fix_execution.sh listo triggers ligados: Administracion > Triggers > Actions > Delete."
+
+# --- 6. Verificar que Kestra retomo las ejecuciones que quedaron vivas ---
+# Una ejecucion que nacio en el mismo segundo del SIGTERM (tarea SUBMITTED sin worker) NO se retoma:
+# queda RUNNING para siempre y deja bloqueado su trigger (9-dic-2026: git_sync_flows y
+# tiktok_bulky_labels_pipeline). VERIFICAR_SEG=0 omite la espera.
+VERIFICAR_SEG="${VERIFICAR_SEG:-180}"
+[[ "$VERIFICAR_SEG" =~ ^[0-9]+$ ]] || VERIFICAR_SEG=180
+if [ "${#vivas_ids[@]}" -gt 0 ] && [ "$VERIFICAR_SEG" -gt 0 ]; then
+  echo "Esperando ${VERIFICAR_SEG}s a ver si Kestra retoma las ${#vivas_ids[@]} ejecuciones que quedaron vivas..."
+  sleep "$VERIFICAR_SEG"
+  atoradas=$(comm -12 <(echo "$antes") <(huella "${vivas_ids[@]}") | awk -F' [|] ' '{print $1}' | tr '\n' ' ')
+  if [ -n "$atoradas" ]; then
+    echo "AVISO: siguen SIN CAMBIOS tras ${VERIFICAR_SEG}s (huerfanas probables): $atoradas"
+    echo "  1) Administracion > Triggers: Delete del trigger ligado a cada una (esta bloqueado)."
+    echo "  2) Cerrarlas y re-registrar triggers: $OPS_DIR/safe_restart_kestra.sh $atoradas"
+    echo "     (hazlo con la ventana tranquila y lejos de un slot :00/:15/:30/:45)"
+    [ "$rc" -eq 0 ] && rc=3
+  else
+    echo "OK: Kestra retomo todas las ejecuciones que habian quedado vivas."
+  fi
+fi
 exit "$rc"
