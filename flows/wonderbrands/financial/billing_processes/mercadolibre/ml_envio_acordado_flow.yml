@@ -32,7 +32,7 @@ inputs:
     type: STRING
     defaults: ""
   - id: dry_run
-    type: BOOLEAN
+    type: BOOL
     defaults: false
 
 tasks:
