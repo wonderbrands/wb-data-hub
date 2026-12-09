@@ -1,0 +1,86 @@
+id: ml_alerta_excepciones_flow
+namespace: wonderbrands.financial.credit_note_refund_processes.mercadolibre
+description: "Correo diario a Finanzas con los casos de MeLi que el flujo automático no puede resolver solo (facturas, cobros, NC, envío acordado y sustituciones). Solo lee MySQL. Sin casos, no sale correo."
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: dias
+    type: INT
+    defaults: 7
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db1_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  script_dir: "processes/wonderbrands/financial/credit_note_refund_processes/mercadolibre"
+  destinatarios: "jeronimo@wonderbrands.co"
+  copia: "sergio@wonderbrands.co"
+
+tasks:
+  - id: working_env_alerta
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: excepciones
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT15M
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+        env:
+          DIAS: "{{ inputs.dias }}"
+          DB_HOST: "{{ vars.db1_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+        commands:
+          - "python {{ vars.script_dir }}/alerta_excepciones_ml.py"
+        outputFiles:
+          - "excepciones_ml.csv"
+          - "email_body.html"
+
+      # Sin casos el script no escribe archivos y el correo no sale (allowFailure).
+      - id: enviar_alerta
+        type: io.kestra.plugin.email.MailSend
+        allowFailure: true
+        host: smtp.gmail.com
+        port: 587
+        transportStrategy: SMTP_TLS
+        username: "{{ secret('SMTP_USERNAME') }}"
+        password: "{{ secret('SMTP_PASSWORD') }}"
+        from: "data@wonderbrands.co"
+        to: "{{ vars.destinatarios }}"
+        cc: "{{ vars.copia }}"
+        subject: "Mercado Libre: casos que necesitan revisión"
+        htmlTextContent: |
+          {{ read(outputs.excepciones.outputFiles['email_body.html']) }}
+        attachments:
+          - name: "excepciones_mercado_libre.csv"
+            uri: "{{ outputs.excepciones.outputFiles['excepciones_ml.csv'] }}"
+
+triggers:
+  - id: diario
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "15 9 * * 1-5"
+    timezone: America/Mexico_City
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en la alerta de excepciones de MeLi* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`"
+      }
