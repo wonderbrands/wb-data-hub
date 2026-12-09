@@ -34,6 +34,7 @@ import manual_quote
 from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run, add, count
+from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'coppel_flex_labels'  # id en tools.automation_run_log
 
@@ -1704,6 +1705,11 @@ def procesar_ordenes_coppel(run=None):
 
             odoo_ok = update_sale_order(models, db, uid, password, so_id, tracking_numbers_str, carrier_odoo_id,
                                         num_packages, client_reference)
+
+            # Desglose por caja en sale.order.shipping.guide (no sustituye lo anterior)
+            guides = sync_shipping_guides(models, db, uid, password, so_id, labels)
+            if guides['status'] == 'ERROR':
+                count(run, 'guias_odoo_falla')
 
             if picking_id:
                 odoo_ok = consolidate_and_attach_labels_odoo(models, db, uid, password, so_id, labels, so_name) and odoo_ok

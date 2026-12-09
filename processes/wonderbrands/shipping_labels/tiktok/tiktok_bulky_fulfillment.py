@@ -56,6 +56,7 @@ import manual_quote
 from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run
+from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'tiktok_bulky_labels'  # id en tools.automation_run_log
 # Detalle de la corrida para tools.automation_run_log (se llenan durante la corrida).
@@ -2118,6 +2119,8 @@ def process_order(order, shop, access_token, conn, models, uid,
     # --- Odoo -------------------------------------------------------------
     odoo_ok = update_sale_order_tracking(models, uid, so_id, labels)
     attach_labels_to_odoo(models, uid, so_id, so_name, labels)
+    # Desglose por caja en sale.order.shipping.guide (no sustituye lo anterior)
+    sync_shipping_guides(models, cfg.ODOO_DB, uid, cfg.ODOO_PASSWORD, so_id, labels)
     post_odoo_chatter(models, uid, so_id, so_name, order_id, labels, shipping_cost,
                       ctx.get('coupon_note'))
 
