@@ -137,19 +137,29 @@ def main():
                         plan['so'] = so[0] if so else None
                         f2_id, notes = nc06.substitute_invoice(odoo, None, plan, cfg)
                         status, note = "SUSTITUIDA", "; ".join(notes)
-                        cur.execute("UPDATE finance.mkp_billing_prod SET cfdi_uuid = %s, error_log = %s WHERE marketplace = %s AND mkp_order_id = %s",
-                                    (f2['uuid'], f"Sustituida (relación 04): {f1['name']} {f1u} -> {f2['serie']}-{f2['folio']} {f2['uuid']}",
-                                     nc06.MKP_MARKETPLACE, order))
                     except Exception as e:
+                        f2_id = None
                         status, note = "ERROR", str(e)[:300]
+                    if status == "SUSTITUIDA":   # la tabla de control apunta a la F2 (reintenta si MySQL está ocupado)
+                        for attempt in range(3):
+                            try:
+                                cur.execute("UPDATE finance.mkp_billing_prod SET cfdi_uuid = %s, error_log = %s WHERE marketplace = %s AND mkp_order_id = %s",
+                                            (f2['uuid'], f"Sustituida (relación 04): {f1['name']} {f1u} -> {f2['serie']}-{f2['folio']} {f2['uuid']}",
+                                             nc06.MKP_MARKETPLACE, order))
+                                break
+                            except MySQLdb.OperationalError:
+                                time.sleep(10 * (attempt + 1))
         counts[status] = counts.get(status, 0) + 1
         row.update({"Estado": status, "Nota": note})
         if not DRY_RUN and status not in ("SIN_SUSTITUCION", "OTRA_F2"):   # control para la alerta diaria
+          try:
             cur.execute("""INSERT INTO finance.mkp_billing_prod (marketplace, mkp_order_id, odoo_so_name, cfdi_uuid, status, error_log, processed_at)
                            VALUES (%s, %s, %s, %s, %s, %s, NOW())
                            ON DUPLICATE KEY UPDATE status = VALUES(status), error_log = VALUES(error_log), processed_at = NOW()""",
                         (nc06.MKP_MARKETPLACE.replace('MERCADO_LIBRE', 'MERCADO_LIBRE_SUST', 1), order,
                          f1['invoice_origin'] if f1 else None, f2_uuid, status, note[:2000]))
+          except MySQLdb.OperationalError as e:
+            log.warning(f"{order}: no se pudo anotar el control ({e}); el CSV lo trae")
         out.append(row)
         if status not in ("SIN_SUSTITUCION",):
             log.info(f"{order} {row['F1']}: {status} {note}")
