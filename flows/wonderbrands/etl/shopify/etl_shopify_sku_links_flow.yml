@@ -1,6 +1,6 @@
 id: etl_shopify_sku_links_flow
 namespace: wonderbrands.etl.shopify
-description: "Reconstruye somos_reyes.sku_links_marketplace y sube los links de publicaciones por SKU a Shopify (metafields marketplace_links.* de la variante)."
+description: "Reconstruye somos_reyes.sku_links_marketplace y sube links y precios de las publicaciones por SKU a las tiendas Shopify somosreyes, Rumbo y ColorDreams (metafields marketplace_links.* de la variante)."
 
 concurrency:
   limit: 1
@@ -39,7 +39,9 @@ tasks:
         commands:
           - python processes/wonderbrands/etl/shopify/sku_links/01_build_sku_links_table.py
 
-      - id: push_links_to_shopify
+      # Una tarea por tienda: cada una es una organización de Shopify con su propia app (Client ID/Secret).
+      # Corren en secuencia; si una falla el flujo se detiene y avisa por Slack.
+      - id: push_somosreyes
         type: io.kestra.plugin.scripts.shell.Commands
         containerImage: wonderbrands-python:v1
         taskRunner:
@@ -55,6 +57,46 @@ tasks:
           SHOP_URL: "{{ secret('SHOPIFY_URL') }}"
           CLIENT_ID_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_ID') }}"
           CLIENT_SECRET_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_SECRET') }}"
+          SHOPIFY_API_VERSION: "2026-10"
+        commands:
+          - python processes/wonderbrands/etl/shopify/sku_links/02_push_sku_links_to_shopify.py
+
+      - id: push_rumbo
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          SHOP_URL: "{{ secret('SHOPIFY_URL_RUMBO') }}"
+          CLIENT_ID_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_ID_RUMBO') }}"
+          CLIENT_SECRET_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_SECRET_RUMBO') }}"
+          SHOPIFY_API_VERSION: "2026-10"
+        commands:
+          - python processes/wonderbrands/etl/shopify/sku_links/02_push_sku_links_to_shopify.py
+
+      - id: push_colordreams
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          SHOP_URL: "{{ secret('SHOPIFY_URL_COLORDREAMS') }}"
+          CLIENT_ID_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_ID_COLORDREAMS') }}"
+          CLIENT_SECRET_SHOPIFY: "{{ secret('SHOPIFY_CLIENT_SECRET_COLORDREAMS') }}"
           SHOPIFY_API_VERSION: "2026-10"
         commands:
           - python processes/wonderbrands/etl/shopify/sku_links/02_push_sku_links_to_shopify.py
