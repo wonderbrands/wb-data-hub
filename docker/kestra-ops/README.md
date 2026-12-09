@@ -23,6 +23,30 @@ Scripts para correr **en la EC2** (`~/kestra-ops/`). Viven aqui solo para versio
    no evita la repeticion al hacer Unlock** (si se salta al reiniciar Kestra, ver "Costo del
    drenado"). Con poco tiempo perdido es inofensivo; con dias, no.
 
+## Que paso el 9-dic-2026 (drenado cruzado con un slot de cron)
+
+Se corrio `safe_restart_kestra.sh` con el SIGTERM a las ~20:45:00 UTC, el mismo segundo del slot
+:45 de `git_sync_flows` y `tiktok_bulky_labels_pipeline` (ambos cada 15 min):
+
+- Las dos ejecuciones nacieron a las 20:45:01 (CREATED → RUNNING en 5 ms) y Kestra se detuvo a las
+  20:45:42. `git_sync_flows` quedo con `backup_financial` en `SUBMITTED` y 0 intentos; tiktok con
+  `working_env_tiktok` `RUNNING` y 1 intento, sin worker. Es el cuadro del 25-nov: la tarea se mando a
+  la cola, Kestra murio antes de que un worker la tomara y con `workerTaskRestartStrategy: NEVER` no
+  se reenvia.
+- Al subir Kestra (21:15) **no las retomo**: siguieron `RUNNING` 45+ min, con su trigger
+  `locked: true` y su contador de concurrencia en 1. `git_sync_flows` y las guias bulky de TikTok no
+  volvieron a correr. Esto refuta lo que estaba "sin validar": **contestar NO sirve cuando el trabajo ya
+  termino, pero no para las ejecuciones que nacen en el SIGTERM.**
+- La configuracion del compose estaba bien (`terminationGracePeriod: 4h`, `stop_grace_period: 4h`) y el
+  script corria en `tmux`: la causa fue el cruce con el cron, no la configuracion.
+- Ademas, `amz_billing_payments_flow` del slot de las 21:00 UTC **si se recupero**: arranco a las
+  21:16:05, justo al subir Kestra. Es decir, "los crons perdidos se saltan" no siempre se cumple.
+
+Cambios en el script a raiz de esto: `espera_fuera_de_slot` (no manda el SIGTERM a menos de 60 s de un
+slot :00/:15/:30/:45 UTC) y el paso 6 (tras subir Kestra compara el estado de las ejecuciones que
+quedaron vivas; las que siguen sin cambios tras `VERIFICAR_SEG` segundos, por defecto 180, se listan
+como huerfanas probables y el script termina con codigo 3).
+
 Lecciones: el trigger guarda su estado (`evaluatedAt`, `nextEvaluationDate`, `locked`,
 `executionId`) y lo continua al desbloquearlo, sin importar `recoverMissedSchedules`; y el bloque
 `errors` solo avisa de fallos, no de ejecuciones que nunca arrancan.
@@ -43,6 +67,15 @@ Reinicio por `.env` (sin huerfanas):
 
 Con una ejecucion huerfana: `~/kestra-ops/safe_restart_kestra.sh <EXECUTION_ID>`. Despues, si el
 script lista triggers ligados, ver "Trigger bloqueado" abajo.
+
+**Ventana de slot de cron:** tras confirmar con `SI`, el script espera (hasta ~2 min) si la hora UTC esta a
+menos de 60 s de un :00/:15/:30/:45, para no cruzar el SIGTERM con el scheduler (caso 9-dic).
+
+**Verificacion posterior (paso 6):** tras subir Kestra espera `VERIFICAR_SEG` s (default 180; `0` la
+omite) y compara el estado de las ejecuciones que quedaron vivas antes de recrear. Si alguna sigue sin
+cambios la lista como huerfana probable y termina con codigo 3. Orden para limpiarlas: Delete del
+trigger en la UI (Administracion > Triggers) y luego `safe_restart_kestra.sh <ID ...>` (cierra la
+ejecucion con Kestra detenido y, al subir, registra el trigger de nuevo).
 
 **Costo del drenado:** mientras dura, no arranca ningun flujo (guias, ETL, facturacion...). Los crons
 que caigan en ese lapso **se saltan**, no se recuperan al volver (validado el 30-nov-2026 con
@@ -73,9 +106,11 @@ variable `IGNORAR_CONTENEDORES`. Si despues de ~5 min siguen contenedores no ign
   sin bloquear su trigger; y la ejecucion que esperaba en cola detras de ella paso a `RUNNING` en ese
   mismo instante y trabajo normal. Se ven asi: una ejecucion "viva" nueva puede mostrar en la columna
   de minutos del `--dry-run` el tiempo desde que se CREO (incluye la cola), no desde que empezo.
-- **Sin validar:** el mismo comportamiento para ejecuciones cuya primera tarea nunca inicio (las que
-  nacen justo en el SIGTERM) o para flujos con varias tareas de primer nivel (como `test_drenado` con
-  su `tarea_2`). Si al subir Kestra una ejecucion lleva mucho mas de su duracion normal sin avanzar, es
+- **Refutado el 9-dic-2026:** las ejecuciones cuya primera tarea nunca inicio (las que nacen justo en
+  el SIGTERM) NO se retoman al subir Kestra: quedan `RUNNING` con el trigger bloqueado (ver "Que paso
+  el 9-dic"). El script ahora evita ese cruce y avisa si ocurre.
+- **Sin validar:** el mismo comportamiento para flujos con varias tareas de primer nivel (como
+  `test_drenado` con su `tarea_2`). Si al subir Kestra una ejecucion lleva mucho mas de su duracion normal sin avanzar, es
   huerfana: se cierra con `safe_restart_kestra.sh <ID>`.
 
 ## Configuracion requerida en el servidor
@@ -105,6 +140,8 @@ debe dar `14400` (solo cubre la parte de Docker; la de Kestra se valida con la p
   min y `coffee_etl_live` a los 15 min del SIGTERM, y `test_drenado` (`sleep 420`) completo su
   `tarea_1` en 7 min 1 s.
 - Al volver, los crons perdidos se saltan y los triggers se registran de nuevo sin repetir slots.
+  (9-dic: `amz_billing_payments_flow` del slot de las 21:00 UTC si se recupero a las 21:16, al subir
+  Kestra; no es una regla fiable.)
 
 - Contestar `no` a "Cerrarlas como KILLED?" y dejar que Kestra retome la ejecucion al subir (1-dic,
   `coffee_etl_live`, ver arriba).
