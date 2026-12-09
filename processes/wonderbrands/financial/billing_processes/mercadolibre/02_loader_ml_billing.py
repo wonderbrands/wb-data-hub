@@ -83,7 +83,7 @@ TAX_ID_MARKETPLACES     = int(os.getenv("TAX_ID_MARKETPLACES", "14"))
 ENVIO_PRODUCT_CODE      = os.getenv("ENVIO_PRODUCT_CODE", "C-ENVIO")
 ENVIO_CLAVES_SAT        = ("78102203", "78101800", "78101801", "78101802", "78102200")
 BILLING_TABLE           = os.getenv("BILLING_TABLE", "finance.mkp_billing_prod")   # pruebas: finance.mkp_billing_staging
-NOMBRE_OCUPADO_SUFIJO   = os.getenv("NOMBRE_OCUPADO_SUFIJO", "false").strip().lower() == "true"   # ver traslado
+NOMBRE_OCUPADO_SUFIJO   = os.getenv("NOMBRE_OCUPADO_SUFIJO", "true").strip().lower() == "true"   # ver traslado
 ONLY_ORDER_IDS          = [o.strip() for o in os.getenv("ONLY_ORDER_IDS", "").split(",") if o.strip()]   # vacío = todas
 ACCOUNT_IVA_NO_COBRADO  = "209.01.001"
 BATCH_LIMIT             = int(os.getenv("BATCH_LIMIT", "40"))            # Facturas por lote
@@ -442,20 +442,38 @@ def process_single_invoice(record, context):
                 # Calcular total estimado (Costo * Qty * 1.16 de IVA marketplace)
                 total_odoo += (line['product_uom_qty'] * line['price_unit']) * 1.16
 
-            # Envío pagado por el comprador (Finanzas 3-dic): si el CFDI trae el concepto de envío, la SO no trae
-            # línea de envío y el envío es exactamente lo que falta (±$1.00), se agrega una línea C-ENVIO
-            # (401.01.002) por el importe del CFDI, sin ligar a la SO. Si la SO ya trae su línea de envío, esa
-            # línea ya entró arriba con las demás y no se agrega nada.
+            # Diferencias explicadas por el CFDI de MeLi (Finanzas 3 y 9-dic). Se prueban, en este orden, las
+            # combinaciones que cuadren al peso (±$1.00) el total de la SO con el del CFDI:
+            #   - ENVÍO pagado por el comprador: el CFDI trae el concepto de envío y la SO no trae línea de envío ->
+            #     línea C-ENVIO (401.01.002) por el importe del CFDI, sin ligar a la SO.
+            #   - CUPÓN DEL VENDEDOR (coupon_amount < 0 en la fila SETTLEMENT): MeLi factura el producto neto del
+            #     cupón -> las líneas de producto se ajustan en proporción para quedar con los importes del CFDI.
+            #     El cobro se aplica con tope al saldo, así que queda aplicado el neto del cupón.
             ship_base, ship_total = xml_parsed.get('ship_base', 0.0), xml_parsed.get('ship_total', 0.0)
             so_has_ship = any('ENVIO' in str((lines_map[i].get('product_id') or [0, ''])[1]).upper()
                               for i in so_data['order_line'] if lines_map.get(i))
-            if (ship_base > 0 and not so_has_ship and context.get('envio_product_id')
-                    and abs(total_odoo + ship_total - total_xml) <= 1.0):
-                invoice_lines.append((0, 0, {'display_type': 'product', 'product_id': context['envio_product_id'],
-                                             'quantity': 1, 'price_unit': ship_base,
-                                             'tax_ids': [(6, 0, [TAX_ID_MARKETPLACES])]}))
-                total_odoo += ship_base * 1.16
-                envio_note = f"envío ${ship_total:,.2f} del CFDI (C-ENVIO)"
+            coupon = float(context.get('coupon_map', {}).get(record['mkp_order_id'], 0.0) or 0.0)   # negativo
+            can_ship = ship_base > 0 and not so_has_ship and bool(context.get('envio_product_id'))
+            if abs(total_odoo - total_xml) > 1.0:
+                for add_ship, add_coupon in ((True, False), (False, True), (True, True)):
+                    if (add_ship and not can_ship) or (add_coupon and coupon >= 0):
+                        continue
+                    if abs(total_odoo + (ship_total if add_ship else 0) + (coupon if add_coupon else 0) - total_xml) <= 1.0:
+                        notes = []
+                        if add_coupon and total_odoo > 0:
+                            factor = (total_odoo + coupon) / total_odoo
+                            for cmd in invoice_lines:
+                                cmd[2]['price_unit'] = round(cmd[2]['price_unit'] * factor, 6)
+                            total_odoo += coupon
+                            notes.append(f"cupón del vendedor ${-coupon:,.2f}")
+                        if add_ship:
+                            invoice_lines.append((0, 0, {'display_type': 'product', 'product_id': context['envio_product_id'],
+                                                         'quantity': 1, 'price_unit': ship_base,
+                                                         'tax_ids': [(6, 0, [TAX_ID_MARKETPLACES])]}))
+                            total_odoo += ship_base * 1.16
+                            notes.append(f"envío ${ship_total:,.2f} del CFDI (C-ENVIO)")
+                        envio_note = "; ".join(notes)
+                        break
 
             # Validación de tolerancia +- $1.00 peso contra el XML
             diff = abs(total_odoo - total_xml)
@@ -735,6 +753,19 @@ def process_batch_concurrently():
         ORDER BY id ASC LIMIT %s
     """, tuple(query_params))
     records = cursor_main.fetchall()
+    # Cupón del vendedor por orden (fila SETTLEMENT de la tabla financiera, negativo): regla de TOTAL_DIFF
+    coupon_map = {}
+    if records:
+        try:
+            ids = [r['mkp_order_id'] for r in records]
+            cursor_main.execute(f"""
+                SELECT order_id, SUM(coupon_amount) AS coupon FROM somos_reyes.ml_financial_transactions_master
+                WHERE transaction_type = 'SETTLEMENT' AND coupon_amount < 0
+                  AND order_id IN ({','.join(['%s'] * len(ids))}) GROUP BY order_id
+            """, tuple(ids))
+            coupon_map = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
+        except Exception as e:
+            log.warning(f"No se pudo leer el cupón del vendedor: {e}")
     # ---------------------------------------------------------------------------------------
 
     if not records:
@@ -893,6 +924,7 @@ def process_batch_concurrently():
         'payment_methods_cache': payment_methods_cache,
         'invoice_journal_id': invoice_journal_id,
         'envio_product_id': envio_product_id,
+        'coupon_map': coupon_map,
     }
 
     ready_to_post_list = []

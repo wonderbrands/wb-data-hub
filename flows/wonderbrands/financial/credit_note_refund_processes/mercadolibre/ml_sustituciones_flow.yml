@@ -1,0 +1,110 @@
+id: ml_sustituciones_flow
+namespace: wonderbrands.financial.credit_note_refund_processes.mercadolibre
+description: "Sustituciones de CFDI de MeLi (relación 04) sin esperar NC: vuelve a consultar en MeLi las facturas a Público en General con 3, 10 y 25 días; si MeLi emitió una F2 al RFC del comprador y el SAT dice que la original está cancelada, cancela la original en Odoo y carga la F2 con la venta, el costo y el cobro. Las demás van a la alerta diaria."
+# Script: sustituciones_relacion04.py (MODO=detectar). Mismo esquema de sustitución que el 06 (substitute_invoice).
+# Horario: 10:40 CDMX, fuera de las cadenas de MeLi (00/06/12/18), Amazon (02:30/15:00) y el 1a1 (04:30/19:30).
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: edades
+    type: STRING
+    defaults: "3,10,25"
+    description: "Edades (días) de las facturas a Público en General que se vuelven a consultar"
+  - id: dry_run
+    type: BOOLEAN
+    defaults: false
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db1_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  script_dir: "processes/wonderbrands/financial/credit_note_refund_processes/mercadolibre"
+
+tasks:
+  - id: working_env_sust
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: sustituciones_mercado_libre
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        timeout: PT2H
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "768MB"
+            memorySwap: "1024MB"
+        env:
+          MODO: "detectar"
+          EDADES: "{{ inputs.edades }}"
+          DRY_RUN: "{{ inputs.dry_run }}"
+          ODOO_TARGET: "prod"
+          CONFIRMAR_PROD: "SUSTITUIR"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db1_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          ML_SELLER_ID: "25523702"
+        commands:
+          - python {{ vars.script_dir }}/sustituciones_relacion04.py
+
+      - id: sustituciones_oficiales
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        timeout: PT2H
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "768MB"
+            memorySwap: "1024MB"
+        env:
+          MODO: "detectar"
+          EDADES: "{{ inputs.edades }}"
+          DRY_RUN: "{{ inputs.dry_run }}"
+          ODOO_TARGET: "prod"
+          CONFIRMAR_PROD: "SUSTITUIR"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db1_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          ML_SELLER_ID: "160190870"
+        commands:
+          - python {{ vars.script_dir }}/sustituciones_relacion04.py
+
+triggers:
+  - id: diario
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "40 10 * * *"
+    timezone: America/Mexico_City
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en las sustituciones de CFDI de MeLi (relación 04)* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`"
+      }

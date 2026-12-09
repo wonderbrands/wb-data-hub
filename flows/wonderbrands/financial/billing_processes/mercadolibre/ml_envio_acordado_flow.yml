@@ -1,0 +1,92 @@
+id: ml_envio_acordado_flow
+namespace: wonderbrands.financial.billing_processes.mercadolibre
+description: "Factura el envío acordado con el comprador (pago aparte 'Costo de envío' de Mercado Pago que MeLi no factura) a los 6 días del pago: CFDI propio a Público en General o al RFC del comprador, ref AUTOINV:<SO>:ENVIO."
+# Script: processes/.../billing_processes/mercadolibre/07_envio_acordado_ml.py (hoja de ruta de Finanzas, fila 14).
+# Control: finance.mkp_billing_prod con marketplace MERCADO_LIBRE_ENVIO. Idempotente por ref.
+# ENCENDIDO el 9-dic (VoBo de Finanzas). Desde esa fecha Contabilidad deja de facturarlos a mano. Barrido histórico 2026: corrido el 9-dic.
+# Horario: 10:20 CDMX, fuera de las cadenas de MeLi (00/06/12/18), Amazon (02:30/15:00) y el 1a1 (04:30/19:30).
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  ml_seller_id: "25523702"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db1_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+
+inputs:
+  - id: desde
+    type: STRING
+    defaults: "2026-12-09"
+    description: "Pagos de envío aprobados desde esta fecha (barrido histórico: 2026-01-01)"
+  - id: grace_days
+    type: INT
+    defaults: 6
+  - id: only_order_ids
+    type: STRING
+    defaults: ""
+  - id: dry_run
+    type: BOOLEAN
+    defaults: false
+
+tasks:
+  - id: working_env_envio
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: run_envio_acordado
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "768MB"
+        env:
+          ENTORNO: "prod"
+          CONFIRMAR_PROD: "FACTURAR_ENVIO"
+          DRY_RUN: "{{ inputs.dry_run }}"
+          DESDE: "{{ inputs.desde }}"
+          GRACE_DAYS: "{{ inputs.grace_days }}"
+          ONLY_ORDER_IDS: "{{ inputs.only_order_ids }}"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db1_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          ML_SELLER_ID: "{{ vars.ml_seller_id }}"
+        outputFiles:
+          - "processes/wonderbrands/financial/billing_processes/mercadolibre/finanzas/*.csv"
+        commands:
+          - python processes/wonderbrands/financial/billing_processes/mercadolibre/07_envio_acordado_ml.py
+
+triggers:
+  - id: diario
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "20 10 * * *"
+    timezone: America/Mexico_City
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en la facturación del envío acordado de MeLi* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`"
+      }

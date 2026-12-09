@@ -24,9 +24,11 @@ MARKETPLACE = os.getenv("MARKETPLACE", "MERCADO_LIBRE")
 DESDE = os.getenv("DESDE", "2026-10-01")                                # fecha del CFDI (periodo abierto)
 HASTA = os.getenv("HASTA", "2099-12-31")
 LIMITE = int(os.getenv("LIMITE", "0"))                                  # 0 = todas
+TODAS = os.getenv("TODAS", "false").strip().lower() == "true"         # true: también las sin envío (cupón del vendedor, etc.)
+ONLY = {o.strip() for o in os.getenv("ONLY_ORDER_IDS", "").split(",") if o.strip()}
 NS = {'cfdi': 'http://www.sat.gob.mx/cfd/4'}
 CLAVES = ("78102203", "78101800", "78101801", "78101802", "78102200")
-NOTA = "Reactivada: CFDI con envío (Finanzas 3-dic, C-ENVIO)"
+NOTA = "Reactivada: el 02 revisa envío del CFDI y cupón del vendedor (Finanzas 3 y 9-dic)"
 
 db = MySQLdb.connect(host=os.getenv("DB_HOST"), user=os.getenv("DB_USER"), passwd=os.getenv("DB_PASSWORD"),
                      db=os.getenv("DB_NAME"), charset="utf8mb4")
@@ -44,7 +46,9 @@ for row in cur.fetchall():
     fecha = (root.get("Fecha") or "")[:10]
     ship = sum(float(c.get("Importe", 0) or 0) for c in root.findall("cfdi:Conceptos/cfdi:Concepto", NS)
                if c.get("ClaveProdServ") in CLAVES or "transporte" in (c.get("Descripcion") or "").lower())
-    if ship <= 0:
+    if ONLY and str(row[1]) not in ONLY:
+        continue
+    if ship <= 0 and not TODAS:
         skipped["sin envío en el CFDI"] += 1
     elif not (DESDE <= fecha <= HASTA):
         skipped["fuera de fechas"] += 1

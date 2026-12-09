@@ -489,6 +489,23 @@ def match_units(concepts, inv_lines):
     return matched
 
 
+CFDI_INTERMEDIOS_DIR = os.getenv("CFDI_INTERMEDIOS_DIR", "")   # XML de CFDI intermedios de cadenas de sustitución (del SAT)
+
+
+def load_intermediate(uuid):
+    """XML de un CFDI intermedio (MeLi no lo expone): <uuid>.xml o cualquier .xml cuyo nombre lo contenga."""
+    if not CFDI_INTERMEDIOS_DIR or not os.path.isdir(CFDI_INTERMEDIOS_DIR):
+        return None
+    key = uuid.upper()[:8]
+    for f in os.listdir(CFDI_INTERMEDIOS_DIR):
+        if f.lower().endswith('.xml') and key in f.upper():
+            data = open(os.path.join(CFDI_INTERMEDIOS_DIR, f), 'rb').read()
+            parsed = parse_invoice_cfdi(data)
+            if parsed['uuid'].upper() == uuid.upper():
+                return parsed
+    return None
+
+
 def plan_other_invoice(rec, base, other, ctx, cfg):
     """La NC relaciona una factura que no está en Odoo, pero la SO sí tiene factura publicada.
     Reconsulta (fila 7): se decide con la factura vigente que devuelve MeLi para la orden."""
@@ -516,6 +533,14 @@ def plan_other_invoice(rec, base, other, ctx, cfg):
     if f2['uuid'] != related:
         return {**base, 'status': 'UUID_MISMATCH', 'error': f"{desc}; MeLi devuelve otra factura {f2['uuid']} (relaciones {f2['rels']})"}
     pgs = [odoo_uuids[u] for u in f2['rels'].get('04', []) if u in odoo_uuids]
+    chain = ""
+    if not pgs:   # Cadena (filas 4 y 7 de Finanzas): la vigente sustituye a un CFDI intermedio que sustituyó al de Odoo
+        for mid in f2['rels'].get('04', []):
+            inter = load_intermediate(mid)
+            hit = [odoo_uuids[u] for u in (inter['rels'].get('04', []) if inter else []) if u in odoo_uuids]
+            if len(hit) == 1:
+                pgs, chain = hit, f" (cadena: sustituye al intermedio {inter['serie']}-{inter['folio']} {mid})"
+                break
     if len(pgs) != 1:
         return {**base, 'status': 'UUID_MISMATCH', 'error': f"{desc}; la factura vigente en MeLi {f2['serie']}-{f2['folio']} no sustituye "
                                                             f"(relación 04) a la de Odoo: {f2['rels']}"}
@@ -533,7 +558,7 @@ def plan_other_invoice(rec, base, other, ctx, cfg):
         return {**plan, 'status': 'PERIOD_LOCKED', 'error': f"Sustitución: F2 del {f2['date']} / {pg['name']} del {pg['date']}; "
                                                            f"periodo cerrado (bloqueo {cfg['lock_date']})"}
     return {**plan, 'status': 'SUBSTITUTION',
-            'error': f"Sustitución (relación 04): {pg['name']} (público general, cancelada por MeLi ante el SAT) se cancela; entra "
+            'error': f"Sustitución (relación 04){chain}: {pg['name']} (público general, cancelada por MeLi ante el SAT) se cancela; entra "
                      f"{f2['serie']}-{f2['folio']} a {f2['rfc']} del {f2['date']} con su venta y costo; después se registra la NC"}
 
 
@@ -623,7 +648,7 @@ def substitute_invoice(odoo, rec, plan, cfg):
             if cogs:
                 odoo.call('account.move', 'write', [f2_id], {'line_ids': [(0, 0, v) for v in cogs]})
             draft = odoo.one('account.move', f2_id, ['amount_total'])
-            if abs(draft['amount_total'] - f2['total']) > 0.005:
+            if abs(draft['amount_total'] - f2['total']) > 0.0101:   # ±$0.01 (redondeo de Odoo); el centavo lo cierra la regla de centavos
                 odoo.call('account.move', 'unlink', [f2_id], retry=False)
                 raise RuntimeError(f"Sustitución: la F2 en borrador suma ${draft['amount_total']:,.2f} y el XML ${f2['total']:,.2f} (borrador eliminado)")
             att_id = odoo.call('ir.attachment', 'create', {'name': f"{f2['uuid']}.xml", 'datas': base64.b64encode(plan['f2_xml']).decode(),
