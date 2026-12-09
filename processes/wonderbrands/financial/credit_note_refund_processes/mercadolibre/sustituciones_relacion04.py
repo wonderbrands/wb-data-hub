@@ -100,6 +100,10 @@ def main():
         status = None
         if f1 and F1_DESDE and str(f1['date']) < F1_DESDE:
             continue
+        if not f1 and f2_uuid and odoo.read('account.move', [('move_type', '=', 'out_invoice'), ('state', '=', 'posted'),
+                                                            ('l10n_mx_edi_cfdi_uuid', '=ilike', f2_uuid)], ['id'], limit=1):
+            counts["YA_SUSTITUIDA"] = counts.get("YA_SUSTITUIDA", 0) + 1   # corrida anterior: no es excepción
+            continue
         if not f1:
             status, note = "F1_NO_PUBLICADA_EN_ODOO", "La F1 no está publicada en Odoo (ya sustituida, cancelada o nunca cargada)"
         else:
