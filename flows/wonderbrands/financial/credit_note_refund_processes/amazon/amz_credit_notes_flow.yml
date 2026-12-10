@@ -1,0 +1,123 @@
+id: amz_credit_notes_flow
+namespace: wonderbrands.financial.credit_note_refund_processes.amazon
+description: |
+  Amazon: notas de crédito de las devoluciones (04 → 06 → 07 → 08 → 11).
+  Scripts en processes/wonderbrands/financial/credit_note_refund_processes/amazon.
+
+  04 mina los reembolsos de amz_transactions; 06 los clasifica A/B/C; 07 crea
+  la NC (B2C timbrada con relación 01; Amazon Business con el CFDI de egreso de
+  Amazon, sin timbrar) y la publica SIN conciliar; 08 la concilia según lo que
+  Amazon hizo con la venta (reverso del cobro, o contra la factura sin CBMX si
+  la orden se canceló sin cobro) y deja nc_sin_conciliar_<fecha>.csv con las
+  que siguen abiertas y su motivo; 11 reclasifica los retornos de la
+  205.06.003 a la 107.06.001 y los concilia con la NC tipo B.
+
+  Arranca al terminar amz_billing_payments_flow, así 07 ve las facturas y 08
+  los cobros de esa misma corrida.
+
+  ACTIVACIÓN: el trigger está apagado (disabled: true) y dry_run vale true
+  hasta que Finanzas apruebe la corrida en seco de producción (punto 8 del
+  correo de Jero del 8-dic-2026). Se activan los dos en el mismo PR.
+
+# =====================================================================
+# EXCLUSIÓN MUTUA (incidente del 26-jul-2026: 549 dobles CFDI). 07 timbra.
+# FAIL: la ejecución nueva falla y avisa por Slack; no se encola.
+# =====================================================================
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: dry_run
+    type: BOOL
+    defaults: true
+    displayName: "Corrida en seco: 07, 08 y 11 leen y reportan sin escribir. 04 y 06 siempre actualizan las devoluciones en MySQL"
+  - id: order_ids
+    type: STRING
+    required: false
+    displayName: "Solo estas órdenes de Amazon en 07 (separadas por coma). Vacío = todas"
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  scripts: "processes/wonderbrands/financial/credit_note_refund_processes/amazon"
+
+tasks:
+  - id: working_env_amz_nc
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      # Sin retry automático: 07 timbra y 08 crea pagos. Un 502 en una
+      # escritura no dice si Odoo hizo commit; los scripts reconcilian leyendo
+      # en la corrida siguiente. Un fallo se revisa a mano.
+      - id: notas_credito
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT4H
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:                 # escribe en Odoo: mismo valor que facturación de ML
+            memory: "768MB"
+            memorySwap: "1024MB"
+        env:
+          AMZ_ENTORNO: "prod"
+          PYTHONUNBUFFERED: "1"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          KESTRA_EXECUTION_ID: "{{ execution.id }}"
+          AMZ_REFUNDS_DRY_RUN: "{{ inputs.dry_run }}"
+          AMZ_NC_ORDER_IDS: "{{ inputs.order_ids ?? '' }}"
+        # 04 y 06 solo escriben en MySQL (mkp_refunds_prod): corren siempre en
+        # firme, para que la corrida en seco de 07 vea las devoluciones del día.
+        commands:
+          - AMZ_REFUNDS_DRY_RUN=false python {{ vars.scripts }}/04_miner_amz_refunds.py
+          - AMZ_REFUNDS_DRY_RUN=false python {{ vars.scripts }}/06_classifier_amz_refunds.py
+          - python {{ vars.scripts }}/07_loader_amz_credit_notes.py
+          - python {{ vars.scripts }}/08_loader_amz_refund_payments.py
+          - python {{ vars.scripts }}/11_loader_amz_retornos.py
+        # Lote de 07 (lote_nc_* / corrida_en_seco_nc_*) y reporte de 08
+        # (nc_sin_conciliar_*): quedan en la pestaña Outputs de la ejecución.
+        outputFiles:
+          - "{{ vars.scripts }}/*.csv"
+
+triggers:
+  # Encadenado a la facturación y cobros de Amazon (02:30 y 15:00 CDMX).
+  # Termina antes de ML 06:00 / 18:00 en una corrida normal.
+  - id: despues_de_amz_billing
+    type: io.kestra.plugin.core.trigger.Flow
+    disabled: true
+    states:
+      - SUCCESS
+      - WARNING
+    dependsOn:
+      - namespace: wonderbrands.financial.billing_processes.amazon
+        flowId: amz_billing_payments_flow
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en las notas de crédito de Amazon (04-06-07-08-11)* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecución sigue activa: NO relanzar a mano._"
+      }
