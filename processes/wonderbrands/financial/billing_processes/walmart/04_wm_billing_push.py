@@ -47,8 +47,21 @@ esa ref y se adopta; nunca se reintenta.
      cancelo y no tiene factura viva -> WM_BACKLOG_CFDI_CANCELADO, no se factura
      a publico general (Finanzas, 7-dic, punto 11).
 
+VENTA ANTERIOR A WM_PUSH_DESDE (noviembre y pedidos puntuales de WM_SOLO_PEDIDOS):
+se factura con fecha del dia, sin gracia, con todos los candados (Finanzas,
+9-dic, punto 2). Antes del 9-dic se dejaba en WM_SIN_FACTURA_ANTES_ARRANQUE.
+
+FACTURA PARCIAL (fila <clave>:RESTO de 01; Finanzas, 9-dic, punto 8): las
+piezas que nadie pidio a Walmart. Solo se emite cuando todos los CFDI de
+Walmart de la orden en esa SO estan WM_LINKED (si no, espera). En la
+revalidacion las facturas de Walmart de la SO no cuentan como "otra factura", y
+Odoo factura lo que la SO tiene pendiente (las piezas de Walmart ya estan
+facturadas), que tiene que cuadrar con el total del resto. En el candado B, si
+la API de Fenix tiene mas peticiones de la orden que cuando 01 armo la fila, el
+cliente pidio otra pieza: RECLASIFICAR.
+
 Variables: WM_ENTORNO, WM_MAX_FACTURAS, WM_GRACE_DAYS, WM_FENIX_MAX_HORAS,
-WM_DIAS_CIERRE_MES, WM_PUSH_DESDE (primer dia de venta que se factura).
+WM_DIAS_CIERRE_MES, WM_PUSH_DESDE (primer dia de venta con fecha normal).
 """
 
 import os
@@ -78,14 +91,13 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, notify_sla
                         ST_SO_CANCELADA, ST_SO_OTRO_EQUIPO, ST_TOTAL_DIFF,
                         ST_RECLASIFICAR, ST_ERROR, ST_BORRADOR_AJENO, ST_SO_INCOMPLETA,
                         sku_de_producto, mismo_sku, descuento_con_iva,
-                        cfdis_cliente_cancelados, ST_WM_BACKLOG, ST_SIN_FACTURA_ANTES)
+                        cfdis_cliente_cancelados, ST_WM_BACKLOG, ST_WM_LINKED,
+                        peticiones_por_orden, normalizar_uuid, SUFIJO_RESTO)
 
 GRACE_DAYS = int(os.getenv('WM_GRACE_DAYS', '7'))
-# Primer dia de venta que 04 factura. Arranque del 7-dic-2026: noviembre ya lo
-# timbro el proceso manual (hotfix, con fecha de noviembre); el flujo barre
-# noviembre solo para importar los CFDI de Walmart (01-03). Lo de noviembre que
-# quede para publico general se lista en el control y lo decide Finanzas: con
-# fecha de diciembre ya no es su mes. Vacio = sin limite.
+# Arranque del 7-dic-2026: noviembre lo timbro el proceso manual (hotfix, con
+# fecha de noviembre). Una venta anterior a esta fecha que siga sin factura se
+# emite con fecha del dia (Finanzas, 9-dic, punto 2). Vacio = sin corte.
 PUSH_DESDE = os.getenv('WM_PUSH_DESDE', '').strip()
 FENIX_MAX_HORAS = float(os.getenv('WM_FENIX_MAX_HORAS', '48'))
 B2_DIAS = int(os.getenv('WM_B2_DIAS', '7'))   # 0 = candado B2 apagado
@@ -111,7 +123,7 @@ def fecha_y_turno(fila):
     Devuelve (le_toca, fecha_factura o None, motivo)."""
     venta = a_datetime(fila['raw']['order_date'])       # ya en hora de Mexico
     if PUSH_DESDE and venta < a_datetime(f"{PUSH_DESDE[:10]} 00:00:00"):
-        return False, None, 'ANTES_DE_WM_PUSH_DESDE'
+        return True, None, 'ANTES_DE_ARRANQUE_FECHA_DEL_DIA'
     mes_anterior = venta < inicio_de_mes()
     if mes_anterior and en_cierre_de_mes():
         fecha = (inicio_de_mes() - timedelta(days=1)).strftime('%Y-%m-%d')
@@ -180,52 +192,22 @@ def cfdi_sin_ligar_posible(db, filas):
     return posibles
 
 
-def revisar_anteriores(odoo, db, filas, stats):
-    """Ventas anteriores a WM_PUSH_DESDE (noviembre, que timbro el proceso
-    manual): 04 no las factura; solo las cierra. Con factura viva ->
-    ALREADY_ODOO_INVOICED; con CFDI de cliente cancelado -> backlog; sin
-    ninguna -> WM_SIN_FACTURA_ANTES_ARRANQUE, para que Finanzas decida (con
-    fecha de hoy ya no seria su mes). La replica descarta primero las SO ya
-    facturadas; Odoo solo se consulta para el resto. Solo lee Odoo."""
-    if not filas:
-        return
+def resto_listo(db, fila):
+    """Fila RESTO: True si todos los CFDI de Walmart de la orden (los que 01
+    anoto en uuids_walmart) ya estan replicados en Odoo (WM_LINKED). Mientras
+    no, Odoo aun no los tiene facturados y la factura del resto saldria por
+    piezas de mas."""
+    pedido = fila['mkp_order_id'].split(':', 1)[0]
+    claves = [f"{pedido}:{normalizar_uuid(u)}" for u in fila['raw'].get('uuids_walmart') or []]
+    if not claves:
+        return False
     cur = db.cursor()
-    facturadas = set()
-    nombres = sorted({f['odoo_so_name'] for f in filas if f['odoo_so_name']})
-    for chunk in lotes(nombres, 500):
-        cur.execute(f"""SELECT name FROM somos_reyes.odoo_new_sale_order_live
-                        WHERE invoice_status = 'invoiced' AND name IN ({','.join(['%s'] * len(chunk))})""",
-                    tuple(chunk))
-        facturadas.update(r[0] for r in cur.fetchall())
+    cur.execute(f"""SELECT status FROM {TBL_BILLING} WHERE marketplace = %s
+                    AND mkp_order_id IN ({','.join(['%s'] * len(claves))})""",
+                tuple([MARKETPLACE] + claves))
+    estados = [r[0] for r in cur.fetchall()]
     cur.close()
-    for f in filas:
-        so_name = f['odoo_so_name']
-        if so_name in facturadas:
-            update_fila(db, f['id'], ST_ALREADY, 'Venta anterior a WM_PUSH_DESDE: la SO ya esta facturada '
-                                                 '(replica)')
-            stats['anterior_ya_facturada'] += 1
-            continue
-        try:
-            so = buscar_so(odoo, so_name) if so_name else None
-            vivas = facturas_existentes(odoo, so_name, so) if so else []
-            canceladas = cfdis_cliente_cancelados(odoo, so_name, so) if so and not vivas else []
-        except Exception as e:
-            log.warning(f"{so_name}: no se pudo revisar ({e}); se deja para la siguiente corrida")
-            stats['anterior_error'] += 1
-            continue
-        if vivas:
-            update_fila(db, f['id'], ST_ALREADY, 'Venta anterior a WM_PUSH_DESDE con factura viva',
-                        facturas=[resumen_factura(x) for x in vivas])
-            stats['anterior_ya_facturada'] += 1
-        elif canceladas:
-            update_fila(db, f['id'], ST_WM_BACKLOG, 'CFDI del cliente cancelado sin reemplazo: backlog',
-                        facturas=[resumen_factura(x) for x in canceladas])
-            stats['anterior_backlog'] += 1
-        else:
-            update_fila(db, f['id'], ST_SIN_FACTURA_ANTES,
-                        f"Venta anterior a WM_PUSH_DESDE ({PUSH_DESDE}) sin factura"
-                        f"{'' if so else ' y sin SO en Odoo'}: decide Finanzas")
-            stats['anterior_sin_factura'] += 1
+    return len(estados) == len(claves) and all(s == ST_WM_LINKED for s in estados)
 
 
 def procesar(odoo, db, fila, fecha, catalogos, stats):
@@ -265,6 +247,11 @@ def procesar(odoo, db, fila, fecha, catalogos, stats):
         return 'error'
     propias_borrador = [f for f in vivas if f.get('ref') == ref and f['state'] == 'draft']
     otras = [f for f in vivas if f not in propias_borrador]
+    if raw.get('parcial'):
+        # Fila RESTO: las facturas de los CFDI de Walmart de esta orden no estorban.
+        uuids_wm = {normalizar_uuid(u) for u in raw.get('uuids_walmart') or []}
+        otras = [f for f in otras if normalizar_uuid(f.get('l10n_mx_edi_cfdi_uuid')) not in uuids_wm
+                 and not (f.get('ref') or '').startswith(f"{ref}:")]
     if otras and all(f['state'] == 'draft' for f in otras):
         update_fila(db, rid, ST_BORRADOR_AJENO,
                     'La SO tiene un borrador sin CFDI de otro proceso: cancelarlo',
@@ -442,18 +429,13 @@ def main():
     reset_stuck_processing(db)
     filas = fetch_pendientes(db)
     stats = Counter()
-    turno, anteriores = [], []
+    turno = []
     for f in filas:
         le_toca, fecha, motivo = fecha_y_turno(f)
         stats[f"turno_{motivo}"] += 1
         if le_toca:
             turno.append((f, fecha))
-        elif motivo == 'ANTES_DE_WM_PUSH_DESDE':
-            anteriores.append(f)
-    log.info(f"Pendientes: {len(filas)} | les toca hoy: {len(turno)} | anteriores a WM_PUSH_DESDE: "
-             f"{len(anteriores)} | tope: {MAX_FACTURAS or 'sin tope'}")
-    if anteriores:
-        revisar_anteriores(OdooModelProxy(), db, anteriores, stats)
+    log.info(f"Pendientes: {len(filas)} | les toca hoy: {len(turno)} | tope: {MAX_FACTURAS or 'sin tope'}")
     if not turno:
         for k, v in sorted(stats.items()):
             log.info(f"  {k:<32} {v:>6}")
@@ -463,13 +445,33 @@ def main():
     # Pedido partido: la clave es <pedido>:PO<orden de compra>; Fenix habla del pedido.
     def pedido_de(f):
         return f['mkp_order_id'].split(':', 1)[0]
-    con_fenix = ordenes_con_fenix(db, sorted({pedido_de(f) for f, _ in turno}))
-    for f, _ in turno:
+
+    def es_resto(f):
+        return f['mkp_order_id'].endswith(SUFIJO_RESTO)
+    normales = [(f, fecha) for f, fecha in turno if not es_resto(f)]
+    restos = [(f, fecha) for f, fecha in turno if es_resto(f)]
+    con_fenix = ordenes_con_fenix(db, sorted({pedido_de(f) for f, _ in normales})) if normales else set()
+    for f, _ in normales:
         if pedido_de(f) in con_fenix:
             update_fila(db, f['id'], ST_RECLASIFICAR,
                         'Fenix tiene fila para la orden: el cliente pidio factura a Walmart.')
             stats['reclasificadas'] += 1
-    turno = [(f, fecha) for f, fecha in turno if pedido_de(f) not in con_fenix]
+    turno = [(f, fecha) for f, fecha in normales if pedido_de(f) not in con_fenix]
+    # Fila RESTO: la orden ya tiene peticiones (las de sus CFDI de Walmart); solo
+    # estorba una peticion nueva. Y espera a que sus CFDI de Walmart esten en Odoo.
+    if restos:
+        cur = db.cursor()
+        n_pet = peticiones_por_orden(cur)
+        cur.close()
+        for f, fecha in restos:
+            if n_pet.get(pedido_de(f), 0) > int(f['raw'].get('n_peticiones') or 0):
+                update_fila(db, f['id'], ST_RECLASIFICAR,
+                            'El cliente pidio a Walmart factura de otra pieza de la orden: se reevalua.')
+                stats['reclasificadas'] += 1
+            elif not resto_listo(db, f):
+                stats['resto_espera_cfdi_walmart'] += 1
+            else:
+                turno.append((f, fecha))
 
     # --- B2. CFDI de Walmart sin ligar que podria ser de la orden ---
     posibles = cfdi_sin_ligar_posible(db, [f for f, _ in turno])
