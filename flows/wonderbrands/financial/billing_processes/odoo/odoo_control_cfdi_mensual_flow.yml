@@ -7,6 +7,8 @@ description: |
      ante el SAT con el asiento publicado. No cancela nada: Finanzas aprueba.
   2. CFDI duplicados por SO en todos los equipos (incluye genérico + nominativo
      del mismo importe: sobrevive el nominativo).
+  3. CFDI a Público en General vigentes que no se importaron a Odoo (Amazon
+     emite el genérico y 01 vincula el nominativo; Jero, 9-dic-2026).
   Solo lee Odoo. Escribe únicamente el cache del SAT (finance.cfdi_sat_estado).
   Correo a Finanzas con el Excel (una hoja por control y canal).
 
