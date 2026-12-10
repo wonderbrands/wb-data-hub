@@ -29,6 +29,26 @@ RETORNOS YA CONCILIADOS (correo de Jero, 8-dic-2026)
   de la salida y la de la factura queda abierta. Se reclasifican igual, pero la
   205.06.003 de la reclasificacion se concilia contra la de la factura.
 
+ESPERA A LA FACTURA (correo de Jero, 9-dic-2026)
+  Un retorno puede llegar antes que la factura. Si la SO no tiene factura
+  publicada (ni NC), el AUTORET no se crea: queda pendiente y cada corrida lo
+  vuelve a evaluar. Cada corrida revisa TODOS los retornos desde AMZ_RET_DESDE
+  (1-oct), no una ventana movil, asi que ninguno se saltea. Van al reporte
+  retornos_pendientes_<fecha>.csv con su motivo:
+    ESPERA_FACTURA          la SO aun esta dentro del plazo de facturacion
+    DESPACHO_SIN_FACTURAR   pasaron AMZ_RET_PLAZO_FACTURA_DIAS desde la orden y
+                            sigue sin factura
+    EN_REVISION             retornos que Finanzas revisa con Operaciones
+                            (AMZ_RET_EN_REVISION)
+    PERIODO_CERRADO         el retorno cae en un periodo cerrado
+
+CENTAVOS (correo de Jero, 9-dic-2026, punto 4)
+  Cuando la reclasificacion se concilia contra la factura, el costo del
+  retorno no siempre es el de la factura y la 205.06.003 queda con centavos.
+  El ajuste mensual (AUTOCOGS, 11_ajuste_cogs_205.py) no los toma: omite las
+  SO con devolucion y no ve estos asientos. Aqui, un residuo de hasta $1.00
+  se lleva a 501.01.001 (asiento AUTORETAJ:<retorno>) y se concilia.
+
 ORDEN EN KESTRA
   Despues de 07 y 08: cada corrida reclasifica los retornos nuevos y concilia
   las NC tipo B nuevas contra los retornos ya reclasificados.
@@ -42,12 +62,17 @@ VARIABLES
   AMZ_RET_DESDE         fecha minima del retorno (default 2026-10-01, inicio
                         del flujo de NC de Amazon)
   AMZ_RET_ORDENES       solo estas ordenes de Amazon (separadas por coma)
+  AMZ_RET_PLAZO_FACTURA_DIAS  dias desde la orden para considerar el despacho
+                        sin facturar (default 10: 5 de gracia de 01 y margen)
+  AMZ_RET_EN_REVISION   retornos que se dejan pendientes (separados por coma)
 """
 
 import os
 import sys
+import csv
 import logging
 import xmlrpc.client
+from datetime import datetime, timedelta
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s | %(levelname)s | %(message)s',
@@ -71,8 +96,17 @@ DRY_RUN = os.getenv('AMZ_REFUNDS_DRY_RUN', 'false').lower().strip() in ('1', 'tr
 DESDE = os.getenv('AMZ_RET_DESDE', '2026-10-01').strip()
 ORDENES = [o.strip() for o in os.getenv('AMZ_RET_ORDENES', '').split(',') if o.strip()]
 RET_PREFIX = 'AUTORET:'
+AJ_PREFIX = 'AUTORETAJ:'
 NC_PREFIX = 'AUTONC:'
 DIARIO_MISC = 'MISC'
+ACCOUNT_COSTO_VENTA = '501.01.001'
+TOLERANCIA_CENTAVOS = 1.00
+PLAZO_FACTURA_DIAS = int(os.getenv('AMZ_RET_PLAZO_FACTURA_DIAS', '10'))
+# WH/DEV/06917 (SO10335722): Amazon cancelo sin cobrar, pero salio el 13-oct y
+# volvio el 16-oct. Finanzas lo revisa con Operaciones (correo de Jero, 9-dic).
+EN_REVISION = {p.strip() for p in os.getenv('AMZ_RET_EN_REVISION', 'WH/DEV/06917').split(',')
+               if p.strip()}
+REPORTE = ['retorno', 'so', 'orden', 'fecha_retorno', 'importe', 'motivo', 'detalle']
 
 
 def leer(odoo, modelo, dominio, campos, **kw):
@@ -168,12 +202,58 @@ def de_la_factura(odoo, cfg, so_name, productos):
     return [] if pendientes else [l['id'] for l in lineas]
 
 
+def cerrar_centavos(odoo, cfg, ids, retorno, so, fecha):
+    """Si las lineas de 205.06.003 conciliadas juntas (reclasificacion y
+    factura) dejan un residuo de hasta $1.00, es diferencia de costo entre el
+    retorno y la factura: se lleva a 501.01.001 y se concilia (punto 4 de Jero,
+    9-dic-2026). Devuelve el residuo cerrado o 0.0."""
+    lineas = odoo.execute_kw('account.move.line', 'read', [ids],
+                             {'fields': ['amount_residual', 'reconciled']})
+    abiertas = [l for l in lineas if not l['reconciled'] and abs(a_float(l['amount_residual'])) > 0.005]
+    residuo = round(sum(a_float(l['amount_residual']) for l in abiertas), 2)
+    if not abiertas or abs(residuo) < 0.005 or abs(residuo) > TOLERANCIA_CENTAVOS:
+        return 0.0
+    if DRY_RUN:
+        return residuo
+    etiqueta = (f"Ajuste al COGS por diferencia de costo entre retorno y factura | "
+                f"{retorno} | {so['name']}")
+    # residuo > 0: la 205.06.003 quedo deudora -> se acredita contra el costo.
+    asiento = [{'account_id': cfg['205'], 'partner_id': so['partner_id'][0], 'name': etiqueta,
+                'debit': max(-residuo, 0), 'credit': max(residuo, 0)},
+               {'account_id': cfg['501'], 'partner_id': so['partner_id'][0], 'name': etiqueta,
+                'debit': max(residuo, 0), 'credit': max(-residuo, 0)}]
+    move_id = asiento_retorno(odoo, AJ_PREFIX + retorno, cfg['diario'], fecha, asiento)
+    mia = odoo.execute_kw('account.move.line', 'search', [[
+        ('move_id', '=', move_id), ('account_id', '=', cfg['205']), ('reconciled', '=', False)]])
+    if mia:
+        conciliar(odoo, [l['id'] for l in abiertas] + mia)
+    return residuo
+
+
+def facturadas(odoo, sos):
+    """Nombres de las SO con factura publicada (o NC): por invoice_ids y por
+    invoice_origin, como 07."""
+    ids = {i for s in sos.values() for i in s['invoice_ids']}
+    publicadas = set()
+    for ch in en_lotes(ids):
+        publicadas |= {m['id'] for m in odoo.execute_kw('account.move', 'read', [ch], {
+            'fields': ['move_type', 'state']}) if m['state'] == 'posted'
+            and m['move_type'] in ('out_invoice', 'out_refund')}
+    nombres = {s['name'] for s in sos.values() if publicadas & set(s['invoice_ids'])}
+    for ch in en_lotes(sorted(s['name'] for s in sos.values())):
+        nombres |= {m['invoice_origin'] for m in leer(odoo, 'account.move', [
+            ('move_type', 'in', ['out_invoice', 'out_refund']), ('state', '=', 'posted'),
+            ('invoice_origin', 'in', ch)], ['invoice_origin'])}
+    return nombres
+
+
 def run():
     validar_entorno()
     odoo = OdooModelProxy()
     compania = leer(odoo, 'res.company', [], ['fiscalyear_lock_date', 'sale_lock_date'], limit=1)[0]
     cfg = {'205': get_account_id(odoo, ACCOUNT_MERC_NO_ENVIADA),
            '107': get_account_id(odoo, ACCOUNT_DEV_TRANSITO),
+           '501': get_account_id(odoo, ACCOUNT_COSTO_VENTA),
            'equipos': get_amazon_team_ids(odoo),
            'diario': odoo.execute_kw('account.journal', 'search', [[('code', '=', DIARIO_MISC)]], {'limit': 1})[0],
            'cierre': max([str(d) for d in (compania['fiscalyear_lock_date'], compania['sale_lock_date']) if d] or [''])}
@@ -197,7 +277,8 @@ def run():
     sos, salio = {}, {}
     for ch in en_lotes({p['sale_id'][0] for p in pickings.values() if p['sale_id']}):
         sos.update({s['id']: s for s in odoo.execute_kw(
-            'sale.order', 'read', [ch], {'fields': ['name', 'partner_id', 'channel_order_reference']})})
+            'sale.order', 'read', [ch], {'fields': ['name', 'partner_id', 'channel_order_reference',
+                                                    'date_order', 'invoice_ids']})})
         salidas = {p['id']: p['sale_id'][0] for p in leer(odoo, 'stock.picking', [
             ('sale_id', 'in', ch), ('state', '=', 'done'), ('location_dest_id.usage', '=', 'customer')],
             ['sale_id'])}
@@ -214,7 +295,9 @@ def run():
         if pid:
             por_picking.setdefault(pid, []).append(l)
 
-    conteo, errores, sos_tocadas = {}, [], set()
+    con_factura = facturadas(odoo, sos)
+    hoy = datetime.now().date()
+    conteo, errores, sos_tocadas, pendientes = {}, [], set(), []
     sumar = lambda k, n=1: conteo.__setitem__(k, round(conteo.get(k, 0) + n, 2))
     for pid, plineas in por_picking.items():
         pick = pickings[pid]
@@ -239,14 +322,32 @@ def run():
         fecha = max(l['date'] for l in validas)
         importe = round(sum(a_float(l['credit']) if preconciliado else -a_float(l['amount_residual'])
                             for l in validas), 2)
+        # Sin factura de la SO no hay AUTORET: pendiente y se reintenta.
+        motivo, detalle = None, ''
+        if pick['name'] in EN_REVISION:
+            motivo, detalle = 'EN_REVISION', 'Finanzas lo revisa con Operaciones'
+        elif so['name'] not in con_factura:
+            vence = (datetime.fromisoformat(str(so['date_order'])[:19])
+                     + timedelta(days=PLAZO_FACTURA_DIAS)).date()
+            if vence < hoy:
+                motivo, detalle = ('DESPACHO_SIN_FACTURAR', f"orden del {str(so['date_order'])[:10]}; "
+                                   f"pasaron {PLAZO_FACTURA_DIAS} dias y la SO sigue sin factura")
+            else:
+                motivo, detalle = 'ESPERA_FACTURA', f"la SO aun no tiene factura (plazo al {vence})"
         periodo = 'cerrado' if cfg['cierre'] and fecha <= cfg['cierre'] else 'abierto'
+        if not motivo and periodo == 'cerrado':
+            motivo, detalle = 'PERIODO_CERRADO', f"cierre al {cfg['cierre']}; se deja para la reapertura"
+        if motivo:
+            pendientes.append({'retorno': pick['name'], 'so': so['name'],
+                               'orden': so['channel_order_reference'] or '', 'fecha_retorno': fecha,
+                               'importe': importe, 'motivo': motivo, 'detalle': detalle})
+            sumar(f"retornos pendientes: {motivo}")
+            log.info(f"PENDIENTE {motivo}: {pick['name']} {so['name']} {fecha} {importe:,.2f} ({detalle})")
+            continue
         if preconciliado:
             sumar(f"retornos ya conciliados con la salida, en periodo {periodo}")
         sumar(f"retornos en periodo {periodo}")
         sumar(f"importe en periodo {periodo}", importe)
-        if periodo == 'cerrado':
-            log.warning(f"PERIODO_CERRADO: {pick['name']} {so['name']} {fecha} {importe:,.2f}")
-            continue
         if DRY_RUN:
             log.info(f"RECLASIFICARIA {pick['name']} {so['name']} {fecha} {importe:,.2f}"
                      f"{' contra la factura' if preconciliado else ''} | "
@@ -267,6 +368,11 @@ def run():
                       if preconciliado else [l['id'] for l in validas])
             if mias and contra:
                 conciliar(odoo, mias + contra)
+                centavos = (cerrar_centavos(odoo, cfg, mias + contra, pick['name'], so, fecha)
+                            if preconciliado else 0.0)
+                if centavos:
+                    sumar(f"centavos de retornos llevados a {ACCOUNT_COSTO_VENTA}")
+                    sumar(f"importe de centavos a {ACCOUNT_COSTO_VENTA}", centavos)
             elif mias and preconciliado:
                 log.warning(f"{pick['name']}: la factura de {so['name']} no tiene "
                             f"{ACCOUNT_MERC_NO_ENVIADA} abierta; la reclasificacion queda abierta")
@@ -281,25 +387,42 @@ def run():
 
     # Reclasificaciones con la 205.06.003 abierta (retorno anterior a la
     # factura): se concilian contra la factura en cuanto esta tenga saldo.
+    # Si solo quedan centavos (ya se concilio contra la factura), van a 501.01.001.
     sueltas = leer(odoo, 'account.move.line', [
         ('account_id', '=', cfg['205']), ('debit', '>', 0), ('reconciled', '=', False),
         ('parent_state', '=', 'posted'), ('move_id.ref', '=like', RET_PREFIX + '%')],
-        ['id', 'move_id', 'product_id'])
+        ['id', 'move_id', 'product_id', 'debit', 'amount_residual', 'date'])
     refs = {m['id']: m['ref'][len(RET_PREFIX):] for m in odoo.execute_kw('account.move', 'read', [
         list({l['move_id'][0] for l in sueltas})], {'fields': ['ref']})} if sueltas else {}
-    so_de = {p['name']: p['sale_id'][1] for p in leer(odoo, 'stock.picking', [
+    so_de = {p['name']: p['sale_id'] for p in leer(odoo, 'stock.picking', [
         ('name', 'in', sorted(set(refs.values())))], ['name', 'sale_id']) if p['sale_id']}
+    so_datos = {s['id']: s for s in odoo.execute_kw('sale.order', 'read', [
+        sorted({v[0] for v in so_de.values()})], {'fields': ['name', 'partner_id']})} if so_de else {}
     for l in sueltas:
-        so_name = so_de.get(refs.get(l['move_id'][0]))
-        contra = (de_la_factura(odoo, cfg, so_name, {l['product_id'][0]} if l['product_id'] else set())
-                  if so_name else [])
-        if not contra:
+        retorno = refs.get(l['move_id'][0])
+        so = so_datos.get((so_de.get(retorno) or [None])[0])
+        fecha = l['date'] if not cfg['cierre'] or l['date'] > cfg['cierre'] else hoy.isoformat()
+        contra = (de_la_factura(odoo, cfg, so['name'], {l['product_id'][0]} if l['product_id'] else set())
+                  if so else [])
+        if contra:
+            if not DRY_RUN:
+                conciliar(odoo, [l['id']] + contra)
+            sumar(f"reclasificaciones con {ACCOUNT_MERC_NO_ENVIADA} conciliadas contra la factura")
+            log.info(f"{retorno} {so['name']}: {ACCOUNT_MERC_NO_ENVIADA} conciliada contra la factura")
+            centavos = 0.0 if DRY_RUN else cerrar_centavos(odoo, cfg, [l['id']] + contra, retorno, so, fecha)
+        elif so and abs(a_float(l['amount_residual'])) < a_float(l['debit']) - 0.005:
+            # Ya conciliada en parte contra la factura: lo que queda son centavos.
+            centavos = cerrar_centavos(odoo, cfg, [l['id']], retorno, so, fecha)
+            if not centavos:
+                sumar(f"reclasificaciones con {ACCOUNT_MERC_NO_ENVIADA} con residuo mayor a $1.00")
+        else:
             sumar(f"reclasificaciones con {ACCOUNT_MERC_NO_ENVIADA} abierta, sin saldo en la factura")
             continue
-        if not DRY_RUN:
-            conciliar(odoo, [l['id']] + contra)
-        sumar(f"reclasificaciones con {ACCOUNT_MERC_NO_ENVIADA} conciliadas contra la factura")
-        log.info(f"{refs[l['move_id'][0]]} {so_name}: {ACCOUNT_MERC_NO_ENVIADA} conciliada contra la factura")
+        if centavos:
+            sumar(f"centavos de retornos llevados a {ACCOUNT_COSTO_VENTA}")
+            sumar(f"importe de centavos a {ACCOUNT_COSTO_VENTA}", centavos)
+            log.info(f"{retorno} {so['name']}: residuo {centavos:+,.2f} de {ACCOUNT_MERC_NO_ENVIADA} "
+                     f"a {ACCOUNT_COSTO_VENTA}{' (DRY_RUN)' if DRY_RUN else ''}")
 
     # NC tipo B nuevas contra retornos ya reclasificados en corridas anteriores.
     nc_abiertas = leer(odoo, 'account.move.line', [
@@ -319,6 +442,13 @@ def run():
     log.info('')
     for clave, n in sorted(conteo.items()):
         log.info(f"  {clave:<62}{n:>14,}")
+    if pendientes:
+        salida = os.path.join(_dir, f"retornos_pendientes_{datetime.now():%Y%m%d_%H%M}.csv")
+        with open(salida, 'w', newline='', encoding='utf-8-sig') as fh:
+            writer = csv.DictWriter(fh, fieldnames=REPORTE)
+            writer.writeheader()
+            writer.writerows(sorted(pendientes, key=lambda p: (p['motivo'], p['fecha_retorno'])))
+        log.info(f"RETORNOS PENDIENTES ({len(pendientes)}): {salida}")
     if errores and ENTORNO == 'prod' and not DRY_RUN:
         notify_slack(f":warning: Retornos Amazon: {len(errores)} retorno(s) sin reclasificar "
                      f"(11_loader_amz_retornos.py).")

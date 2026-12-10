@@ -26,7 +26,11 @@ SALIDA
   CSV en esta carpeta: lote_nc_<fecha>.csv (o corrida_en_seco_nc_<fecha>.csv)
   con una fila por devolucion procesada y, al final, las del backlog con su
   causa (las que no se registran): de las ordenes del lote, o todas en la
-  corrida en seco completa.
+  corrida en seco completa. Por NC: cuentas de ingreso y costo, importe del
+  costo, impuesto e IVA, factura con su estado y UUID, relacion CFDI y, en la
+  corrida en seco, lo que haria 08 (contra la factura, reverso con settlement
+  y fecha, o espera con su motivo). Al final del log, el universo de
+  devoluciones por estado para cuadrar el CSV.
 
 ESTADOS
   PROCESSING           tomada por esta corrida
@@ -37,14 +41,20 @@ ESTADOS
                        registra igual y error_log lleva la alerta
                        ALERTA_FACTURA_MAL_REGISTRADA (barrido de facturas).
   NO_INVOICE / NO_SO   sin factura publicada o sin SO en Odoo. 06 la reevalua
+  CLASSIFIED + causa   espera y se reintenta en cada corrida:
+                       FACTURA_NO_PUBLICADA   la factura no esta publicada
+                       FACTURA_SIN_CFDI       la factura no tiene UUID (en
+                                              produccion; Business siempre)
+                       (correo de Jero, 9-dic-2026: ninguna NC contra una
+                       factura en borrador o sin CFDI)
   MANUAL_REVIEW        backlog; error_log empieza con la causa:
                        SIN_SALDO_POR_ACREDITAR      las NC previas ya cubren la factura
                        DIFERENCIA_SIN_EXPLICACION   la NC no cuadra con la factura
                                                     y las tablas no lo explican
                        CXC_INCORRECTA               la factura no esta en la 105.01.006
                                                     ni en la 105.01.001 (portal)
-                       FACTURA_GLOBAL, EGRESO_NO_VIGENTE, FACTURA_SIN_UUID
-  ERROR               fallo de Odoo. Para reintentar: regresarla a CLASSIFIED
+                       FACTURA_GLOBAL, EGRESO_NO_VIGENTE
+  ERROR              fallo de Odoo. Para reintentar: regresarla a CLASSIFIED
                        (la revalidacion por ref impide duplicar)
 
 COMO SE ARMA LA NC
@@ -310,7 +320,7 @@ def cargar_catalogos(odoo):
     cat = {'cuenta': {c: get_account_id(odoo, c) for c in
                       set(CUENTA_INGRESO.values()) | {ACCOUNT_AMAZON_CXC, ACCOUNT_DEV_TRANSITO,
                                                       ACCOUNT_MERC_NO_ENVIADA, ACCOUNT_CXC_PORTAL}},
-           'diario': {}, 'producto': {}}
+           'diario': {}, 'producto': {}, 'impuestos': {}}
     for codigo in set(DIARIO.values()) | {DIARIO_B2B}:
         j = odoo.execute_kw('account.journal', 'search',
                             [[('code', '=', codigo), ('type', '=', 'sale')]], {'limit': 1})
@@ -524,6 +534,64 @@ def armar_lineas(odoo, r, factura, cat):
     return comandos, round(total, 2)
 
 
+def factura_no_apta(factura, es_b2b):
+    """La NC solo se publica contra una factura publicada y con CFDI (correo de
+    Jero, 9-dic-2026). Business siempre trae el UUID de Amazon; la regular, en
+    produccion (en pruebas el timbrado esta apagado). Devuelve la causa o None."""
+    if factura['state'] != 'posted':
+        return (f"FACTURA_NO_PUBLICADA: {factura['name']} esta en {factura['state']}; "
+                f"la NC espera a que se publique")
+    if (es_b2b or DO_STAMPING) and not factura['l10n_mx_edi_cfdi_uuid']:
+        return (f"FACTURA_SIN_CFDI: {factura['name']} no tiene UUID; la NC espera a que se "
+                f"{'vincule el CFDI de Amazon' if es_b2b else 'timbre'}")
+    return None
+
+
+def costos_de_factura(odoo, factura):
+    """Lineas de costo (cogs) de la factura por producto: ({producto: linea
+    del puente (Haber)}, {producto: linea del gasto (Debe)})."""
+    de_factura = odoo.execute_kw('account.move.line', 'search_read', [[
+        ('move_id', '=', factura['id']), ('display_type', '=', 'cogs')]],
+        {'fields': ['product_id', 'account_id', 'debit', 'credit', 'quantity'], 'order': 'id asc'})
+    puente, gasto = {}, {}
+    for l in de_factura:
+        if not l['product_id'] or not l['quantity']:
+            continue
+        destino = puente if l['credit'] > 0 else gasto
+        destino.setdefault(l['product_id'][0], l)
+    return puente, gasto
+
+
+def desglose(odoo, r, factura, comandos, total, cat):
+    """Columnas para Finanzas (correo de Jero, 9-dic-2026), calculadas de las
+    lineas armadas: cuenta de ingreso, impuesto, base e IVA, y la cuenta y el
+    importe del costo que lineas_de_costo copiara de la factura."""
+    tipo = r['refund_type']
+    base = round(sum(v['quantity'] * v['price_unit'] * (1 - (v.get('discount') or 0) / 100.0)
+                     for _, _, v in comandos), 2)
+    ids = tuple(sorted({t for _, _, v in comandos for t in v['tax_ids'][0][2]}))
+    if ids not in cat['impuestos']:
+        cat['impuestos'][ids] = ', '.join(t['name'] for t in odoo.execute_kw(
+            'account.tax', 'read', [list(ids)], {'fields': ['name']}))
+    fila = {'cuenta_ingreso': CUENTA_INGRESO[tipo], 'impuesto': cat['impuestos'][ids],
+            'base': base, 'iva': round(total - base, 2)}
+    if tipo == 'C' or r['solo_envio']:
+        fila.update({'cuenta_costo': 'sin costo', 'costo_importe': 0.0})
+        return fila
+    puente, gasto = costos_de_factura(odoo, factura)
+    importe, cuentas = 0.0, set()
+    for _, _, v in comandos:
+        p = v['product_id']
+        if p in puente and p in gasto:
+            importe += round(a_float(puente[p]['credit']) / a_float(puente[p]['quantity'])
+                             * a_float(v['quantity']), 2)
+            cuentas.add(ACCOUNT_DEV_TRANSITO if tipo == 'B'
+                        else puente[p]['account_id'][1].split(' ')[0])
+    fila.update({'cuenta_costo': ', '.join(sorted(cuentas)) or 'sin costo en la factura',
+                 'costo_importe': round(importe, 2)})
+    return fila
+
+
 # =============================================================================
 # ODOO: ESCRITURAS
 # =============================================================================
@@ -536,15 +604,7 @@ def lineas_de_costo(odoo, nc_id, factura, r, cat):
     comandos (0, 0, vals) para line_ids."""
     if r['refund_type'] == 'C' or r['solo_envio']:
         return []
-    de_factura = odoo.execute_kw('account.move.line', 'search_read', [[
-        ('move_id', '=', factura['id']), ('display_type', '=', 'cogs')]],
-        {'fields': ['product_id', 'account_id', 'debit', 'credit', 'quantity'], 'order': 'id asc'})
-    puente, gasto = {}, {}
-    for l in de_factura:
-        if not l['product_id'] or not l['quantity']:
-            continue
-        destino = puente if l['credit'] > 0 else gasto
-        destino.setdefault(l['product_id'][0], l)
+    puente, gasto = costos_de_factura(odoo, factura)
     nc_lineas = odoo.execute_kw('account.move.line', 'search_read', [[
         ('move_id', '=', nc_id), ('display_type', '=', 'product')]],
         {'fields': ['product_id', 'quantity', 'name']})
@@ -737,11 +797,17 @@ def procesar(odoo, db_conn, r, cat, resultados):
                 f"{'/envio' if r['solo_envio'] else ''}]")
     fila = {'order_id': r['mkp_order_id'], 'refund_id': r['mp_refund_id'],
             'tipo': r['refund_type'], 'canal': r['canal'], 'solo_envio': int(r['solo_envio']),
-            'so': r['odoo_so_name'], 'so_estado': '', 'factura': '', 'factura_total': '',
+            'so': r['odoo_so_name'], 'so_estado': '', 'factura': '', 'factura_estado': '',
+            'factura_uuid': '', 'factura_total': '', 'factura_debe': '',
             'factura_cobrada': '', 'reembolso_amazon': r['total'], 'producto': r['producto'],
             'envio': r['envio'], 'nc': '', 'nc_total': '', 'diferencia': '', 'fecha': '',
+            'cuenta_ingreso': '', 'impuesto': '', 'base': '', 'iva': '',
+            'cuenta_costo': '', 'costo_importe': '', 'relacion_cfdi': '',
             'uuid': '', 'timbre': '', 'costo': '', 'so_ligada': '', 'ajuste_iva': '',
-            'estado': '', 'causa': '', 'liga': ''}
+            'estado': '', 'causa': '',
+            'settlement_reembolso': (r['raw'].get('liberacion') or {}).get('settlement_id') or '',
+            'conciliacion_08': '', 'reverso_settlement': '', 'reverso_fecha': '', 'motivo_08': '',
+            'liga': ''}
     resultados.append(fila)
     if r['refund_type'] == 'B' and not r['solo_envio'] and not cat['posicion_b']:
         fila['estado'] = 'CLASSIFIED'
@@ -773,7 +839,16 @@ def procesar(odoo, db_conn, r, cat, resultados):
         log.warning(f"{etiqueta}: {alerta}")
     cobrada = a_float(factura['amount_residual']) < a_float(factura['amount_total']) - 0.01
     fila.update({'factura': factura['name'], 'factura_total': a_float(factura['amount_total']),
-                 'factura_cobrada': 'si' if cobrada else 'no'})
+                 'factura_cobrada': 'si' if cobrada else 'no',
+                 'factura_debe': a_float(factura['amount_residual']),
+                 'factura_estado': factura['state'],
+                 'factura_uuid': factura['l10n_mx_edi_cfdi_uuid'] or ''})
+
+    # Ninguna NC contra una factura en borrador o sin CFDI (correo de Jero,
+    # 9-dic-2026): espera en CLASSIFIED y se reintenta en la corrida siguiente.
+    problema_factura = factura_no_apta(factura, es_b2b)
+    if problema_factura:
+        return cerrar('CLASSIFIED', problema_factura, factura=factura)
 
     egreso = None
     if es_b2b:
@@ -783,13 +858,11 @@ def procesar(odoo, db_conn, r, cat, resultados):
         if not egreso or egreso['cancellation_date'] or egreso['status'] != 'AUTHORIZED':
             return cerrar('MANUAL_REVIEW', f"EGRESO_NO_VIGENTE: CFDI {r['egreso_uuid']} "
                                            f"cancelado o inexistente en amz_b2b_invoices")
-    elif DO_STAMPING and not factura['l10n_mx_edi_cfdi_uuid']:
-        return cerrar('MANUAL_REVIEW', f"FACTURA_SIN_UUID: {factura['name']} no esta timbrada; "
-                                       f"la NC no tendria CFDI que relacionar")
 
     comandos, estimado = armar_lineas(odoo, r, factura, cat)
     if comandos is None:
         return cerrar('MANUAL_REVIEW', estimado, factura=factura)
+    fila.update(desglose(odoo, r, factura, comandos, estimado, cat))
 
     # La NC va en la misma CxC que su factura, para conciliarse con ella o con
     # su reverso: la de Amazon o, en las facturas del portal anteriores al
@@ -830,13 +903,21 @@ def procesar(odoo, db_conn, r, cat, resultados):
         vals['l10n_mx_edi_payment_method_id'] = factura['l10n_mx_edi_payment_method_id'][0]
     if factura['l10n_mx_edi_cfdi_uuid']:
         vals['l10n_mx_edi_cfdi_origin'] = f"{relacion}|{factura['l10n_mx_edi_cfdi_uuid']}"
-    fila.update({'nc_total': estimado, 'diferencia': round(estimado - r['total'], 2), 'fecha': fecha})
+    fila.update({'nc_total': estimado, 'diferencia': round(estimado - r['total'], 2), 'fecha': fecha,
+                 'relacion_cfdi': vals.get('l10n_mx_edi_cfdi_origin', ''),
+                 'uuid': egreso['uuid'] if es_b2b else ''})
 
     # --- REVALIDACION FAIL-CLOSED: si esta lectura falla, no se crea ---
+    # La NC previa por su ref y la factura: publicada y con CFDI al momento.
     try:
         previas = buscar_nc_previa(odoo, r['ref'], egreso['uuid'] if es_b2b else None)
+        vigente = odoo.execute_kw('account.move', 'read', [[factura['id']]],
+                                  {'fields': ['name', 'state', 'l10n_mx_edi_cfdi_uuid']})
     except Exception as e:
         return cerrar('CLASSIFIED', f"no se pudo revalidar en Odoo, no se crea: {e}")
+    problema_factura = factura_no_apta(vigente[0], es_b2b) if vigente else 'FACTURA_NO_PUBLICADA: ya no existe'
+    if problema_factura and not previas:
+        return cerrar('CLASSIFIED', problema_factura, factura=factura)
     if previas and previas[0]['state'] != 'posted':
         return cerrar('ERROR', f"NC_EN_BORRADOR: {previas[0]['name'] or previas[0]['id']} ya "
                                f"existe para {r['ref']}; publicarla o borrarla a mano",
@@ -950,6 +1031,63 @@ def procesar(odoo, db_conn, r, cat, resultados):
 
 
 # =============================================================================
+# CORRIDA EN SECO: LO QUE HARIA 08
+# =============================================================================
+
+def proyectar_08(db_conn, resultados):
+    """Corrida en seco: lo que 08 haria hoy con cada NC (correo de Jero,
+    9-dic-2026), con su misma regla (decidir) y los mismos datos de la venta:
+    contra la factura sin CBMX, reverso en AMAZON SETTLEMENT con el settlement
+    del reembolso y la fecha de la NC, o espera con su motivo. Varias NC de una
+    factura se aplican en orden contra lo que esta debe."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'm08', os.path.join(_dir, '08_loader_amz_refund_payments.py'))
+    m08 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m08)
+    filas = [x for x in resultados if x['estado'] in ('CREARIA', 'ADOPTARIA')]
+    if not filas:
+        return {}
+    ventas = m08.ventas_en_amazon(db_conn, {x['order_id'] for x in filas})
+    debe_de, conteo = {}, {}
+    for x in filas:
+        debe = debe_de.setdefault(x['factura'], a_float(x['factura_debe']))
+        accion = m08.decidir(None, ventas[x['order_id']], debe)
+        if accion[0] == 'ESPERAR':
+            x.update({'conciliacion_08': 'ESPERA: la NC queda abierta',
+                      'motivo_08': f"{accion[1]}: {accion[2]}"})
+            conteo[accion[1]] = conteo.get(accion[1], 0) + 1
+            continue
+        resto, partes = a_float(x['nc_total']), []
+        if accion[0] == 'APLICAR' and debe > 0.005:
+            aplicado = round(min(debe, resto), 2)
+            debe_de[x['factura']] = round(debe - aplicado, 2)
+            partes.append(f"contra la factura {aplicado:,.2f} sin CBMX")
+            resto = round(resto - aplicado, 2)
+        clave = 'CONTRA LA FACTURA'
+        if resto > 0.005:
+            if not x['settlement_reembolso']:
+                x.update({'conciliacion_08': ' + '.join(partes + ['ESPERA: el resto queda abierto']),
+                          'motivo_08': 'ESPERA_SETTLEMENT: Amazon aun retiene el reembolso'})
+                conteo['ESPERA_SETTLEMENT'] = conteo.get('ESPERA_SETTLEMENT', 0) + 1
+                continue
+            partes.append(f"reverso {resto:,.2f} en AMAZON SETTLEMENT")
+            x.update({'reverso_settlement': x['settlement_reembolso'], 'reverso_fecha': x['fecha']})
+            clave = 'REVERSO' if len(partes) == 1 else 'FACTURA + REVERSO'
+        x.update({'conciliacion_08': ' + '.join(partes), 'motivo_08': accion[1]})
+        conteo[clave] = conteo.get(clave, 0) + 1
+    return conteo
+
+
+def universo(db_conn):
+    """Todas las devoluciones de la tabla por estado, para cuadrar el CSV."""
+    return leer(db_conn, f"""
+        SELECT status, COUNT(*) AS n, COALESCE(SUM(refund_amount), 0) AS importe
+        FROM {TBL_REFUNDS} WHERE marketplace = %s GROUP BY status ORDER BY status""",
+                (MARKETPLACE,))
+
+
+# =============================================================================
 # CORRIDA
 # =============================================================================
 
@@ -986,6 +1124,8 @@ def run():
         acc[0] += 1
         acc[1] += r['total']
     backlog = fetch_backlog(db_conn, {x['refund_id'] for x in resultados})
+    proyeccion = proyectar_08(db_conn, resultados) if DRY_RUN and resultados else {}
+    total_tabla = universo(db_conn)
     db_conn.close()
     if not resultados and not backlog:
         return
@@ -1013,8 +1153,21 @@ def run():
         log.info('BACKLOG (no se registra) en el CSV:')
         for (estado, causa), (n, importe) in sorted(causas.items()):
             log.info(f"  {estado:<26}{causa[:40]:<42}{n:>5}{importe:>14,.2f}")
+    if proyeccion:
+        log.info('')
+        log.info('LO QUE HARIA 08 HOY con las NC de la corrida en seco:')
+        for clave, n in sorted(proyeccion.items()):
+            log.info(f"  {clave:<40}{n:>6}")
+    if total_tabla:
+        log.info('')
+        log.info(f"UNIVERSO en {TBL_REFUNDS} (cuadre: el CSV trae las {len(resultados)} procesadas "
+                 f"y las {len(backlog)} del backlog; lo demas ya tiene NC o no aplica):")
+        for t in total_tabla:
+            log.info(f"  {t['status']:<26}{t['n']:>6}{a_float(t['importe']):>16,.2f}")
+        log.info(f"  {'TOTAL':<26}{sum(t['n'] for t in total_tabla):>6}"
+                 f"{sum(a_float(t['importe']) for t in total_tabla):>16,.2f}")
 
-    nombre = 'corrida_en_seco_nc' if DRY_RUN else 'lote_nc'
+    nombre ='corrida_en_seco_nc' if DRY_RUN else 'lote_nc'
     salida = os.path.join(_dir, f"{nombre}_{datetime.now():%Y%m%d_%H%M}.csv")
     columnas = list(resultados[0].keys()) if resultados else list(backlog[0].keys())
     with open(salida, 'w', newline='', encoding='utf-8-sig') as fh:
