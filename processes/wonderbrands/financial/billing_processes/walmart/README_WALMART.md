@@ -2,7 +2,7 @@
 
 **En producción desde el 7-dic-2026** (PR #63): `processes/wonderbrands/financial/billing_processes/walmart/` y `wm_billing_flow` en `flows/`, diario a las 10:30 CDMX.
 - **Pull:** los CFDI de Walmart se importan desde noviembre.
-- **Push a público general:** solo ventas desde el 1-dic (`WM_PUSH_DESDE`). Las primeras 5 se timbraron el 8-dic.
+- **Push a público general:** ventas desde el 1-dic (`WM_PUSH_DESDE`) tras 7 días de gracia; una venta anterior sin factura sale con fecha del día (desde el 9-dic). Las primeras 5 se timbraron el 8-dic.
 
 Análisis y decisiones pendientes: [ANALISIS_FACTURACION_WALMART.md](ANALISIS_FACTURACION_WALMART.md).
 
@@ -19,7 +19,7 @@ Análisis y decisiones pendientes: [ANALISIS_FACTURACION_WALMART.md](ANALISIS_FA
 
 Solo las ventas autofacturadas en Walmart (~8 %) necesitan el XML del SAT. El resto, que es la mayoría, las timbra 04 en Odoo.
 
-Por línea: las piezas con CFDI vigente de Walmart igualan las vendidas → **la timbró Walmart**. La línea tiene una petición `RECIBIDO` pero falta ligar su CFDI → **espera** (`PENDING_WM_UUID`). Petición con error, nueva o bloqueada → **revisar**. Nadie dice nada → **la timbramos nosotros**.
+Por línea: las piezas con CFDI vigente de Walmart igualan las vendidas → **la timbró Walmart**. Walmart timbró solo las piezas que el cliente pidió y no queda petición en camino → **parcial**: sus CFDI se importan y **el resto lo timbramos nosotros** (fila `:RESTO`). La línea tiene una petición `RECIBIDO` pero falta ligar su CFDI → **espera** (`PENDING_WM_UUID`). Petición con error, nueva o bloqueada → **revisar**. Nadie dice nada → **la timbramos nosotros**. Solo cuentan las líneas nuestras: `seller_id` en `WM_SELLER_IDS` o vendedor en `WM_VENDEDORES`.
 
 **Por qué el crawler sigue siendo opcional y no se eliminó.** La API de Fénix no devuelve el UUID (ver "Fuentes de Walmart" abajo), y el XML timbrado casi nunca trae el pedido (3 de 232 en el `Folio`). Sin el crawler, `ligar_cfdis` liga un XML con su petición de tres formas, todas exigiendo precio × piezas = total, mismo UPC y una sola respuesta posible:
 
@@ -45,7 +45,7 @@ Con los 232 CFDI de octubre: **203 ligados (87 %), los 203 iguales al crawler, 0
 | `04_wm_billing_push.py` | Factura a público general por SO y la timbra (solo en prod) | Odoo + MySQL |
 | `05_wm_control.py` | Conteos, alertas, CFDI de Walmart sin ligar, cruce contra el CSV de Finanzas | CSV + Slack |
 
-Uso único, solo en `test/`: `06_traslado_walm.py` (traslado de un mes al diario WALM, ver abajo) y `kestra/diag_fenix_403.yml` (diagnóstico de los secrets de Fénix: se pega en la UI de Kestra y se borra).
+Uso único, solo en `test/`: `06_traslado_walm.py` (traslado de un mes al diario WALM, ver abajo) y `07_cancelar_dobles_pg.py` (cancela ante el SAT con motivo 02 las facturas a público general de los `DOBLE_CFDI` que Finanzas autoriza; ver § 9-dic). `kestra/diag_fenix_403.yml` (diagnóstico de los secrets de Fénix: se pega en la UI de Kestra y se borra de ahí; el 9-dic ya se borró).
 
 Kestra (`flows/wonderbrands/financial/billing_processes/walmart/`, producción; `WM_ENTORNO=prod`, `concurrency: limit 1`): `wm_billing_flow` (00→00b→01→02→01→03→04→05, diario 10:30 CDMX; input `max_facturas` para topar 03 y 04) y `wm_carga_xml_flow` (02 con el ZIP, manual, solo de respaldo).
 
@@ -109,6 +109,7 @@ Los tres secrets tienen que existir antes de activar el flujo: `secret()` falla 
 
 - `mkp_order_id = <customer_order_id>`: una fila por orden que factura WB o que está en espera.
 - `mkp_order_id = <customer_order_id>:<UUID>`: una fila por CFDI (pieza) de Walmart, con `cfdi_uuid` y `xml_data` (base64).
+- `mkp_order_id = <customer_order_id>:RESTO` (desde el 9-dic): **factura parcial**. El cliente pidió a Walmart factura de solo algunas piezas: esas van en filas `<pedido>:<UUID>` y las piezas que nadie pidió van en esta fila (`raw_json.parcial`, importes prorrateados por pieza). 04 la emite a público general cuando todos los CFDI de Walmart de la orden están `WM_LINKED`.
 
 | Estado | Significa | Lo toma |
 |---|---|---|
@@ -119,7 +120,8 @@ Los tres secrets tienen que existir antes de activar el flujo: `secret()` falla 
 | `WB_INVOICED` / `WM_LINKED` / `ALREADY_ODOO_INVOICED` | Cerrada | — |
 | `NO_SO`, `SO_DUPLICADA`, `SO_OTRO_EQUIPO`, `SO_CANCELADA` | Problema con la SO | 01 la reevalúa |
 | `ORDEN_MIXTA`, `WM_CFDI_REVISAR`, `WM_CFDI_EXCEDENTE` | Fénix no deja decidir quién factura | 01 la reevalúa |
-| `DOBLE_CFDI` | CFDI de Walmart y otra factura viva en la SO | Finanzas cancela la nuestra |
+| `DOBLE_CFDI` | CFDI de Walmart y otra factura viva en la SO | Finanzas cancela la nuestra (motivo 02); **03 la revisa en cada corrida, de cualquier fecha**, e importa el CFDI de Walmart en cuanto la otra factura queda cancelada |
+| `WM_SIN_FACTURA_ANTES_ARRANQUE` | Histórico (7 al 9-dic): venta de noviembre sin factura. Ya no se produce: desde el 9-dic 04 factura esas ventas con fecha del día | — |
 | `RECLASIFICAR` | Apareció Fénix justo antes de timbrar | 01 la reevalúa |
 | `BORRADOR_AJENO` | La SO tiene un borrador sin CFDI de otro proceso | Finanzas lo cancela; 01 la reevalúa |
 | `FACTURA_MANUAL_SERIE` | Bici eléctrica sin CFDI de Walmart: se factura a mano con número de serie | CS / Finanzas |
@@ -467,7 +469,7 @@ Emparejar por fecha en lugar de folio cruzaba 8 de 24. Un CFDI en la orden equiv
 
 03 también creó 6 CFDI de noviembre de esos pedidos y adoptó 29 facturas ya trasladadas. Cierre de octubre: **199 de 257 CFDI en WALM y correctos**. 28 de ellos están en SO con una factura a público general de agosto o septiembre ya revertida con NC (`payment_state = reversed`): no son dobles.
 
-**Ojo con los `DOBLE_CFDI` fuera de la ventana.** 01 solo refresca los pedidos de su ventana (día 1 del mes anterior). Los dobles de octubre, y los de noviembre a partir de enero, no se reimportan solos cuando Finanzas cancela la factura a público general: hay que correr `01` con `WM_SOLO_PEDIDOS` y luego `03`.
+**`DOBLE_CFDI` fuera de la ventana** (resuelto el 9-dic): 03 revisa todos los `DOBLE_CFDI` con XML en cada corrida, de cualquier fecha, e importa el CFDI de Walmart en cuanto la otra factura queda cancelada. Ya no hace falta `01` con `WM_SOLO_PEDIDOS`.
 
 Listas (carpeta `finanzas/`, ignorada por git): `WM_traslado_octubre_PROD_2026-12-08.csv` (las 113), `WM_traslado_octubre_pendientes_2026-12-08.csv` (las 6 no tocadas), `WM_dobles_cfdi_octubre_PROD_2026-12-08.csv` (33, con la factura a cancelar), `WM_octubre_sin_factura_2026-12-08.csv` (las 51 sin factura).
 
@@ -503,6 +505,27 @@ No era la IP de salida (34.230.188.172).
 - Quedan **282 ventas de diciembre en `PENDING_WB_INVOICE`** ($713,806.70). Salen en las corridas de las 10:30 conforme cumplen los 7 días de gracia, con fecha del día.
 
 **Si vuelve a aparecer el 403:** correr el diagnóstico antes de culpar a la IP o a Data.
+
+## Respuesta de Finanzas (9-dic-2026): cierre de la hoja de ruta
+
+| # | Finanzas | Qué se hizo |
+|---|---|---|
+| 1 | NC MeLi sin base de efectivo a prod; mismo criterio en NC Amazon y WMNC | Ya en producción desde el 7-dic (PR #64). WMNC no existe todavía |
+| 2 | Cancelar con motivo 02 los 76 dobles de noviembre ($181,050.11) y los 27 de octubre ($78,715.05) e importar el CFDI de Walmart | `07_cancelar_dobles_pg.py` (uso único, `test/`): **102 canceladas ante el SAT** ($258,166.16, cuadra al centavo con las listas). INV/2026/147410 (sept, $1,599.00) queda por el candado del 30-sep. 03 ahora revisa los `DOBLE_CFDI` de cualquier fecha: **143 CFDI importados** en la misma noche |
+| 3 | Facturar a PG con fecha del día las 103 SO de noviembre sin factura ($249,591.28) | 04: una venta anterior a `WM_PUSH_DESDE` se factura con fecha del día, sin gracia y con todos los candados (antes se cerraba en `WM_SIN_FACTURA_ANTES_ARRANQUE`). Las 103 se reabrieron a `PENDING_WB_INVOICE`. Resultado: **98 facturadas y timbradas** con fecha 9-dic ($234,715.28) y **5 en `RECLASIFICAR`** ($14,876.00): Fénix ya tiene petición del cliente, 01 las reevalúa. Cuadra al centavo |
+| 4 | Día 1: facturar diciembre con fecha 31-dic sin esperar los 7 días | Ya estaba (`WM_DIAS_CIERRE_MES=2`) |
+| 5 | Traslado WALM ene–sep con reapertura | `06_traslado_walm.py --mes AAAA-MM` en cuanto se reabra. Sin desarrollo |
+| 6 | Barrido 2026 | Después de la auditoría. SO10344034: el CFDI de Walmart que tenía (AA32C3CE) el SAT lo da "Cancelado (Plazo vencido)" → `WM_CFDI_NO_VIGENTE`; entra en el barrido |
+| 7 | 66 SO de pedidos cancelados | Will / Demian |
+| 8 | Ligar CFDI sueltos de pedidos con piezas iguales | (a) **Factura parcial** (01 clase `PARCIAL`, fila `<pedido>:RESTO`, ver "Tabla de control"). Con los 4 pedidos del caso (SO10328100, SO10328347, SO10328346, SO10437090) resultó que FTM trae más piezas que la SO: **la SO solo tiene las piezas que Walmart timbró** (5 de 9, 2 de 3). Sus CFDI quedaron importados (SO10328100 y SO10437090 completas; SO10328347 y SO10328346 cuando se cancele su factura PG de octubre) y el RESTO cerró en `ALREADY_ODOO_INVOICED` sin facturar de más. El mecanismo queda para el parcial real. (b) **Partición por receptor** en `_grupos_cerrados` (`_partir_por_receptor`): si un grupo de CFDI de un mismo producto tiene varios clientes, se liga solo si hay **una** combinación perfecta CFDI↔petición. 00b ligó 3 más; quedan 31 sin ligar (sin combinación única) para el barrido. El pedido de julio 600000115602688 (SO10208434) sigue en `PENDING_WM_UUID`: barrido |
+| 9 | Cancelación automática o NC en el control de duplicados | Después de la auditoría. Mientras tanto la importación tras cancelar ya es automática (punto 2) |
+| 9 (7-dic) | Líneas de otro vendedor: filtrar por seller_id 10001041851 | `es_linea_propia()`: seller_id en `WM_SELLER_IDS` **o** nombre en `WM_VENDEDORES`. Solo con el seller_id se perdían las líneas WFS (SOMOS-REYES trae el id del CEDIS: DC_5975, DC_8711…) |
+
+**Corrida en producción del 9-dic (19:20–20:10, código nuevo desde local):** 07 (3 pasadas: la 1.ª dejó 13 con error 708 del PAC y 37 en `cancel_requested`; la 2.ª y 3.ª los cerraron) → 00b → reabrir 103 → 01 → 01 (`WM_SOLO_PEDIDOS`: 3 parciales de octubre y SO10344034) → 02 → 01 → 03 (143 creadas, 0 errores, 0 `TOTAL_DIFF`, 7 sin respuesta del SAT, 2 no vigentes) → 04 (132 facturas timbradas, 0 errores: 98 de noviembre y 34 de diciembre ya fuera de gracia; 2 RESTO a `ALREADY_ODOO_INVOICED`, 2 RESTO esperan; quedan 329 ventas de diciembre en gracia).
+
+**Dobles que quedan** (8 facturas, $23,218.65, ninguna en las listas de Finanzas): INV/2026/303342 (SO10209654), 300978 (SO10415224), 299479 (SO10432271), 298624 (SO10450985), 298702 (SO10448433), 298686 (SO10449030), y las de octubre 181103 (SO10328347) y 181104 (SO10328346), que cubren las mismas piezas que timbró Walmart. Se cancelan con `07 --aplicar` cuando Finanzas autorice (las filas RESTO de esas dos SO esperan y cerrarán en `ALREADY_ODOO_INVOICED`).
+
+**Verificación independiente (Odoo, no la tabla de control):** las 102 están `cancel` en Odoo y en el SAT ($258,166.16). De las 103 SO, 97 ya tienen su CFDI de Walmart vivo en WALM, 1 tiene la de septiembre, 4 esperan respuesta del SAT (`PENDING_WM_LINK`, las toma 03 en la siguiente corrida) y **SO10450608** quedó sin factura viva: su CFDI de Walmart está cancelado en el SAT (`WM_CFDI_NO_VIGENTE`). Se le preguntó a Finanzas si Walmart la refactura o va a PG.
 
 ## Cobros (fuera de esta fase; se hacen en otra sesión)
 
@@ -557,21 +580,18 @@ Este flujo **solo factura**. Walmart no tiene cobros automáticos (CLAUDE.md §7
   - Las escrituras con `OdooWriteUncertain` se confirman leyendo.
 - No se aplica cobro a una orden en `DOBLE_CFDI`, porque una de sus facturas se va a cancelar (CLAUDE.md §8).
 
-## Pendientes vigentes (8-dic-2026)
+## Pendientes vigentes (9-dic-2026)
+
+La facturación queda cerrada de lado de Data. Todo lo que sigue depende de otros:
 
 **Finanzas:**
-- **Dobles de octubre.** Cancelar la factura a público general de los 33 `DOBLE_CFDI` (27 SO, $78,715.05) y avisar. Después se importan a mano (abajo).
-- **Dobles de noviembre.** Los 112 que se cancelen en diciembre los importa el flujo solo. Los que se cancelen después del 31-dic, a mano.
-- **INV/2026/171520:** cancelarla en Odoo. Su CFDI (FI-4187) está cancelado en el SAT.
-- **Las 4 de octubre con descuento** (total de Odoo $500 a $600 mayor que el CFDI): ¿se dejan con el total del CFDI, como en noviembre?
-- **Revisar las 5 primeras facturas de diciembre** (ver arriba).
+- **Autorizar los 8 dobles nuevos** ($23,218.65, ver § 9-dic). Con la autorización: `07_cancelar_dobles_pg.py --aplicar --autorizadas <lista>`; el resto lo hace el flujo.
+- **Reabrir septiembre** (INV/2026/147410) y **ene–sep** para el traslado a WALM (`06 --mes`).
+- **Barrido 2026 y cancelación automática de dobles:** después de su auditoría. Entran: Excel del 29-nov (INV/2026/123079, producto cruzado de SO10209935, SO10339388 e INV/2026/171511), las 6 líneas de producto distinto, SO10344034 (`WM_CFDI_NO_VIGENTE`), los `PENDING_WM_UUID` de varias piezas iguales (incluye el pedido de julio de SO10208434), los 31 CFDI sin ligar de noviembre y las facturas de pedidos cancelados.
 
-**Desarrollo:**
-- **Importar los dobles fuera de la ventana de 01** cuando Finanzas cancele la factura a público general: `01` con `WM_SOLO_PEDIDOS`, luego `03`. Aplica a los de octubre y a los de noviembre desde enero. Pendiente de decidir si 01 los reevalúa sin límite de ventana.
-- **14 CFDI de octubre en `PENDING_WM_UUID`**: 4 pedidos con varias piezas iguales ($11,826) que no se pudieron ligar a su línea.
-- **Barrido del Excel del 29-nov:** INV/2026/123079 y el producto cruzado de SO10209935, SO10339388 e INV/2026/171511.
-- **Traslado a WALM del 31-jul al 30-sep:** octubre ya se hizo con `06`. Agosto y septiembre están tras el candado del 30-sep (`PERIODO_CERRADO`), así que decide Finanzas.
-- **Cobros y NC de Walmart:** ver "Cobros".
+**Will / Demian:** cancelar las 66 SO de pedidos cancelados.
+
+**Desarrollo (fuera de esta fase):** cobros y NC de Walmart, ver "Cobros".
 
 **Data:**
 - Cargar FTM y `wm_order_line` todos los días antes de las 10:30, con aviso si una carga falla.
