@@ -24,6 +24,16 @@ Que hace con cada orden (--orden, repetible):
        PG   ref AUTOINV:<SO>, fecha del dia, timbrada
   5. Deja la fila en ODOO_B2B_LINKED con las dos facturas en raw_json.
 
+Business SIN NINGUN CFDI de Amazon, compradas antes del cambio de modelo del
+27-nov (B2B_SIN_CFDI). Jero, 9-dic-2026: "facturarlas a Publico en General
+para aplicar el cobro, o dejarlas para el barrido". Se facturan a PG: la SO
+completa en una factura timbrada (ref AUTOINV:<SO>) y la fila pasa a
+ODOO_B2B_LINKED para que 03 aplique el cobro que espera en NO_INVOICE. Si
+despues Amazon emite el CFDI, el control mensual lo marca como duplicado y
+se cancela la nuestra (sobrevive el CFDI de Amazon).
+  --sin-cfdi-antes 2026-11-27   toma todas las B2B_SIN_CFDI cuya primera
+                                transaccion es anterior a esa fecha
+
 Simulacion por defecto. Escribe con --aplicar.
   $env:AMZ_ENTORNO='prod'; python 25_b2b_parcial_pg.py --orden 702-6172070-5807446
   $env:AMZ_ENTORNO='prod'; python 25_b2b_parcial_pg.py --orden 702-6172070-5807446 --aplicar
@@ -43,7 +53,9 @@ from _amz_common import (ENTORNO, TBL_BILLING, MARKETPLACE, OdooModelProxy, get_
 log = logging.getLogger('25_b2b_parcial_pg')
 APLICAR = '--aplicar' in sys.argv
 ORDENES = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == '--orden' and i + 1 < len(sys.argv)]
-ESTADOS = ('TOTAL_DIFF', 'B2B_SPLIT_MISMATCH', 'PENDING_B2B_LINK')
+SIN_CFDI_ANTES = next((sys.argv[i + 1] for i, a in enumerate(sys.argv)
+                       if a == '--sin-cfdi-antes' and i + 1 < len(sys.argv)), None)
+ESTADOS = ('TOTAL_DIFF', 'B2B_SPLIT_MISMATCH', 'PENDING_B2B_LINK', 'B2B_SIN_CFDI')
 TOL = 1.0
 
 
@@ -62,8 +74,11 @@ def planear(odoo, db, order_id):
     cur.execute(amz.QUERY_CFDIS_B2B, (order_id,))
     cfdis = cur.fetchall()
     cur.close()
-    if not cfdis:
+    # Solo una B2B_SIN_CFDI puede ir completa a publico general; con CFDI no.
+    if not cfdis and record['status'] != 'B2B_SIN_CFDI':
         return None, None, 'sin CFDI vivo de Amazon'
+    if cfdis and record['status'] == 'B2B_SIN_CFDI':
+        return None, None, 'Amazon ya emitio el CFDI: lo vincula 01'
     so = amz.buscar_so(odoo, record['odoo_so_name'])
     if not so:
         return None, None, f"no existe la SO {record['odoo_so_name']}"
@@ -90,6 +105,11 @@ def planear(odoo, db, order_id):
     if not libres:
         return None, None, 'los CFDI de Amazon cubren toda la SO: es un caso normal de 01'
     resto = round(sum(a_float(l.get('price_total')) for l in libres), 2)
+    # Sin CFDI, la SO completa va a PG: mismo candado que 01 (TOTAL_DIFF) contra
+    # lo que cobro Amazon, para que el cobro cierre la factura.
+    if not cfdis and abs(resto - a_float(record['total_amount'])) > TOL:
+        return None, None, (f"TOTAL_DIFF: la SO suma ${resto:,.2f} y Amazon cobro "
+                            f"${a_float(record['total_amount']):,.2f}")
     partes.append({'ref': f"{IDEMPOTENCY_PREFIX}{so['name']}", 'cfdi': {},
                    'lineas': [amz.comando_linea(l, l['product_uom_qty']) for l in libres],
                    'referencia': resto, 'etiqueta': ' [publico general]', 'religar': [], 'es_b2b': False})
@@ -98,12 +118,21 @@ def planear(odoo, db, order_id):
 
 def main():
     validar_entorno()
-    if not ORDENES:
-        log.error('Falta --orden')
-        return 2
-    log.info(f"25 | {ENTORNO} | {'APLICAR' if APLICAR else 'SIMULACION'} | ordenes: {ORDENES}")
-    odoo = OdooModelProxy(timeout=300)
     db = get_db_connection()
+    if SIN_CFDI_ANTES:
+        cur = db.cursor()
+        cur.execute(f"""SELECT b.mkp_order_id FROM {TBL_BILLING} b
+                        WHERE b.marketplace = %s AND b.status = 'B2B_SIN_CFDI'
+                          AND (SELECT MIN(t.posted_date) FROM somos_reyes.amz_transactions t
+                               WHERE t.order_id = b.mkp_order_id) < %s
+                        ORDER BY b.mkp_order_id""", (MARKETPLACE, SIN_CFDI_ANTES))
+        ORDENES.extend(r[0] for r in cur.fetchall() if r[0] not in ORDENES)
+        cur.close()
+    if not ORDENES:
+        log.error('Falta --orden (o --sin-cfdi-antes)')
+        return 2
+    log.info(f"25 | {ENTORNO} | {'APLICAR' if APLICAR else 'SIMULACION'} | {len(ORDENES)} ordenes: {ORDENES}")
+    odoo = OdooModelProxy(timeout=300)
     account_cxc = get_account_id(odoo, ACCOUNT_AMAZON_CXC)
     catalogos = amz.cargar_catalogos(odoo)
     stats = amz.nuevos_stats()
@@ -145,7 +174,10 @@ def main():
             c['inv_ids'] = [f['id'] for f in amz.buscar_por_ref(odoo, p['ref'])]
             creadas.append(c)
         if len(creadas) == len(partes):
-            notas = ["B2B_PARCIAL_PG: CFDI de Amazon por su parte y el resto a publico general "
+            notas = ["B2B_SIN_CFDI_A_PG: Business sin CFDI de Amazon (anterior al 27-nov) a publico "
+                     "general para aplicar el cobro (decision de Finanzas, 9-dic-2026)"] \
+                if record['status'] == 'B2B_SIN_CFDI' else \
+                    ["B2B_PARCIAL_PG: CFDI de Amazon por su parte y el resto a publico general "
                      "(decision de Finanzas, 8-dic-2026)"]
             notas += [f"TIMBRADO_FALLIDO {c['factura']}" for c in creadas if c['timbre'] == 'FALLIDO']
             amz.update_staging(db, record['id'], 'ODOO_B2B_LINKED', cfdi_uuid=record['cfdi_uuid'],
