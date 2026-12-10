@@ -63,6 +63,19 @@ CONTROL 2. CFDI DUPLICADOS (TODOS LOS EQUIPOS)
     FACTURADO_DE_MAS       sobra parcial (no alcanza una factura entera).
   La accion sugerida dice que cancelar o a que global hacer NC parcial.
 
+CONTROL 3. CFDI A PUBLICO EN GENERAL VIGENTE SIN IMPORTAR (Jero, 9-dic-2026)
+  "Si un CFDI a Publico en General vigente quedara sin importar, tiene que
+  aparecer en ese control." Lo emitio el marketplace, no esta en Odoo y el SAT
+  lo da por vigente. Solo Amazon puede dejar uno: 01 ignora el generico si la
+  orden trae un nominativo (sobrevive el nominativo) y espera 72 h antes de
+  vincular un generico solo. Fuente: somos_reyes.amz_b2b_invoices (todos los
+  CFDI que emite Amazon), fecha del CFDI dentro del periodo.
+    GENERICO_VIGENTE_CON_NOMINATIVO  Amazon tiene que cancelar el generico.
+    GENERICO_SIN_IMPORTAR            la orden solo tiene el generico.
+  Walmart (Fenix) solo emite nominativos, y Mercado Libre refactura
+  sustituyendo (relacion 04): los dos CFDI quedan en Odoo y los ven los
+  controles 1 y 2.
+
 SALIDA (en CFDI_SALIDA, por defecto esta carpeta):
   control_cfdi.xlsx              Resumen + una hoja por control y canal
   email_body_control_cfdi.html   cuerpo del correo
@@ -85,7 +98,7 @@ Variables (todas opcionales):
   CFDI_DESDE / CFDI_HASTA   AAAA-MM-DD, HASTA exclusivo. Por defecto: del 1-ene
                             del ejercicio del mes cerrado al dia 1 del mes en
                             curso (en enero, todo el ejercicio anterior).
-  CFDI_CONTROL_SAT=1, CFDI_CONTROL_DUP=1   apagar uno con 0
+  CFDI_CONTROL_SAT=1, CFDI_CONTROL_DUP=1, CFDI_CONTROL_GEN=1   apagar uno con 0
   CFDI_SAT_HILOS=4  CFDI_SAT_LOTE=1000  CFDI_SAT_PAUSA_SEG=1
   CFDI_SAT_RECONSULTAR_DIAS=20  CFDI_SAT_MAX_MINUTOS=420  CFDI_SAT_MAX_XML=1000
   CFDI_SAT_MAX_CONSULTAS=0 (0 = sin limite; para pruebas)
@@ -143,6 +156,7 @@ def env_int(nombre, defecto):
 SALIDA = os.getenv('CFDI_SALIDA', _dir)
 CONTROL_SAT = os.getenv('CFDI_CONTROL_SAT', '1') != '0'
 CONTROL_DUP = os.getenv('CFDI_CONTROL_DUP', '1') != '0'
+CONTROL_GEN = os.getenv('CFDI_CONTROL_GEN', '1') != '0'
 SAT_HILOS = env_int('CFDI_SAT_HILOS', 4)
 SAT_LOTE = env_int('CFDI_SAT_LOTE', 1000)
 SAT_PAUSA = float(os.getenv('CFDI_SAT_PAUSA_SEG', '1') or 1)
@@ -774,6 +788,72 @@ def control_duplicados(odoo, docs, cache, desde, hasta):
 # SALIDA
 # =============================================================================
 
+# =============================================================================
+# CONTROL 3. CFDI A PUBLICO EN GENERAL VIGENTE SIN IMPORTAR
+# =============================================================================
+
+def control_genericos(docs, cache, emisor, desde, hasta):
+    """CFDI genericos que emitio Amazon, que no estan en Odoo y que el SAT da
+    por vigentes (ver CONTROL 3 en el docstring). Consulta el SAT solo para
+    los que no esten en el cache (o esten vencidos) y los guarda ahi."""
+    en_odoo = {d['uuid'] for d in docs if d['uuid']}
+    conn = get_db_connection()
+    cur = conn.cursor(dictionary=True)
+    cur.execute("""SELECT order_id, series, invoice, UPPER(TRIM(uuid)) AS uuid, total, date
+                   FROM somos_reyes.amz_b2b_invoices
+                   WHERE receipt_type = 'I' AND UPPER(TRIM(receiver_rfc)) = %s
+                     AND status <> 'CANCELED' AND date >= %s AND date < %s""",
+                (RFC_GENERICO, str(desde), str(hasta)))
+    gens = [g for g in cur.fetchall() if g['uuid'] and g['uuid'] not in en_odoo]
+    nominativos = defaultdict(list)
+    if gens:
+        ordenes = sorted({g['order_id'] for g in gens})
+        cur.execute(f"""SELECT order_id, series, invoice, UPPER(TRIM(uuid)) AS uuid
+                        FROM somos_reyes.amz_b2b_invoices
+                        WHERE receipt_type = 'I' AND UPPER(TRIM(receiver_rfc)) <> %s
+                          AND status <> 'CANCELED'
+                          AND order_id IN ({', '.join(['%s'] * len(ordenes))})""",
+                    [RFC_GENERICO] + ordenes)
+        for n in cur.fetchall():
+            nominativos[n['order_id']].append(n)
+    cur.close()
+    conn.close()
+
+    ahora = datetime.now()
+    pend = [g for g in gens if pendiente(cache.get(g['uuid']), ahora)]
+    nuevas = [fila_cache(g['uuid'], consultar(g['uuid'], emisor,
+                                              [(RFC_GENERICO, round(a_float(g['total']), 2))]))
+              for g in pend]
+    guardar_cache(nuevas)
+    for f in nuevas:
+        cache[f['uuid']] = f
+    log.info(f"Control 3: {len(gens):,} CFDI genericos de Amazon sin importar en Odoo "
+             f"({len(pend):,} consultados hoy en el SAT)")
+
+    filas = []
+    for g in gens:
+        est = (cache.get(g['uuid']) or {}).get('estado', 'Sin consultar')
+        if est == 'Cancelado':
+            continue
+        noms = nominativos.get(g['order_id'], [])
+        if noms:
+            motivo = 'GENERICO_VIGENTE_CON_NOMINATIVO'
+            accion = 'Pedir a Amazon que cancele el generico: sobrevive el nominativo'
+        else:
+            motivo = 'GENERICO_SIN_IMPORTAR'
+            accion = 'La orden solo tiene el generico: 01 lo vincula pasadas 72 h; si no, revisar la orden'
+        filas.append({'canal': 'Amazon', 'motivo': motivo, 'orden': g['order_id'],
+                      'cfdi': f"{g['series'] or ''}-{g['invoice'] or ''}".strip('-'),
+                      'uuid': g['uuid'], 'fecha': str(g['date'])[:10],
+                      'total': round(a_float(g['total']), 2), 'estado_sat': est,
+                      'nominativos': ', '.join(f"{n['series'] or ''}-{n['invoice'] or ''}".strip('-')
+                                               for n in noms),
+                      'nominativo_en_odoo': ('Si' if any(n['uuid'] in en_odoo for n in noms) else 'No')
+                      if noms else '',
+                      'accion': accion})
+    return filas
+
+
 def nombre_hoja(texto, usados):
     base = re.sub(r'[\[\]:*?/\\]', '', texto)[:31]
     nombre, n = base, 2
@@ -852,6 +932,7 @@ def main():
         cache = cargar_cache()
     sat_filas = filas_sat(docs, cache) if CONTROL_SAT else []
     dup_filas = control_duplicados(odoo, docs, cache, desde, hasta) if CONTROL_DUP else []
+    gen_filas = control_genericos(docs, cache, emisor, desde, hasta) if CONTROL_GEN else []
 
     # --- Resumen -------------------------------------------------------------
     resumen = []
@@ -865,7 +946,8 @@ def main():
             resumen.append({'control': 'SAT terceros', 'canal': 'Todos',
                             'motivo': f"REPORTE PARCIAL: {st_sat['cortado']}", 'casos': st_sat['sin_consultar'],
                             'importe': ''})
-    for (ctl, filas, campo) in (('SAT', sat_filas, 'total_odoo'), ('Duplicados', dup_filas, 'sobra')):
+    for (ctl, filas, campo) in (('SAT', sat_filas, 'total_odoo'), ('Duplicados', dup_filas, 'sobra'),
+                                ('PG sin importar', gen_filas, 'total')):
         agg = defaultdict(lambda: [0, 0.0])
         for f in filas:
             a = agg[(f['canal'], f['motivo'])]
@@ -882,6 +964,8 @@ def main():
         hojas.append((f"SAT {c}", [f for f in sat_filas if f['canal'] == c]))
     for c in sorted({f['canal'] for f in dup_filas}):
         hojas.append((f"Dup {c}", [f for f in dup_filas if f['canal'] == c]))
+    if CONTROL_GEN:
+        hojas.append(('PG sin importar', gen_filas))
     ruta = escribir_reporte(hojas)
     log.info(f"Reporte: {ruta}")
 
@@ -899,6 +983,8 @@ No se cancela nada automáticamente: Finanzas aprueba y cancela el asiento.</p>
              for f in alerta[:40]]) if alerta else ''}
 {'<p>(Se muestran 40; el resto está en el adjunto.)</p>' if len(alerta) > 40 else ''}
 <p><b>2. Duplicados por SO: {len(dup_filas)}</b> (detalle y acción sugerida en el adjunto, una hoja por canal).</p>
+<p><b>3. CFDI a Público en General vigentes sin importar a Odoo: {len(gen_filas)}</b>
+(los emite Amazon; sobrevive el nominativo. Hoja "PG sin importar").</p>
 <p><b>Resumen</b></p>
 {tabla_html(['Control', 'Canal', 'Motivo', 'Casos', 'Importe'], ren_res)}
 {'<p><b>Reporte parcial:</b> ' + html.escape(st_sat['cortado']) + '. La siguiente corrida continúa.</p>'
@@ -909,7 +995,8 @@ No se cancela nada automáticamente: Finanzas aprueba y cancela el asiento.</p>
         fh.write(cuerpo)
     notify_slack(f":clipboard: *Control mensual de CFDI* ({desde} a {hasta}): "
                  f"{len(alerta)} CFDI de terceros cancelados en el SAT con asiento publicado; "
-                 f"{len(dup_filas)} SO con CFDI duplicado o de más."
+                 f"{len(dup_filas)} SO con CFDI duplicado o de más; "
+                 f"{len(gen_filas)} CFDI a Público en General vigentes sin importar."
                  + (f" _Parcial: {st_sat['cortado']}_" if st_sat and st_sat['cortado'] else ''))
     return 0
 
