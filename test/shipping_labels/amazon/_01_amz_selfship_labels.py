@@ -19,7 +19,16 @@ shared_dir = os.path.join(os.path.dirname(current_dir), '_shared')
 if shared_dir not in sys.path:
     sys.path.append(shared_dir)
     
-from _00_shipping_labels_db import insert_shipping_label
+from _00_shipping_labels_db import (
+    insert_shipping_label,
+    sku_shipping_cost_from_labels,
+    sku_shipping_cost_from_rates,
+)
+from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
+from _02_automation_run_log import track_run, add, count
+from _03_odoo_shipping_guides import sync_shipping_guides
+
+AUTOMATION_ID = 'amz_selfship_labels'  # id en tools.automation_run_log
 
 # --- CONFIGURACIÓN DE ENTORNO ---
 dotenv.load_dotenv()
@@ -50,6 +59,9 @@ SHIPPER_DATA = {
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger()
 
+# Órdenes con VoBo humano (sheet de reproceso). Se carga en el main.
+VOBO = VoboSheet('Amazon_self')
+
 
 # ==========================================
 # FUNCIONES DB
@@ -76,15 +88,79 @@ def fetch_pending_orders(conn):
     return rows
 
 
-def get_order_details_from_crawler(conn, amazonorderid):
-    """Obtiene client_data, paid_by_buyer y shipping_total de la tabla crawl.amz_unshipped_checks"""
-    cursor = conn.cursor(dictionary=True)
-    query = """
-        SELECT client_data, paid_by_buyer, shipping_total 
-        FROM crawl.amz_unshipped_checks 
-        WHERE amazonorderid = %s 
-        ORDER BY inserted_at DESC LIMIT 1
+def reactivate_vobo_orders(conn):
     """
+    Devuelve a la cola ('pending') las órdenes con VoBo que habían sido rechazadas
+    (LIMIT_RATIO_OVERCOME / SKU_NOT_SUPPORT). Ese rechazo deja label_generated=1,
+    por lo que sin esto fetch_pending_orders nunca las volvería a tomar.
+    Nunca toca filas con guía generada ni canceladas.
+    """
+    order_ids = VOBO.ids()
+    if not order_ids:
+        return
+    try:
+        cursor = conn.cursor()
+        placeholders = ", ".join(["%s"] * len(order_ids))
+        cursor.execute(f"""
+            UPDATE amz_label_queue
+            SET label_generated = 0, status = 'pending'
+            WHERE amazonorderid IN ({placeholders})
+              AND label_generated = 1
+              AND status IN ('LIMIT_RATIO_OVERCOME', 'SKU_NOT_SUPPORT')
+              AND cancellation_reason IS NULL
+        """, tuple(order_ids))
+        conn.commit()
+        logger.info(f"VoBo: {cursor.rowcount} renglón(es) devueltos a la cola para reproceso.")
+        cursor.close()
+    except Exception as e:
+        logger.error(f"VoBo: error reactivando órdenes en la cola: {e}")
+
+
+def report_vobo_results(conn):
+    """Registra en el sheet de reproceso el resultado de cada orden con VoBo."""
+    for order_id in VOBO.ids():
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT status, cancellation_reason FROM amz_label_queue WHERE amazonorderid = %s",
+                (order_id,)
+            )
+            rows = cursor.fetchall()
+            cursor.close()
+            if not rows:
+                logger.warning(f"VoBo: la orden {order_id} no está en amz_label_queue. Sin intento.")
+                continue
+            if any(r[1] for r in rows):
+                VOBO.mark(order_id, EST_BLOCKED)  # cancelada en Amazon
+            elif all(r[0] == 'LABELS_GENERATED' for r in rows):
+                VOBO.mark(order_id, EST_OK)
+            else:
+                VOBO.mark(order_id, EST_FAIL)
+        except Exception as e:
+            logger.error(f"VoBo: error registrando resultado de {order_id}: {e}")
+
+
+def get_order_details_from_crawler(conn, amazonorderid):
+    """Obtiene client_data, paid_by_buyer y shipping_total de la tabla tools.amz_fulfillment_v2_order_state"""
+    cursor = conn.cursor(dictionary=True)
+    # query = """
+    #     SELECT client_data, paid_by_buyer, shipping_total 
+    #     FROM crawl.amz_unshipped_checks 
+    #     WHERE amazonorderid = %s 
+    #     ORDER BY inserted_at DESC LIMIT 1
+    # """
+    
+    # Nueva tabla. Solicitud de ERIC
+    query = """
+    SELECT
+        details_json->>'$.client_data' as client_data,
+        paid_by_buyer,
+        shipping_total
+        FROM tools.amz_fulfillment_v2_order_state
+        WHERE amazonorderid = %s 
+        ORDER BY updated_at DESC LIMIT 1;
+    """
+
     cursor.execute(query, (amazonorderid,))
     row = cursor.fetchone()
     cursor.close()
@@ -126,7 +202,11 @@ def update_db_label_data(conn, row_id, tracking_json_str, carrier, service_level
 
 
 def update_crawler_checks(conn, order_id, checks_status, checks_detail):
-    """Actualiza el estatus del crawler para una orden específica."""
+    """Actualiza el estatus del crawler para una orden específica.
+        
+        [UPD] Tabla en desuso, ya no require esta actualizacion
+        
+        """
     if not conn: return
     try:
         cursor = conn.cursor()
@@ -465,14 +545,19 @@ def generate_labels(best_rates_map: dict, recipient_data: dict, total_order_valu
 # ==========================================
 # MAIN
 # ==========================================
-def process_amazon_self_ship_labels():
+def process_amazon_self_ship_labels(run=None):
     logger.info("=== Iniciando Script: Generación de Guías Amazon SelfShip===")
     conn = get_db_connection()
     models, uid = connect_to_odoo()
 
+    VOBO.load()
+    reactivate_vobo_orders(conn)
+
     rows = fetch_pending_orders(conn)
     if not rows:
         logger.info("No hay órdenes pendientes.")
+        add(run, 'orders_seen', 0)
+        report_vobo_results(conn)
         if conn: conn.close()
         return
 
@@ -483,12 +568,15 @@ def process_amazon_self_ship_labels():
         if order_id not in orders_grouped: orders_grouped[order_id] = []
         orders_grouped[order_id].append(row)
 
+    add(run, 'orders_seen', len(orders_grouped))
+
     for order_id, order_rows in orders_grouped.items():
 
         logger.info(f"\n>>> Procesando Orden: {order_id}<<<")
 
         # ids Odoo
         so_id, so_name = get_order_ids_from_odoo(models, uid, order_id)
+        VOBO.annotate(order_id, odoo_id=so_name)
         if not so_id:
             logger.warning(f"Orden {order_id} no encontrada en Odoo. Aún así se intentará generar guía.")
 
@@ -496,6 +584,7 @@ def process_amazon_self_ship_labels():
         client_data, paid_by_buyer, shipping_total = get_order_details_from_crawler(conn, order_id)
         if not client_data:
             logger.error(f"No se encontró 'client_data' en crawler para la orden {order_id}. Saltando.")
+            count(run, 'sin_datos_crawler')  # queda pendiente en amz_label_queue; se reintenta
             continue
 
         # --- Limpieza de Datos para API de PaqueteExpress y FedEx ---
@@ -550,6 +639,7 @@ def process_amazon_self_ship_labels():
         best_rates_map = get_best_rates_per_box(payload_rates)
         if not best_rates_map:
             logger.error("No se obtuvieron tarifas. Saltando a la siguiente orden.")
+            count(run, 'sin_tarifas')  # queda pendiente en amz_label_queue; se reintenta
             continue
 
         # --- VALIDACIÓN DEL 21% DEL COSTO TOTAL (REGLA DE NEGOCIO) ---
@@ -559,12 +649,20 @@ def process_amazon_self_ship_labels():
         # El ratio se calcula contra paid_by_buyer
         cost_ratio = total_shipping_cost_mxn / paid_by_buyer if paid_by_buyer > 0 else 0
 
-        if cost_ratio > LIMIT_RATIO_PERCENTAGE:
+        if cost_ratio > LIMIT_RATIO_PERCENTAGE and order_id in VOBO:
+            logger.info(f"VoBo: la orden {order_id} supera el límite ({cost_ratio:.1%}) pero tiene VoBo. Se continúa.")
+        elif cost_ratio > LIMIT_RATIO_PERCENTAGE:
             logger.warning(
                 f"RECHAZADA: Costo de envío excesivo (${total_shipping_cost_mxn:.2f}) representa el {cost_ratio:.1%} del valor (${paid_by_buyer:.2f}) de la orden {order_id}.")
             for row in order_rows:
                 update_db_label_data(conn, row['id'], None, None, None, "LIMIT_RATIO_OVERCOME")
-                update_crawler_checks(conn, order_id, 0, "Costo de guia supera el 21%")
+                #update_crawler_checks(conn, order_id, 0, "Costo de guia supera el 21%")
+
+                # `tools.shipping_labels` es a nivel SKU: se registra el costo
+                # cotizado de las cajas de ESTE SKU, no el total de la orden.
+                sku_shipping_cost = sku_shipping_cost_from_rates(
+                    best_rates_map, row['sku'], total_fallback=total_shipping_cost_mxn
+                )
 
                 # --- NUEVO: registro adicional en tools.shipping_labels (no sustituye el insert/update anterior) ---
                 insert_shipping_label(
@@ -575,8 +673,9 @@ def process_amazon_self_ship_labels():
                     qty_ordered=row['quantity_ordered'],
                     status='LIMIT_RATIO_OVERCOME',
                     label_generated=False,
+                    label_origin='SRS_GENERATED',
                     tracking_number=None,
-                    shipping_cost=total_shipping_cost_mxn,
+                    shipping_cost=sku_shipping_cost,
                     carrier=None,
                     carrier_service_level=None,
                     error_log=(
@@ -585,6 +684,8 @@ def process_amazon_self_ship_labels():
                         f"superando el límite permitido de {LIMIT_RATIO_PERCENTAGE:.0%}."
                     )
                 )
+            add(run, 'orders_blocked')
+            count(run, 'LIMIT_RATIO_OVERCOME')
             continue
 
         logger.info(f"Costo Aprobado: Envío representa el {cost_ratio:.1%} de la orden.")
@@ -595,7 +696,12 @@ def process_amazon_self_ship_labels():
             logger.error("No se generaron etiquetas. Se manda manual.")
             for row in order_rows:
                 update_db_label_data(conn, row['id'], None, None, None, "SKU_NOT_SUPPORT")
-                update_crawler_checks(conn, order_id, 0, "SKU no soportado por generador de guías")
+                #update_crawler_checks(conn, order_id, 0, "SKU no soportado por generador de guías")
+
+                # Costo cotizado de las cajas de ESTE SKU (registro a nivel SKU).
+                sku_shipping_cost = sku_shipping_cost_from_rates(
+                    best_rates_map, row['sku'], total_fallback=total_shipping_cost_mxn
+                )
 
                 # --- NUEVO: registro adicional en tools.shipping_labels (no sustituye el insert/update anterior) ---
                 insert_shipping_label(
@@ -606,21 +712,31 @@ def process_amazon_self_ship_labels():
                     qty_ordered=row['quantity_ordered'],
                     status='SKU_NOT_SUPPORT',
                     label_generated=False,
+                    label_origin='SRS_GENERATED',
                     tracking_number=None,
-                    shipping_cost=total_shipping_cost_mxn,
+                    shipping_cost=sku_shipping_cost,
                     carrier=None,
                     carrier_service_level=None,
                     error_log="No se pudo generar ninguna etiqueta para la orden; SKU no soportado por el generador de guías."
                 )
+            add(run, 'orders_blocked')
+            count(run, 'SKU_NOT_SUPPORT')
             continue
 
         # Inyectar en Odoo
         if so_id:
             process_odoo_integration(models, uid, so_id, so_name, all_labels, latest_ship_formatted)
 
+            # --- Desglose por caja en sale.order.shipping.guide (no sustituye lo anterior) ---
+            guides = sync_shipping_guides(models, ODOO_DB, uid, ODOO_PASSWORD, so_id, all_labels)
+            if guides['status'] == 'ERROR':
+                count(run, 'guias_odoo_falla')
+
             # --- Inyectar línea de costo de envío si aplica ---
             if shipping_total > 0:
                 add_shipping_line_to_odoo(models, uid, so_id, so_name, shipping_total)
+
+        add(run, 'orders_ok')
 
         # Mapear de vuelta a la Base de Datos
         logger.info("Mapeando etiquetas generadas a la base de datos...")
@@ -638,6 +754,10 @@ def process_amazon_self_ship_labels():
                     "shipping_label_cost": l['shipping_label_cost']
                 } for l in labels_for_this_sku])
 
+                # Costo de envío de ESTE SKU: suma de TODAS sus cajas (mismo
+                # valor que la suma de `shipping_label_cost` del JSON de arriba).
+                sku_shipping_cost = sku_shipping_cost_from_labels(labels_for_this_sku)
+
                 main_carrier = labels_for_this_sku[0]['provider']
                 main_carrier = 'PAQUETEXPRESS' if main_carrier == 'PAQUETEEXPRESS' else main_carrier
                 main_service = labels_for_this_sku[0]['service_level']
@@ -654,14 +774,21 @@ def process_amazon_self_ship_labels():
                     qty_ordered=row['quantity_ordered'],
                     status='LABELS_GENERATED',
                     label_generated=True,
+                    label_origin='SRS_GENERATED',
                     tracking_number=tracking_json_str,  # ya viene serializado a JSON arriba
-                    shipping_cost=total_shipping_cost_mxn,  # costo TOTAL de envío de la orden
+                    shipping_cost=sku_shipping_cost,  # costo de envío de ESTE SKU (todas sus cajas)
                     carrier=main_carrier,
                     carrier_service_level=main_service,
                     error_log=None
                 )
             else:
                 logger.warning(f"No se encontraron etiquetas para el SKU parent {row_sku} en esta orden.")
+
+                # Sin guías para este SKU: se conserva el costo cotizado de sus
+                # cajas (nunca el total de la orden).
+                sku_shipping_cost = sku_shipping_cost_from_rates(
+                    best_rates_map, row_sku, total_fallback=total_shipping_cost_mxn
+                )
 
                 # --- NUEVO: registro adicional en tools.shipping_labels para dejar rastro del fallo ---
                 insert_shipping_label(
@@ -672,12 +799,15 @@ def process_amazon_self_ship_labels():
                     qty_ordered=row['quantity_ordered'],
                     status='NO_LABEL_FOR_SKU',
                     label_generated=False,
+                    label_origin='SRS_GENERATED',
                     tracking_number=None,
-                    shipping_cost=total_shipping_cost_mxn,
+                    shipping_cost=sku_shipping_cost,
                     carrier=None,
                     carrier_service_level=None,
                     error_log=f"Se generaron guías para la orden {order_id}, pero ninguna correspondió a este SKU parent."
                 )
+
+    report_vobo_results(conn)
 
     if conn:
         conn.close()
@@ -685,4 +815,6 @@ def process_amazon_self_ship_labels():
 
 
 if __name__ == "__main__":
-    process_amazon_self_ship_labels()
+    # Registra la corrida en tools.automation_run_log (si falla el registro, el script sigue igual).
+    with track_run(AUTOMATION_ID) as run:
+        process_amazon_self_ship_labels(run)
