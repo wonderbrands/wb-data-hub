@@ -9,7 +9,7 @@ description: |
   2. Sync: aplica flows/wonderbrands/<namespace>/** de main a Kestra, un namespace por tarea.
      Crea, actualiza y ELIMINA: si un flujo se borra del repo, se borra de Kestra.
 
-  Alcance: solo los namespaces de este repo (financial, shipping_labels, system).
+  Alcance: solo los namespaces de este repo (financial, shipping_labels, system, etl).
   Los flujos de otros repos (coffee, masters) no se tocan porque no hay tarea para su namespace.
   Namespace nuevo en el repo => agregar su par backup_<ns> / sync_<ns> aquí.
 
@@ -28,6 +28,7 @@ variables:
 
 concurrency:
   limit: 1
+  behavior: CANCEL
 
 tasks:
   # ---------- 1. Respaldo del estado actual de Kestra -> rama kestra-drift ----------
@@ -72,6 +73,19 @@ tasks:
     commitMessage: "[DRIFT] Estado de Kestra wonderbrands.system ({{ execution.id }})"
     dryRun: "{{ inputs.dry_run }}"
 
+  - id: backup_etl
+    type: io.kestra.plugin.git.PushFlows
+    url: "{{ vars.repo_url }}"
+    username: "{{ secret('GIT_USER') }}"
+    password: "{{ secret('GIT_TOKEN_WB_ORG') }}"
+    branch: "{{ vars.drift_branch }}"
+    sourceNamespace: wonderbrands.etl
+    includeChildNamespaces: true
+    gitDirectory: flows/wonderbrands/etl
+    delete: true
+    commitMessage: "[DRIFT] Estado de Kestra wonderbrands.etl ({{ execution.id }})"
+    dryRun: "{{ inputs.dry_run }}"
+
   # ---------- 2. main -> Kestra ----------
   # Una tarea por namespace. delete: true -> un flujo borrado del repo se borra de Kestra.
   # NO sincronizar desde la raíz `wonderbrands` con delete: true: borraría coffee/masters.
@@ -111,10 +125,25 @@ tasks:
     delete: true
     dryRun: "{{ inputs.dry_run }}"
 
+  - id: sync_etl
+    type: io.kestra.plugin.git.SyncFlows
+    url: "{{ vars.repo_url }}"
+    username: "{{ secret('GIT_USER') }}"
+    password: "{{ secret('GIT_TOKEN_WB_ORG') }}"
+    branch: "{{ vars.branch }}"
+    targetNamespace: wonderbrands.etl
+    gitDirectory: flows/wonderbrands/etl
+    includeChildNamespaces: true
+    delete: true
+    dryRun: "{{ inputs.dry_run }}"
+
 triggers:
   - id: every_15_min
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "*/15 * * * *"
+    # Si el trigger estuvo bloqueado o apagado, al volver NO repite los slots perdidos (25-nov-2026:
+    # al desbloquearlo repitio ~480 corridas seguidas, una por cada :00/:15/:30/:45 perdido).
+    recoverMissedSchedules: NONE
 
 errors:
   - id: slack_alert

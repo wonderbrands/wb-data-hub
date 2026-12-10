@@ -30,9 +30,11 @@ de Amazon quedan fuera del alcance de este script. Ese hueco lo cubre
 ===============================================================================
 LAS TRES REGLAS QUE PIDIO FINANZAS
 ===============================================================================
-  1. Distinguir B2B. Se detecta por la existencia real del CFDI en
-     somos_reyes.amz_b2b_invoices, no por la marca IsBusinessOrder: preferimos
-     verificar que el comprobante exista antes que asumir que deberia existir.
+  1. Distinguir B2B. Una orden es Amazon Business si tiene IsBusinessOrder O
+     si Amazon ya emitio su CFDI (somos_reyes.amz_b2b_invoices). Las Business
+     las factura SOLO Amazon (Jero, 8-nov-2026): con CFDI se vincula; sin CFDI
+     queda en B2B_SIN_CFDI y nunca se emite a publico general. Hasta el 8-nov
+     se decidia solo por el CFDI, y 75 Business sin CFDI salieron a PG.
 
   2. Sin restriccion de OUT. Se factura sobre la cantidad PEDIDA, haya
      movimiento de salida o no. La politica de Odoo ya esta en "cantidades
@@ -73,6 +75,9 @@ ESTADOS EN finance.mkp_billing_{staging|prod}
   ALREADY_ODOO_INVOICED  ya tenia factura viva en Odoo (incluye factura global)
   B2B_FACTURADA_PG       B2B con factura viva a publico general: anularla
                          antes de vincular el CFDI de Amazon. Se reevalua.
+  B2B_SIN_CFDI           orden Business (IsBusinessOrder) sin CFDI de Amazon.
+                         No se factura; pasa a PENDING_B2B_LINK cuando Amazon
+                         emita el CFDI. Se reevalua.
   SKIPPED_GRACE          dentro del periodo de gracia
   TOTAL_DIFF             el importe de Odoo no cuadra con el de Amazon. NO se
                          factura; sale en el reporte de Finanzas.
@@ -114,7 +119,8 @@ from _amz_common import (
     ACCOUNT_MERC_NO_ENVIADA, IDEMPOTENCY_PREFIX, KESTRA_EXECUTION_ID, UTC_local,
     validar_entorno, banner, notify_slack, get_db_connection,
     OdooModelProxy, OdooWriteUncertain, get_account_id, a_float,
-    ejecutar_sin_retorno, sp_api_token, get_order_items,
+    ejecutar_sin_retorno, sp_api_token, sp_api_get, get_order_items,
+    validar_impuesto, normalizar_uuid,
 )
 
 # =============================================================================
@@ -208,8 +214,12 @@ AMZ_ORDER_IDS = [o.strip() for o in os.getenv('AMZ_ORDER_IDS', '').split(',') if
 CON_ALCANCE = bool(AMZ_SETTLEMENT_ID or AMZ_ORDER_IDS)
 
 # Dias que se le dan al cliente para autofacturar con su RFC antes de que
-# emitamos a publico en general.
-GRACE_DAYS = int(os.getenv('AMZ_GRACE_DAYS', '5'))
+# emitamos a publico en general. Se cuentan desde la COMPRA (PurchaseDate), y
+# la orden ademas tiene que estar cobrada (el miner solo lee ordenes con
+# transaccion). Jero, 9-nov-2026: "al menos 6 dias desde la compra y ya tiene
+# su Shipment". Antes eran 5 dias desde el cobro, y como Amazon cobra con una
+# mediana de 6 dias, la factura salia ~11 dias despues de la compra.
+GRACE_DAYS = int(os.getenv('AMZ_GRACE_DAYS', '6'))
 
 # =============================================================================
 # CIERRE DE MES -- LA VENTA SE FACTURA CON FECHA DE SU MES
@@ -334,6 +344,13 @@ DEDUP_LOOKBACK_DAYS = 90
 # 401.01.001 en todos los canales).
 PRODUCTO_ENVIO = 'C-ENVIO'
 
+# Diario de los CFDI de Amazon Business (Jero, hoja de ruta del 24-nov, punto
+# 1). Exclusivo de comprobantes de Amazon: la factura se llama como el CFDI
+# (serie-folio, AB-1245), igual que las NC de MeLi en MLNC. En un diario
+# compartido no se puede: Odoo numera el siguiente documento a partir del
+# folio mas alto. Si el diario no existe, se usa el de siempre y se avisa.
+B2B_JOURNAL_CODE = os.getenv('AMZ_B2B_JOURNAL_CODE', 'AMZB').strip()
+
 B2B_TELEFONO_GENERICO = os.getenv('AMZ_B2B_TELEFONO', '11111')
 B2B_CORREO_GENERICO = os.getenv('AMZ_B2B_CORREO', 'market@somos-reyes.com')
 
@@ -404,10 +421,26 @@ MINER_OVERFETCH = int(os.getenv('AMZ_MINER_OVERFETCH', '3'))
 # se saltean"): SO_DRAFT (fallo la confirmacion), SO_CANCELLED (filas de
 # antes de que se facturaran las SO canceladas), B2B_NO_RECEPTOR (Odoo
 # rechazo el alta del cliente) y B2B_FACTURADA_PG (en cuanto se anule la
-# factura a publico general, la orden se vincula al CFDI de Amazon).
+# factura a publico general, la orden se vincula al CFDI de Amazon) y
+# B2B_SIN_CFDI (en cuanto Amazon emita el CFDI, la orden se vincula).
+#
+# Desde el 17-nov-2026 (auditoria de Finanzas, hojas A2 y A4) tambien:
+#   B2B_SPLIT_MISMATCH  Amazon emite un CFDI por envio, a veces antes de liberar
+#                       todos los envios. Era definitivo y la orden se quedaba
+#                       sin vincular aunque despues cuadrara (SO10384682).
+#   NO_SO_IN_ODOO       en cuanto Yuju crea la SO, la orden se factura.
+#
+# Desde el 24-nov-2026 (Jero, punto 8 de la hoja de ruta):
+#   LIBERACION_PARCIAL  la SO coincide con lo que pago el cliente pero Amazon
+#                       solo ha liberado parte de las piezas. Caia en TOTAL_DIFF,
+#                       que es final: 102 ordenes de noviembre sin facturar.
+#
+# Desde el 8-dic-2026 (Jero): B2B_GENERICO_ESPERA, CFDI generico de Amazon en
+# espera de una posible refactura nominativa (ver CFDI GENERICO Y NOMINATIVO).
 REFRESCABLES = ('PENDING_B2B_LINK', 'PENDING_WB_INVOICE', 'SKIPPED_GRACE', 'ERROR',
                 'SO_DRAFT', 'SO_CANCELLED', 'B2B_NO_RECEPTOR', 'B2B_FACTURADA_PG',
-                'ENVIO_SIN_CONFIRMAR')
+                'ENVIO_SIN_CONFIRMAR', 'B2B_SIN_CFDI', 'B2B_SPLIT_MISMATCH',
+                'NO_SO_IN_ODOO', 'LIBERACION_PARCIAL', 'B2B_GENERICO_ESPERA')
 
 # Las que el miner regresa a pendiente al refrescarlas (todas menos ERROR, que
 # se reintenta por retry_count_loader y lo revisa una persona).
@@ -450,6 +483,37 @@ TOLERANCIA_TOTAL = float(os.getenv('AMZ_TOLERANCIA_TOTAL', '1.00'))
 #   3. dedup por order_adjustment_item_id, gana el posted_date mas reciente
 #      -> sin el, una pieza re-publicada en dos settlements se factura dos veces
 # =============================================================================
+
+# =============================================================================
+# CFDI GENERICO Y NOMINATIVO DE LA MISMA VENTA -- Jero, 8-dic-2026
+# =============================================================================
+# Desde el 27-nov Amazon timbra TODAS las Business: si el cliente no pidio
+# factura sale a XAXX010101000. Si despues la pide, Amazon timbra otro CFDI a
+# su RFC por el mismo importe, sin relacion, y cancela el generico dias despues
+# (AB-1473 y AB-1454, AB-1474 y AB-1455, AB-1477 y AB-1457: genericos
+# cancelados el 7-dic). amz_b2b_invoices no actualiza estados, asi que el
+# generico se ve vivo.
+#
+# Regla de Finanzas: sobrevive y se importa el NOMINATIVO, nunca el generico.
+#   1. Un generico con un nominativo vivo de la misma orden y el mismo importe
+#      (+-1) se ignora en todas las lecturas de amz_b2b_invoices.
+#   2. Una orden cuyo unico CFDI es generico espera GENERICO_ESPERA_HORAS desde
+#      el CFDI antes de vincularse (B2B_GENERICO_ESPERA), para dar tiempo a la
+#      refactura. La factura lleva la fecha del CFDI, asi que esperar no mueve
+#      la venta de mes.
+#   3. Si un generico ya vinculado queda reemplazado despues, se alerta
+#      (alertar_generico_reemplazado) para revincular la factura.
+# =============================================================================
+RFC_GENERICO = 'XAXX010101000'
+GENERICO_ESPERA_HORAS = int(os.getenv('AMZ_GENERICO_ESPERA_HORAS', '72'))
+SIN_GENERICO_REEMPLAZADO = """
+      AND NOT (x.receiver_rfc = 'XAXX010101000' AND EXISTS (
+          SELECT 1 FROM somos_reyes.amz_b2b_invoices nom
+          WHERE nom.order_id = x.order_id AND nom.receipt_type = 'I'
+            AND nom.receiver_rfc <> 'XAXX010101000'
+            AND ABS(nom.total - x.total) <= 1
+            AND (nom.status IS NULL OR nom.status <> 'CANCEL')
+            AND (nom.cancellation_date IS NULL OR nom.cancellation_date = '')))"""
 
 QUERY_LOTE = """
 SELECT
@@ -506,6 +570,7 @@ SELECT
     f.receiver_cfdi_key, f.receiver_tax_regime, f.receiver_zip,
     f.forma_pago, f.metodo_pago,
     f.date       AS amz_cfdi_date,
+    f.date_max   AS amz_cfdi_date_max,
     f.series     AS amz_cfdi_series,
     f.folios     AS amz_cfdi_folio
 
@@ -627,11 +692,13 @@ LEFT JOIN (
            MAX(payment_type)                   AS forma_pago,
            MAX(payment_method)                 AS metodo_pago,
            MIN(date)                           AS date,
-           MAX(series)                         AS series
-    FROM somos_reyes.amz_b2b_invoices
+           MAX(series)                         AS series,
+           MAX(date)                           AS date_max
+    FROM somos_reyes.amz_b2b_invoices x
     WHERE receipt_type = 'I'
       AND (status IS NULL OR status <> 'CANCEL')
       AND (cancellation_date IS NULL OR cancellation_date = '')
+      {SIN_GENERICO}
     GROUP BY order_id
 ) f ON a.order_id = f.order_id
 
@@ -645,10 +712,10 @@ GROUP BY a.order_id, c.so, f.uuid, f.uuids, f.n_cfdi, f.total, f.subtotal,
          f.discount,
          f.taxes, f.receiver_rfc, f.receiver_name, f.receiver_cfdi_key,
          f.receiver_tax_regime, f.receiver_zip, f.forma_pago, f.metodo_pago,
-         f.date, f.series, f.folios
+         f.date, f.date_max, f.series, f.folios
 HAVING cfdi_total > 0
 ORDER BY posted_date DESC
-"""
+""".replace('{SIN_GENERICO}', SIN_GENERICO_REEMPLAZADO)
 
 
 def filtro_alcance():
@@ -782,13 +849,14 @@ SELECT uuid, total, subtotal, IFNULL(discount, 0) AS discount,
        invoice AS folio, receiver_rfc, receiver_name, receiver_cfdi_key,
        receiver_tax_regime, receiver_tax_residence AS receiver_zip,
        payment_type AS forma_pago, payment_method AS metodo_pago
-FROM somos_reyes.amz_b2b_invoices
+FROM somos_reyes.amz_b2b_invoices x
 WHERE order_id = %s
   AND receipt_type = 'I'
   AND (status IS NULL OR status <> 'CANCEL')
   AND (cancellation_date IS NULL OR cancellation_date = '')
+  {SIN_GENERICO}
 ORDER BY date, invoice
-"""
+""".replace('{SIN_GENERICO}', SIN_GENERICO_REEMPLAZADO)
 
 
 def leer_envios(cursor, order_id):
@@ -839,24 +907,43 @@ def emparejar_cfdi_con_envios(cursor, order_id):
     # Emparejamiento por importe. Ambas listas vienen ordenadas por fecha, asi
     # que cuando todos los importes son iguales (el caso frecuente: N piezas
     # del mismo SKU) el orden cronologico ya resuelve.
-    libres = list(range(len(envios)))
-    parejas = []
-    for c in sorted(cfdis, key=lambda x: (str(x['date']), str(x['folio']))):
-        total_cfdi = a_float(c['total'])
-        elegido = None
-        for i in libres:
-            if abs(envios[i]['total'] - total_cfdi) <= TOLERANCIA_TOTAL:
-                elegido = i
-                break
-        if elegido is None:
-            disponibles = ', '.join(f"{envios[i]['total']:,.2f}" for i in libres)
-            return [], (f"El CFDI {c['series']}-{c['folio']} por "
-                        f"{total_cfdi:,.2f} no cuadra con ningun envio "
-                        f"pendiente ({disponibles}).")
-        libres.remove(elegido)
-        parejas.append({'cfdi': c, 'envio': envios[elegido]})
+    #
+    # Promocion pagada por Amazon (Jero, 26-nov: AB-1275/1277, 1290/1313/1314,
+    # 1291/1312 sin importar): el CFDI va por lo que pago el cliente y el envio
+    # por el precio completo. En los tres casos todos los CFDI eran el 85% de
+    # su envio. Si el emparejamiento exacto falla, se intenta con el envio
+    # escalado por la proporcion total (CFDI / envios); cada pareja tiene que
+    # cuadrar igual con la tolerancia de siempre.
+    def emparejar(factor):
+        libres = list(range(len(envios)))
+        parejas = []
+        for c in sorted(cfdis, key=lambda x: (str(x['date']), str(x['folio']))):
+            total_cfdi = a_float(c['total'])
+            elegido = next((i for i in libres
+                            if abs(envios[i]['total'] * factor - total_cfdi) <= TOLERANCIA_TOTAL),
+                           None)
+            if elegido is None:
+                disponibles = ', '.join(f"{envios[i]['total']:,.2f}" for i in libres)
+                return [], (f"El CFDI {c['series']}-{c['folio']} por "
+                            f"{total_cfdi:,.2f} no cuadra con ningun envio "
+                            f"pendiente ({disponibles}).")
+            libres.remove(elegido)
+            parejas.append({'cfdi': c, 'envio': envios[elegido]})
+        return parejas, None
 
-    return parejas, None
+    parejas, motivo = emparejar(1.0)
+    if parejas:
+        return parejas, None
+    total_cfdis = sum(a_float(c['total']) for c in cfdis)
+    total_envios = sum(e['total'] for e in envios)
+    if total_envios > 0 and total_cfdis < total_envios - TOLERANCIA_TOTAL:
+        factor = total_cfdis / total_envios
+        parejas, _ = emparejar(factor)
+        if parejas:
+            log.info(f"{order_id}: CFDI de Amazon emparejados con promocion pagada por "
+                     f"Amazon ({factor:.0%} del precio de los envios).")
+            return parejas, None
+    return [], motivo
 
 
 def total_cobrado_cliente(row):
@@ -993,6 +1080,7 @@ def run_miner(db_conn):
 
     if not rows:
         return {'b2b': 0, 'b2c': 0, 'ya_existian': 0, 'gracia': 0,
+                'business_sin_cfdi': 0, 'generico_espera': 0,
                 'multi_cfdi': [], 'split_fallido': [], 'refrescadas': 0}
 
     # posted_date viene en hora de CDMX (QUERY_LOTE resta las 6 h).
@@ -1004,6 +1092,7 @@ def run_miner(db_conn):
                  f"{corte_gracia:%Y-%m-%d} se factura sin gracia y con fecha "
                  f"{corte_gracia - timedelta(days=1):%Y-%m-%d} (incluye DEFERRED).")
     res = {'b2b': 0, 'b2c': 0, 'ya_existian': 0, 'gracia': 0,
+           'business_sin_cfdi': 0, 'generico_espera': 0,
            'multi_cfdi': [], 'split_fallido': [], 'refrescadas': 0}
     w = db_conn.cursor()
     # Cursor aparte, con diccionario, para las consultas de desglose de las
@@ -1055,8 +1144,17 @@ def run_miner(db_conn):
             continue
         es_nueva = ya is None
 
-        tipo = 'B2B' if es_b2b else 'B2C_PUBLICO_GENERAL'
-        status = 'PENDING_B2B_LINK' if es_b2b else 'PENDING_WB_INVOICE'
+        # Orden Business sin CFDI de Amazon: la factura solo Amazon. No se
+        # emite a publico general; se espera el CFDI (Jero, 8-nov-2026).
+        es_business = es_b2b or int(row.get('is_business_order') or 0) == 1
+        tipo = 'B2B' if es_business else 'B2C_PUBLICO_GENERAL'
+        if es_b2b:
+            status = 'PENDING_B2B_LINK'
+        elif es_business:
+            status = 'B2B_SIN_CFDI'
+            res['business_sin_cfdi'] += 1
+        else:
+            status = 'PENDING_WB_INVOICE'
 
         # Referencia de importe. En B2B manda el CFDI que YA emitio Amazon, no
         # nuestra suma de transacciones: el comprobante fiscal existe y su
@@ -1064,6 +1162,7 @@ def run_miner(db_conn):
         # referencia es la suma de las transacciones liberadas.
         n_cfdi = int(row['amz_cfdi_count'] or 0)
         desglose = None
+        motivo_split = None
         if es_b2b:
             importe_ref = a_float(row['amz_cfdi_total'])
             # Cruce independiente sobre la BASE, contra una fuente distinta:
@@ -1093,6 +1192,7 @@ def run_miner(db_conn):
                     w_dict, row['mkp_order_id'])
                 if not desglose:
                     status = 'B2B_SPLIT_MISMATCH'
+                    motivo_split = motivo
                     res['split_fallido'].append(
                         f"{row['mkp_order_id']} ({row['odoo_so_name']}): {motivo}")
                 else:
@@ -1104,16 +1204,30 @@ def run_miner(db_conn):
         else:
             importe_ref = a_float(row['cfdi_total'])
 
+        # CFDI generico de Amazon: se espera la posible refactura nominativa
+        # antes de vincularlo (ver CFDI GENERICO Y NOMINATIVO).
+        if status == 'PENDING_B2B_LINK' and                 (row.get('receiver_rfc') or '').strip().upper() == RFC_GENERICO:
+            fecha_cfdi = row.get('amz_cfdi_date_max') or row.get('amz_cfdi_date')
+            if isinstance(fecha_cfdi, str):
+                try:
+                    fecha_cfdi = datetime.strptime(fecha_cfdi[:19], '%Y-%m-%d %H:%M:%S')
+                except ValueError:
+                    fecha_cfdi = None
+            if fecha_cfdi and (hoy - fecha_cfdi).total_seconds() < GENERICO_ESPERA_HORAS * 3600:
+                status = 'B2B_GENERICO_ESPERA'
+                res['generico_espera'] += 1
+
         # Periodo de gracia: solo aplica a B2C. Si Amazon ya emitio el CFDI no
-        # hay nada que esperar.
-        if not es_b2b and row['posted_date']:
+        # hay nada que esperar. Se cuenta desde la compra; si amazon_orders no
+        # trae PurchaseDate, desde el cobro.
+        if not es_business and row['posted_date']:
             posted = row['posted_date']
             if isinstance(posted, str):
                 posted = datetime.strptime(posted[:19], '%Y-%m-%d %H:%M:%S')
             venta = row.get('purchase_date') or posted
             if isinstance(venta, str):
                 venta = datetime.strptime(venta[:19], '%Y-%m-%d %H:%M:%S')
-            if (hoy - posted).days < GRACE_DAYS \
+            if (hoy - venta).days < GRACE_DAYS \
                     and not (corte_gracia and venta < corte_gracia):
                 status = 'SKIPPED_GRACE'
                 res['gracia'] += 1
@@ -1140,13 +1254,23 @@ def run_miner(db_conn):
               row['amz_cfdi_uuid'], importe_ref,
               construir_raw_json(row, tipo, desglose), status))
         db_conn.commit()
+        if motivo_split:
+            # El motivo quedaba solo en el log de la corrida.
+            w.execute(f"""
+                UPDATE {TBL_BILLING} SET error_log = %s
+                WHERE marketplace = %s AND mkp_order_id = %s
+                  AND status = 'B2B_SPLIT_MISMATCH'
+            """, (f"{motivo_split} Se reevalua en cada corrida.", MARKETPLACE,
+                  row['mkp_order_id']))
+            db_conn.commit()
 
         if not es_nueva:
             # Refrescada, no sembrada: no consume cupo de siembra. El loader
             # la tomara igual, porque busca por status y no por id.
             res['refrescadas'] += 1
             continue
-        if status in ('SKIPPED_GRACE', 'B2B_SPLIT_MISMATCH'):
+        if status in ('SKIPPED_GRACE', 'B2B_SPLIT_MISMATCH', 'B2B_SIN_CFDI',
+                      'B2B_GENERICO_ESPERA'):
             continue
         if es_b2b:
             res['b2b'] += 1
@@ -1156,8 +1280,10 @@ def run_miner(db_conn):
     w.close()
     w_dict.close()
     log.info(f"[MINER] Nuevas -> B2B: {res['b2b']} | B2C: {res['b2c']} | "
-             f"en gracia: {res['gracia']} | refrescadas: {res['refrescadas']} | "
-             f"ya cerradas: {res['ya_existian']}")
+             f"en gracia: {res['gracia']} | Business sin CFDI de Amazon (no se "
+             f"facturan): {res['business_sin_cfdi']} | CFDI generico en espera "
+             f"({GENERICO_ESPERA_HORAS} h): {res['generico_espera']} | refrescadas: "
+             f"{res['refrescadas']} | ya cerradas: {res['ya_existian']}")
 
     if res['multi_cfdi']:
         log.info(f"[MINER] {len(res['multi_cfdi'])} orden(es) con varios CFDI "
@@ -1175,8 +1301,95 @@ def run_miner(db_conn):
             f":warning: *{len(res['split_fallido'])} orden(es) de Amazon con "
             f"varios CFDI que no cuadran con sus envios*. No se facturaron: "
             f"repartir mal una orden entre dos comprobantes es un error "
-            f"fiscal. Requieren revision manual.")
+            f"fiscal. Se reevaluan en cada corrida (suele ser un envio que "
+            f"Amazon aun no libera); si persisten varios dias, revisar a mano.")
+
+    if not CON_ALCANCE:
+        res['sin_so'] = sembrar_sin_so(db_conn)
     return res
+
+
+# =============================================================================
+# ORDENES COBRADAS SIN SO EN ODOO (hoja A2 de la auditoria del 8-nov-2026)
+# =============================================================================
+# QUERY_LOTE exige la SO (c.so IS NOT NULL), asi que una orden que Amazon cobro
+# y que Yuju nunca bajo a Odoo no aparecia en ningun lado: ni fila de control
+# ni alerta. Al 8-nov eran 32 (del 3 al 8-oct). Ahora se siembran como
+# NO_SO_IN_ODOO y se avisa por Slack. La SO la crea Yuju, nunca este script.
+# NO_SO_IN_ODOO es refrescable: cuando la SO aparece en el puente, el miner la
+# pasa a pendiente y se factura sola.
+# =============================================================================
+QUERY_SIN_SO = """
+SELECT a.order_id,
+       MIN(DATE_SUB(a.posted_date, INTERVAL 6 HOUR)) AS posted_date,
+       (SELECT MAX(CASE WHEN o.OrderTotalCurrency = 'MXN' AND o.OrderTotalAmount > 0
+                        THEN CAST(o.OrderTotalAmount AS DECIMAL(14,2)) END)
+          FROM somos_reyes.amazon_orders o
+         WHERE o.AmazonOrderId = a.order_id)        AS order_total,
+       (SELECT MAX(s.name) FROM somos_reyes.odoo_new_sale_order_live s
+         WHERE s.channel_order_reference = a.order_id) AS so_en_replica
+FROM somos_reyes.amz_transactions a
+WHERE a.description = 'Order Payment'
+  AND a.transaction_status <> 'DEFERRED'
+  AND a.order_id IS NOT NULL
+  AND DATE(DATE_SUB(a.posted_date, INTERVAL 6 HOUR)) >= %s
+  {FILTRO_FIN}
+  AND NOT EXISTS (SELECT 1 FROM somos_reyes.odoo_master_txns_c c
+                  WHERE c.marketplace_order_id = a.order_id
+                    AND c.order_id IS NOT NULL)
+GROUP BY a.order_id
+"""
+
+
+def sembrar_sin_so(db_conn):
+    """Siembra NO_SO_IN_ODOO para las ordenes cobradas sin SO y avisa de las
+    nuevas. Devuelve cuantas hay en total en la ventana."""
+    params = [AMZ_START_DATE]
+    if AMZ_END_DATE:
+        sql = QUERY_SIN_SO.replace(
+            '{FILTRO_FIN}', 'AND DATE(DATE_SUB(a.posted_date, INTERVAL 6 HOUR)) < %s')
+        params.append(AMZ_END_DATE)
+    else:
+        sql = QUERY_SIN_SO.replace('{FILTRO_FIN}', '')
+    cur = db_conn.cursor(dictionary=True)
+    cur.execute(sql, tuple(params))
+    filas = cur.fetchall()
+
+    nuevas = []
+    for f in filas:
+        nota = "Amazon cobro la orden y no hay SO en Odoo: la crea Yuju."
+        if f['so_en_replica']:
+            nota += (f" La replica odoo_new_sale_order_live si tiene "
+                     f"{f['so_en_replica']}: revisar el puente odoo_master_txns_c.")
+        raw = json.dumps({
+            'log_conciliacion': {'amazon_order_id': f['order_id'], 'odoo_so': None,
+                                 'tipo': None},
+            'amazon': {'posted_date': str(f['posted_date']),
+                       'order_total_cliente': a_float(f['order_total']) or None},
+            'generado_por': '01_amz_billing.py (sembrar_sin_so)',
+            'generado_en': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        }, ensure_ascii=False, default=str)
+        # INSERT IGNORE: si la orden ya tiene fila (en cualquier estado) no se toca.
+        cur.execute(f"""
+            INSERT IGNORE INTO {TBL_BILLING}
+                (marketplace, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount,
+                 xml_data, raw_json, status, retry_count, retry_count_loader, error_log)
+            VALUES (%s, %s, NULL, NULL, %s, NULL, %s, 'NO_SO_IN_ODOO', 0, 0, %s)
+        """, (MARKETPLACE, f['order_id'], a_float(f['order_total']), raw, nota))
+        if cur.rowcount:
+            nuevas.append(f"{f['order_id']} ({f['posted_date']:%Y-%m-%d}, "
+                          f"${a_float(f['order_total']):,.2f})")
+    db_conn.commit()
+    cur.close()
+
+    log.info(f"[MINER] Ordenes cobradas sin SO en Odoo: {len(filas)} en la ventana "
+             f"({len(nuevas)} nuevas). Quedan en NO_SO_IN_ODOO hasta que Yuju cree la SO.")
+    if nuevas:
+        notify_slack(
+            f":warning: *{len(nuevas)} orden(es) de Amazon cobradas sin SO en Odoo* "
+            f"(`{KESTRA_EXECUTION_ID}`). Yuju debe crear la SO; en cuanto exista, "
+            f"la orden se factura sola.\n" + '\n'.join(nuevas[:15]))
+    return len(filas)
 
 
 # =============================================================================
@@ -1226,6 +1439,252 @@ def reabrir_b2b_pg(db_conn):
         log.info(f"[LOADER] {cursor.rowcount} B2B con factura a publico general se "
                  f"reevaluan (se vinculan si ya se cancelo la factura).")
     cursor.close()
+
+
+# =============================================================================
+# ORDENES CUYA FACTURA SE CANCELO SIN REEMPLAZO
+# =============================================================================
+# ODOO_INVOICED y ALREADY_ODOO_INVOICED son finales: si despues alguien cancela
+# la factura, nadie vuelve a ver la orden. Casos de la auditoria del 8-nov:
+#   * SO10364915 y SO10364778: cancelada en el saneamiento del 1-3 nov y sin
+#     factura de reemplazo (hoja A1).
+#   * Business facturada a publico general o por el portal (hojas A4 y A6):
+#     Finanzas cancela nuestra factura y el flujo debe vincular el CFDI de
+#     Amazon "en cualquier mes" (flujo v3, paso 3).
+# Cada corrida busca en Odoo las facturas canceladas en los ultimos
+# AMZ_REABRIR_DIAS dias. Si la SO ya no tiene ninguna factura viva, la fila
+# vuelve a pendiente: B2B con datos del CFDI -> PENDING_B2B_LINK; lo demas ->
+# PENDING_WB_INVOICE, y detectar_b2b_tardio() la manda a PENDING_B2B_LINK o a
+# B2B_SIN_CFDI si es Business. La B2C se reemite con relacion de sustitucion
+# (04) con la cancelada: flujo v3, paso 1.
+# =============================================================================
+REABRIR_DIAS = int(os.getenv('AMZ_REABRIR_DIAS', '30'))
+SUSTITUCION = os.getenv('AMZ_SUSTITUCION', '1').strip() == '1'
+ESTADOS_FINALES_REABRIBLES = ('ODOO_INVOICED', 'ALREADY_ODOO_INVOICED')
+
+
+def reabrir_facturas_canceladas(odoo, db_conn):
+    """Devuelve la lista '<SO>: <factura cancelada> -> <estado nuevo>'."""
+    desde = (datetime.utcnow() - timedelta(days=REABRIR_DIAS)).strftime('%Y-%m-%d %H:%M:%S')
+    canceladas = odoo.execute_kw(
+        'account.move', 'search_read',
+        [[('move_type', '=', 'out_invoice'), ('state', '=', 'cancel'),
+          ('write_date', '>=', desde), ('invoice_origin', '!=', False)]],
+        {'fields': ['name', 'invoice_origin', 'l10n_mx_edi_cfdi_uuid'],
+         'order': 'write_date asc, id asc'})
+    por_so = {}
+    for f in canceladas:
+        origen = (f.get('invoice_origin') or '').strip()
+        if origen and ',' not in origen:      # una global no se reabre
+            por_so[origen] = f                # se queda la ultima cancelada
+    if not por_so:
+        return []
+
+    cur = db_conn.cursor(dictionary=True)
+    sos, filas = list(por_so), []
+    for i in range(0, len(sos), 500):
+        lote = sos[i:i + 500]
+        cur.execute(f"""
+            SELECT id, mkp_order_id, odoo_so_name, status, raw_json
+            FROM {TBL_BILLING}
+            WHERE marketplace = %s
+              AND status IN ({', '.join(['%s'] * len(ESTADOS_FINALES_REABRIBLES))})
+              AND odoo_so_name IN ({', '.join(['%s'] * len(lote))})
+        """, (MARKETPLACE, *ESTADOS_FINALES_REABRIBLES, *lote))
+        filas += cur.fetchall()
+    if not filas:
+        cur.close()
+        return []
+
+    # Filtro barato antes del detalle: las SO que ya tienen otra factura 1 a 1
+    # viva (el caso de casi todo el saneamiento del 1-3 nov) no se revisan.
+    con_viva = set()
+    candidatas = [f['odoo_so_name'] for f in filas]
+    for i in range(0, len(candidatas), 500):
+        for m in odoo.execute_kw(
+                'account.move', 'search_read',
+                [[('move_type', '=', 'out_invoice'), ('state', '!=', 'cancel'),
+                  ('invoice_origin', 'in', candidatas[i:i + 500])]],
+                {'fields': ['invoice_origin']}):
+            con_viva.add(m['invoice_origin'])
+
+    reabiertas = []
+    for fila in filas:
+        so_name = fila['odoo_so_name']
+        if so_name in con_viva:
+            continue
+        # Detalle con la misma regla del loader: ref AUTOINV, factura global
+        # ligada a la SO y NC que netean.
+        so = buscar_so(odoo, so_name)
+        if not so:
+            continue
+        netas, _ = netear_con_nc(odoo, so, facturas_existentes(odoo, so_name, so))
+        if netas:
+            continue
+        try:
+            raw = json.loads(fila['raw_json'] or '{}') or {}
+        except (ValueError, TypeError):
+            raw = {}
+        es_b2b = ((raw.get('log_conciliacion') or {}).get('tipo') == 'B2B'
+                  and raw.get('cfdi_amazon_business'))
+        nuevo = 'PENDING_B2B_LINK' if es_b2b else 'PENDING_WB_INVOICE'
+        cancelada = por_so[so_name]
+        uuid_previo = cancelada.get('l10n_mx_edi_cfdi_uuid') or None
+        cur.execute(f"""
+            UPDATE {TBL_BILLING}
+            SET status = %s, retry_count_loader = 0, processed_at = NOW(),
+                raw_json = JSON_SET(COALESCE(raw_json, '{{}}'), '$.sustituye_uuid', %s),
+                error_log = %s
+            WHERE id = %s AND status = %s
+        """, (nuevo, None if es_b2b else uuid_previo,
+              f"REABIERTA {datetime.now():%Y-%m-%d}: {cancelada['name']} se cancelo y "
+              f"la SO no tiene factura viva.", fila['id'], fila['status']))
+        if cur.rowcount:
+            reabiertas.append(f"{so_name}: {cancelada['name']} -> {nuevo}")
+    db_conn.commit()
+    cur.close()
+    if reabiertas:
+        log.warning(f"[LOADER] {len(reabiertas)} orden(es) con la factura cancelada y "
+                    f"sin reemplazo vuelven a pendiente.")
+    return reabiertas
+
+
+# =============================================================================
+# ALERTA: CFDI CANCELADO ANTE EL SAT CON EL ASIENTO PUBLICADO
+# =============================================================================
+# Jero, 17-nov-2026: el cron de Odoo que actualiza el estado SAT no cancela el
+# asiento si el periodo esta bloqueado (except UserError: pass) y no vuelve a
+# revisar el documento. Seis facturas de septiembre quedaron asi (hoja A5).
+# Aviso a nivel compania (todos los equipos, facturas, NC y pagos): solo
+# avisa, no corrige.
+# =============================================================================
+
+def alertar_sat_cancelado_vivo(odoo):
+    """Cuenta los documentos con estado SAT cancelado y asiento publicado y
+    avisa por Slack. Nunca rompe la corrida: si el campo no existe o no se
+    puede buscar, solo lo registra."""
+    try:
+        campos = odoo.execute_kw('account.move', 'fields_get',
+                                 [['l10n_mx_edi_cfdi_sat_state']],
+                                 {'attributes': ['selection']})
+        opciones = (campos.get('l10n_mx_edi_cfdi_sat_state') or {}).get('selection') or []
+        clave = next((k for k, _ in opciones if str(k).startswith('cancel')), None)
+        if not clave:
+            log.warning("[ALERTA SAT] l10n_mx_edi_cfdi_sat_state sin opcion 'cancelado'; "
+                        "no se revisa.")
+            return []
+        dominio = [('l10n_mx_edi_cfdi_sat_state', '=', clave), ('state', '=', 'posted')]
+        total = odoo.execute_kw('account.move', 'search_count', [dominio])
+        if not total:
+            return []
+        docs = odoo.execute_kw('account.move', 'search_read', [dominio],
+                               {'fields': ['name', 'date', 'amount_total'],
+                                'order': 'date asc', 'limit': 15})
+    except Exception as e:
+        log.warning(f"[ALERTA SAT] No se pudo revisar: {e}")
+        return []
+    lista = [f"{d['name']} ({d['date']}, ${a_float(d['amount_total']):,.2f})" for d in docs]
+    log.warning(f"[ALERTA SAT] {total} documento(s) con CFDI cancelado ante el SAT y el "
+                f"asiento publicado: {', '.join(lista)}")
+    notify_slack(
+        f":rotating_light: *{total} documento(s) en Odoo con el CFDI cancelado ante el "
+        f"SAT y el asiento todavia publicado* (todas las areas). El cron no los "
+        f"cancela si el periodo esta bloqueado. Contabilidad: cancelar el asiento.\n"
+        + '\n'.join(lista))
+    return lista
+
+
+def alertar_generico_reemplazado(odoo, db_conn):
+    """Facturas de Odoo vinculadas a un CFDI generico de Amazon que despues fue
+    reemplazado por uno nominativo de la misma orden y el mismo importe (ver
+    CFDI GENERICO Y NOMINATIVO). Hay que revincular la factura al nominativo.
+    Solo avisa; nunca rompe la corrida. Devuelve la lista de casos."""
+    try:
+        cur = db_conn.cursor(dictionary=True)
+        cur.execute("""
+            SELECT g.uuid AS generico, g.order_id,
+                   CONCAT(n.series, '-', n.invoice) AS nominativo, n.receiver_rfc
+            FROM somos_reyes.amz_b2b_invoices g
+            JOIN somos_reyes.amz_b2b_invoices n
+              ON n.order_id = g.order_id AND n.receipt_type = 'I'
+             AND n.receiver_rfc <> 'XAXX010101000' AND ABS(n.total - g.total) <= 1
+             AND (n.status IS NULL OR n.status <> 'CANCEL')
+             AND (n.cancellation_date IS NULL OR n.cancellation_date = '')
+            WHERE g.receipt_type = 'I' AND g.receiver_rfc = 'XAXX010101000'
+        """)
+        pares = {normalizar_uuid(r['generico']): r for r in cur.fetchall() if r['generico']}
+        cur.close()
+        if not pares:
+            return []
+        lista = list(pares)
+        facturas = odoo.execute_kw('account.move', 'search_read',
+                                   [[('state', '=', 'posted'),
+                                     ('l10n_mx_edi_cfdi_uuid', 'in', lista + [u.lower() for u in lista])]],
+                                   {'fields': ['name', 'invoice_origin', 'l10n_mx_edi_cfdi_uuid']})
+    except Exception as e:
+        log.warning(f"[ALERTA GENERICO] No se pudo revisar: {e}")
+        return []
+    casos = []
+    for f in facturas:
+        r = pares.get(normalizar_uuid(f['l10n_mx_edi_cfdi_uuid']))
+        if r:
+            casos.append(f"{f['name']} ({f['invoice_origin']}, orden {r['order_id']}) -> "
+                         f"nominativo {r['nominativo']} {r['receiver_rfc']}")
+    if casos:
+        log.warning(f"[ALERTA GENERICO] {len(casos)} factura(s) vinculadas a un CFDI generico de "
+                    f"Amazon ya reemplazado por uno nominativo: {'; '.join(casos[:15])}")
+        notify_slack(f":warning: *{len(casos)} factura(s) de Amazon vinculadas a un CFDI generico "
+                     f"(XAXX010101000) que Amazon reemplazo por uno nominativo.* Regla de Finanzas: "
+                     f"sobrevive el nominativo. Revincular:\n" + '\n'.join(casos[:15]))
+    return casos
+
+
+# =============================================================================
+# MARCA DE AMAZON BUSINESS EN LA SO (Demian, Tech, 24-nov)
+# =============================================================================
+# El portal de autofacturacion bloquea las SO con is_amazon_business = True
+# (campo nuevo del modulo wb_data_autoinvoice). Yuju no lo llena: aqui se marca
+# con amazon_orders.IsBusinessOrder, que existe desde que la orden esta
+# Pending (antes de que Amazon la cobre). Solo pone True, nunca lo quita. Si el
+# campo no existe todavia en Odoo, no hace nada. Nunca rompe la corrida.
+# =============================================================================
+MARCA_BUSINESS_DIAS = int(os.getenv('AMZ_MARCA_BUSINESS_DIAS', '45'))
+
+
+def marcar_business_en_so(odoo, db_conn):
+    """Devuelve cuantas SO se marcaron."""
+    try:
+        campos = odoo.execute_kw('sale.order', 'fields_get', [['is_amazon_business']],
+                                 {'attributes': ['type']})
+        if 'is_amazon_business' not in campos:
+            log.info("[BUSINESS] sale.order no tiene is_amazon_business; no se marca.")
+            return 0
+        cur = db_conn.cursor()
+        cur.execute("""
+            SELECT DISTINCT s.name
+            FROM somos_reyes.amazon_orders o
+            JOIN somos_reyes.odoo_new_sale_order_live s
+              ON s.channel_order_reference = o.AmazonOrderId
+            WHERE o.IsBusinessOrder = 1
+              AND o.PurchaseDate >= NOW() - INTERVAL %s DAY
+        """, (MARCA_BUSINESS_DIAS,))
+        nombres = [r[0] for r in cur.fetchall() if r[0]]
+        cur.close()
+        marcadas = 0
+        for i in range(0, len(nombres), 500):
+            ids = odoo.execute_kw('sale.order', 'search',
+                                  [[('name', 'in', nombres[i:i + 500]),
+                                    ('is_amazon_business', '=', False)]])
+            if ids:
+                odoo.execute_kw('sale.order', 'write', [ids, {'is_amazon_business': True}],
+                                {'context': {'tracking_disable': True}})
+                marcadas += len(ids)
+        log.info(f"[BUSINESS] {len(nombres)} SO Business en {MARCA_BUSINESS_DIAS} dias; "
+                 f"{marcadas} marcadas ahora con is_amazon_business.")
+        return marcadas
+    except Exception as e:
+        log.warning(f"[BUSINESS] No se pudo marcar is_amazon_business: {e}")
+        return 0
 
 
 def _fetch_por_status(cursor, status, limite, orden):
@@ -1363,14 +1822,43 @@ def detectar_b2b_tardio(db_conn, records):
     cursor = db_conn.cursor()
     cursor.execute(f"""
         SELECT order_id, MIN(uuid)
-        FROM somos_reyes.amz_b2b_invoices
+        FROM somos_reyes.amz_b2b_invoices x
         WHERE order_id IN ({marcas})
           AND receipt_type = 'I'
           AND (status IS NULL OR status <> 'CANCEL')
           AND (cancellation_date IS NULL OR cancellation_date = '')
+          {SIN_GENERICO_REEMPLAZADO}
         GROUP BY order_id
     """, tuple(ids))
     con_cfdi = dict(cursor.fetchall())
+
+    # Orden Business sin CFDI de Amazon: tampoco se emite a publico general
+    # (Jero, 8-nov-2026). Cubre filas que el miner ya no relee (fuera de su
+    # ventana) o que quedaron PENDING_WB_INVOICE antes de esta regla.
+    sin_cfdi = [r['mkp_order_id'] for r in candidatos
+                if r['mkp_order_id'] not in con_cfdi]
+    business = set()
+    if sin_cfdi:
+        cursor.execute(f"""
+            SELECT AmazonOrderId FROM somos_reyes.amazon_orders
+            WHERE AmazonOrderId IN ({', '.join(['%s'] * len(sin_cfdi))})
+            GROUP BY AmazonOrderId
+            HAVING MAX(IFNULL(IsBusinessOrder, 0)) = 1
+        """, tuple(sin_cfdi))
+        business = {f[0] for f in cursor.fetchall()}
+    if business:
+        for r in candidatos:
+            if r['mkp_order_id'] not in business:
+                continue
+            cursor.execute(f"""
+                UPDATE {TBL_BILLING}
+                SET status = 'B2B_SIN_CFDI', error_log = %s, processed_at = NOW()
+                WHERE id = %s AND status = 'PENDING_WB_INVOICE'
+            """, ('Orden Amazon Business sin CFDI de Amazon: la factura solo '
+                  'Amazon. No se emite a publico general.', r['id']))
+        db_conn.commit()
+        log.warning(f"[LOADER] {len(business)} orden(es) Business sin CFDI de "
+                    f"Amazon estaban como B2C. Pasan a B2B_SIN_CFDI; no se facturan.")
 
     if con_cfdi:
         for r in candidatos:
@@ -1390,7 +1878,7 @@ def detectar_b2b_tardio(db_conn, records):
                     f"tienen CFDI vivo de Amazon. Reclasificadas a "
                     f"PENDING_B2B_LINK; no se facturan en esta corrida.")
     cursor.close()
-    return set(con_cfdi.keys())
+    return set(con_cfdi.keys()) | business
 
 
 def buscar_so(odoo, so_name):
@@ -1752,6 +2240,68 @@ def religar_kits(odoo, inv_id, religar, so_name):
                         f"{linea['id']}: {e}")
 
 
+# =============================================================================
+# LINEA DE ENVIO EN LA SO -- Jero, 8-dic-2026, punto 8
+# =============================================================================
+# Yuju no pone la linea de envio en la SO; 01 agrega C-ENVIO solo en la
+# factura (85 facturas desde octubre quedaron con una linea suelta). Finanzas
+# pide insertar la linea en la SO y ligarla a la factura. Las SO son de Yuju y
+# estan bloqueadas: se desbloquea, se agrega la linea, se liga y se vuelve a
+# bloquear. APAGADO por defecto (AMZ_ENVIO_EN_SO=0) hasta el OK de Tech (Will y
+# Demian): una resincronizacion de Yuju podria tocar la SO.
+# Las SO canceladas no se tocan (Demian, 8-dic: las 80 confirmadas se ligaron;
+# las 5 canceladas esperan su NC tipo A).
+# =============================================================================
+ENVIO_EN_SO = os.getenv('AMZ_ENVIO_EN_SO', '0').strip() == '1'
+
+
+def ligar_envio_a_so(odoo, so_id, inv_id, producto_envio):
+    """Inserta en la SO la linea C-ENVIO de una factura PUBLICADA y la liga.
+    Devuelve (sale_line_id, None) o (None, motivo). Nunca toca el asiento."""
+    l_inv = odoo.execute_kw('account.move.line', 'search_read',
+                            [[('move_id', '=', inv_id), ('display_type', '=', 'product'),
+                              ('product_id', '=', producto_envio), ('sale_line_ids', '=', False)]],
+                            {'fields': ['id', 'name', 'quantity', 'price_unit', 'tax_ids']})
+    if len(l_inv) != 1:
+        return None, f"la factura tiene {len(l_inv)} lineas C-ENVIO sin ligar"
+    l_inv = l_inv[0]
+    so = odoo.execute_kw('sale.order', 'read', [[so_id]], {'fields': ['name', 'state', 'locked']})[0]
+    # SO cancelada: no se le agregan lineas. Su factura espera la NC tipo A,
+    # que la revierte completa con el envio (criterio de Tech, 8-dic-2026).
+    if so.get('state') == 'cancel':
+        return None, 'SO cancelada: no se toca (la factura espera su NC tipo A)'
+    # Si la SO ya trae una linea de envio sin facturar, se liga a esa.
+    previa = odoo.execute_kw('sale.order.line', 'search_read',
+                             [[('order_id', '=', so_id), ('product_id', '=', producto_envio)]],
+                             {'fields': ['id', 'product_uom_qty', 'qty_invoiced']})
+    libre = next((l for l in previa if l['qty_invoiced'] < l['product_uom_qty']), None)
+    bloqueada = bool(so.get('locked'))
+    try:
+        if libre:
+            sale_line_id = libre['id']
+        else:
+            if bloqueada:
+                ejecutar_sin_retorno(odoo, 'sale.order', 'action_unlock', [so_id])
+            sale_line_id = odoo.execute_kw('sale.order.line', 'create', [{
+                'order_id': so_id, 'product_id': producto_envio, 'name': l_inv['name'],
+                'product_uom_qty': l_inv['quantity'], 'price_unit': l_inv['price_unit'],
+                'tax_id': [(6, 0, l_inv['tax_ids'])], 'sequence': 999}],
+                {'context': {'tracking_disable': True}})
+            # Servicio: se marca entregado para que la SO no quede "por facturar".
+            try:
+                odoo.execute_kw('sale.order.line', 'write', [[sale_line_id], {'qty_delivered': l_inv['quantity']}])
+            except Exception as e:
+                log.info(f"{so['name']}: qty_delivered de C-ENVIO no editable ({e}); se deja el calculado.")
+        odoo.execute_kw('account.move.line', 'write', [[l_inv['id']], {'sale_line_ids': [(4, sale_line_id)]}])
+    finally:
+        if bloqueada and not libre:
+            try:
+                ejecutar_sin_retorno(odoo, 'sale.order', 'action_lock', [so_id])
+            except Exception as e:
+                log.warning(f"{so['name']}: no se pudo volver a bloquear la SO: {e}")
+    return sale_line_id, None
+
+
 def es_kit(odoo, product_id, catalogos):
     """True si el producto tiene lista de materiales tipo kit (phantom)."""
     cache = catalogos.setdefault('kits', {})
@@ -1897,6 +2447,10 @@ def total_estimado(comandos):
 
 def cargar_catalogos(odoo):
     """Cataloga una sola vez lo que despues se consulta por factura."""
+    # IVA al cobro (209.01.001). Si no lo es, ninguna factura sale (FAIL-CLOSED).
+    impuesto = validar_impuesto(odoo)
+    log.info(f"Impuesto {TAX_ID_MARKETPLACES} ({impuesto['name']}): IVA 16% al cobro, "
+             f"transitoria {impuesto['cash_basis_transition_account_id'][1]}.")
     pm = odoo.execute_kw('l10n_mx_edi.payment.method', 'search_read', [[]],
                          {'fields': ['id', 'code']})
     metodos = {p['code']: p['id'] for p in pm}
@@ -1909,9 +2463,16 @@ def cargar_catalogos(odoo):
     if not envio:
         log.warning(f"No existe el producto {PRODUCTO_ENVIO}: las facturas con "
                     f"envio cobrado y SO sin envio saldran en TOTAL_DIFF.")
+    diario_b2b = odoo.execute_kw('account.journal', 'search',
+                                 [[('code', '=', B2B_JOURNAL_CODE), ('type', '=', 'sale')]],
+                                 {'limit': 1}) if B2B_JOURNAL_CODE else []
+    if B2B_JOURNAL_CODE and not diario_b2b:
+        log.warning(f"No existe el diario de ventas {B2B_JOURNAL_CODE}: los CFDI de "
+                    f"Amazon Business se registran en el diario por defecto.")
     return {'formas_pago': metodos, 'mx_country_id': mx[0] if mx else False,
             'cuenta_merc_no_enviada': get_account_id(odoo, ACCOUNT_MERC_NO_ENVIADA),
-            'producto_envio': envio[0] if envio else None}
+            'producto_envio': envio[0] if envio else None,
+            'diario_b2b': diario_b2b[0] if diario_b2b else None}
 
 
 def extraer_desglose_b2b(record):
@@ -2040,8 +2601,14 @@ def resolver_partner_b2b(odoo, cfdi, so, catalogos, cache):
     y el receptor es un dato del SAT, no una suposicion nuestra.
     """
     rfc = (cfdi.get('receiver_rfc') or '').strip().upper()
-    if not rfc or rfc == 'XAXX010101000':
+    if not rfc:
         return None
+    # Desde el 27-nov-2026 Amazon factura TODAS las ordenes Business (Finanzas
+    # cambio el modelo en Seller Central): si el cliente no pidio factura, el
+    # CFDI de Amazon sale a publico en general. Se registra igual, al cliente
+    # Publico en General de Odoo. Antes se apartaba en B2B_NO_RECEPTOR.
+    if rfc == 'XAXX010101000':
+        return PARTNER_ID_PUBLICO_GENERAL
 
     if rfc in cache:
         return cache[rfc]
@@ -2296,6 +2863,109 @@ def evaluar_promo_amazon(record, parte):
             'excedente': round(transacciones - estimado, 2)}
 
 
+# =============================================================================
+# LIBERACION PARCIAL (B2C) -- Jero, hoja de ruta del 24-nov, punto 8
+# =============================================================================
+# Amazon libera por pieza. Al sexto dia de la compra una orden de 2 piezas
+# puede tener solo una liberada: la SO (lo que pago el cliente, 3,398.00) no
+# cuadra con las transacciones (1,699.00) y caia en TOTAL_DIFF, que es final.
+# Al 24-nov eran 102 ordenes de noviembre, casi todas asi.
+#
+# REGLA (opcion C, aprobada por Finanzas):
+#   1. La SO coincide con lo que pago el cliente (+-TOLERANCIA_TOTAL) y es
+#      MAYOR que lo liberado. Si fuera menor es promocion de Amazon (arriba).
+#   2. Fuera del cierre: no se factura. Queda en LIBERACION_PARCIAL, que el
+#      miner reevalua en cada corrida; se factura cuando Amazon libera todo.
+#   3. En el cierre (venta del mes anterior): se factura por lo que pago el
+#      cliente, con fecha del ultimo dia del mes. La venta no sale de su mes.
+# =============================================================================
+
+def evaluar_liberacion_parcial(record, parte):
+    """{'cobrado_cliente', 'liberado'} si la orden cumple la regla; si no, None."""
+    try:
+        raw = json.loads(record['raw_json']) if record.get('raw_json') else {}
+    except (ValueError, TypeError):
+        return None
+    cobrado = raw.get('amazon', {}).get('order_total_cliente')
+    if not cobrado:
+        return None
+    estimado, liberado = parte['estimado'], parte['referencia']
+    if abs(estimado - cobrado) > TOLERANCIA_TOTAL:
+        return None                    # la SO no es lo que pago el cliente
+    if estimado <= liberado + TOLERANCIA_TOTAL:
+        return None                    # no falta nada por liberar
+    return {'cobrado_cliente': a_float(cobrado), 'liberado': liberado}
+
+
+# =============================================================================
+# LO QUE PAGO EL CLIENTE, DESDE LA API, CUANDO amazon_orders NO LO TRAE
+# =============================================================================
+# Jero, hoja de ruta del 24-nov, punto 5. amazon_orders guarda la orden cuando
+# esta Pending (sin OrderTotalAmount) y el ETL no siempre la vuelve a leer: al
+# 23-nov eran 54 ordenes desde el 1-oct. Sin ese dato las reglas de promocion
+# y de liberacion parcial no tienen contra que validar (SO10347964,
+# SO10340253). El ETL no es de este repo: aqui se consulta getOrder solo para
+# las ordenes que no cuadran y no traen el total. Solo se usa si la orden ya
+# esta Shipped y en MXN.
+# =============================================================================
+
+def total_cliente_api(db_conn, order_id):
+    """OrderTotal de getOrder (Orders API v0) o None."""
+    try:
+        orden = sp_api_get(sp_api_token(db_conn),
+                           f"/orders/v0/orders/{order_id}").get('payload') or {}
+    except Exception as e:
+        log.warning(f"{order_id}: no se pudo leer la orden en la API: {e}")
+        return None
+    total = orden.get('OrderTotal') or {}
+    if orden.get('OrderStatus') != 'Shipped' or total.get('CurrencyCode') != 'MXN':
+        log.info(f"{order_id}: la API no da un total utilizable "
+                 f"(estado {orden.get('OrderStatus')}, {total}).")
+        return None
+    return a_float(total.get('Amount')) or None
+
+
+def completar_total_cliente(db_conn, record, total):
+    """Mete en el raw_json de ESTA corrida lo que pago el cliente segun la API.
+    No se guarda en la tabla: el miner lo vuelve a leer de amazon_orders."""
+    try:
+        raw = json.loads(record['raw_json']) if record.get('raw_json') else {}
+    except (ValueError, TypeError):
+        raw = {}
+    raw.setdefault('amazon', {})['order_total_cliente'] = total
+    raw['amazon']['order_total_fuente'] = 'api'
+    record['raw_json'] = json.dumps(raw, ensure_ascii=False, default=str)
+
+
+# =============================================================================
+# ENVIO EN AMAZON BUSINESS -- Jero, hoja de ruta del 24-nov, punto 6
+# =============================================================================
+# SO10393600: CFDI de Amazon AB-1245 por 793.00; la SO trae 749.00. Los 44.00
+# son el envio que pago el cliente (37.93 + 6.07 de IVA) y que Yuju no pone en
+# la SO. En B2C ya se agregaba C-ENVIO; en B2B la orden caia en TOTAL_DIFF.
+# Se agrega solo si el envio viene en las transacciones y con el la factura
+# queda igual al CFDI de Amazon: el comprobante se importa tal cual.
+# =============================================================================
+
+def envio_b2b(record, estimado, referencia, catalogos, tiene_envio):
+    """{'base', 'iva', 'total'} del envio que falta en una B2B, o None."""
+    if tiene_envio or not catalogos.get('producto_envio'):
+        return None
+    try:
+        imp = (json.loads(record['raw_json']) or {}).get('importes', {})
+    except (ValueError, TypeError):
+        return None
+    base = round(a_float(imp.get('envio_base')), 2)
+    iva = round(a_float(imp.get('envio_iva')), 2)
+    if base <= 0.005:
+        return None
+    if abs(estimado - referencia) <= TOLERANCIA_TOTAL:
+        return None                    # el CFDI de Amazon no cobra el envio aparte
+    if abs(round(estimado + base + iva, 2) - referencia) > TOLERANCIA_TOTAL:
+        return None                    # con el envio tampoco cuadra: TOTAL_DIFF
+    return {'base': base, 'iva': iva, 'total': round(base + iva, 2)}
+
+
 def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache):
     so_name = record['odoo_so_name']
     es_b2b = record['status'] == 'PENDING_B2B_LINK'
@@ -2491,6 +3161,24 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
     # agrega a la FACTURA (401.01.002) por la base e IVA de las transacciones.
     # La SO no se toca: es de Yuju. Solo B2C de factura unica; en B2B manda
     # el CFDI de Amazon.
+    #
+    # Antes: si amazon_orders no trae lo que pago el cliente y la SO no cuadra
+    # con lo liberado, se pregunta a la API (ver total_cliente_api).
+    if not es_b2b and len(partes) == 1:
+        try:
+            sin_total = not (json.loads(record.get('raw_json') or '{}') or {}) \
+                .get('amazon', {}).get('order_total_cliente')
+        except (ValueError, TypeError):
+            sin_total = True
+        if sin_total and abs(total_estimado(partes[0]['lineas'])
+                             - partes[0]['referencia']) > TOLERANCIA_TOTAL:
+            total_api = total_cliente_api(db_conn, record['mkp_order_id'])
+            if total_api:
+                completar_total_cliente(db_conn, record, total_api)
+                partes[0]['total_api'] = total_api
+                log.info(f"{so_name}: amazon_orders sin OrderTotal; la API dice que "
+                         f"el cliente pago {total_api:,.2f}.")
+
     if not es_b2b and len(partes) == 1:
         lineas0 = partes[0]['lineas']
         envio = envio_por_facturar(
@@ -2511,6 +3199,19 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
                 partes[0]['referencia'] = round(partes[0]['referencia'] + envio['total'], 2)
             log.info(f"{so_name}: la SO no trae el envio que cobro Amazon; se "
                      f"agrega C-ENVIO {envio['total']:,.2f} (fuente: {envio['fuente']}).")
+
+    # B2B de un solo CFDI: el envio que la SO no trae, si con el la factura
+    # queda igual al CFDI de Amazon (ver envio_b2b).
+    if es_b2b and len(partes) == 1:
+        lineas0 = partes[0]['lineas']
+        envio = envio_b2b(
+            record, total_estimado(lineas0), partes[0]['referencia'], catalogos,
+            any(c[2].get('product_id') == catalogos.get('producto_envio') for c in lineas0))
+        if envio:
+            lineas0.append(comando_envio(envio['base'], catalogos))
+            partes[0]['envio_agregado'] = envio['total']
+            log.info(f"{so_name}: B2B sin el envio que trae el CFDI de Amazon; se "
+                     f"agrega C-ENVIO {envio['total']:,.2f}.")
 
     malas = []
     for parte in partes:
@@ -2534,6 +3235,25 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
                      f"lo que pago el cliente {promo['cobrado_cliente']:,.2f} "
                      f"(transacciones {promo['transacciones']:,.2f}, "
                      f"excedente {promo['excedente']:,.2f}).")
+
+    # Liberacion parcial (ver bloque arriba de evaluar_liberacion_parcial).
+    if malas and not es_b2b and len(partes) == 1:
+        parcial = evaluar_liberacion_parcial(record, partes[0])
+        if parcial and en_cierre_de_mes() and venta_de_mes_anterior(so):
+            partes[0]['parcial'] = parcial
+            partes[0]['referencia'] = parcial['cobrado_cliente']
+            malas = []
+            log.info(f"{so_name}: liberacion parcial en el cierre. Se factura lo que "
+                     f"pago el cliente {parcial['cobrado_cliente']:,.2f} (liberado "
+                     f"{parcial['liberado']:,.2f}).")
+        elif parcial:
+            motivo = (f"Amazon libero {parcial['liberado']:,.2f} de "
+                      f"{parcial['cobrado_cliente']:,.2f} que pago el cliente (la SO "
+                      f"coincide). Se factura al liberarse todo o en el cierre del mes.")
+            update_staging(db_conn, record['id'], 'LIBERACION_PARCIAL', error_log=motivo)
+            stats['liberacion_parcial'].append(f"{so_name}: {motivo}")
+            log.info(f"{so_name}: LIBERACION_PARCIAL. {motivo}")
+            return
 
     if malas:
         detalle = '; '.join(
@@ -2602,6 +3322,13 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
         notas.append("SO_CONFIRMADA: estaba en borrador")
     if len(partes) == 1 and partes[0].get('envio_agregado'):
         notas.append(f"ENVIO_AGREGADO C-ENVIO {partes[0]['envio_agregado']:.2f}")
+    parcial = partes[0].get('parcial') if len(partes) == 1 else None
+    if parcial:
+        notas.append(f"LIBERACION_PARCIAL_CIERRE cliente {parcial['cobrado_cliente']:.2f} "
+                     f"liberado {parcial['liberado']:.2f}")
+    if len(partes) == 1 and partes[0].get('total_api'):
+        notas.append(f"ORDER_TOTAL_API {partes[0]['total_api']:.2f}")
+    cobrado = (promo or parcial or {}).get('cobrado_cliente')
     # cfdi_uuid: en B2B el de Amazon (ya estaba); en B2C el de nuestro timbrado,
     # None si fallo. Todas las facturas, con su UUID, en raw_json.facturas_odoo.
     uuid_wb = next((c['uuid'] for c in creadas if c['uuid']), None)
@@ -2610,7 +3337,7 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
         'ODOO_B2B_LINKED' if es_b2b else 'ODOO_INVOICED',
         cfdi_uuid=record['cfdi_uuid'] if es_b2b else uuid_wb,
         error_log=' | '.join(notas) or None,
-        total_amount=promo['cobrado_cliente'] if promo else None,
+        total_amount=cobrado,
         facturas=[{'factura': c['factura'], 'uuid': c['uuid'], 'fecha': c['fecha'],
                    'timbre': c['timbre'], 'total': c['total_odoo']} for c in creadas])
 
@@ -2975,6 +3702,16 @@ def crear_parte(odoo, db_conn, record, so, parte, account_cxc, stats,
             stats['mes_anterior_fuera_cierre'].append(f"{so_name} (venta {so['date_order']})")
             log.warning(f"{so_name}: venta de un mes anterior facturada fuera del "
                         f"cierre de mes: sale con fecha de hoy.")
+        # Reemision de una factura cancelada (reabrir_facturas_canceladas):
+        # flujo v3, paso 1, "la nueva lleva relacion de sustitucion con la
+        # cancelada".
+        try:
+            sustituye = (json.loads(record.get('raw_json') or '{}') or {}).get('sustituye_uuid')
+        except (ValueError, TypeError):
+            sustituye = None
+        if sustituye and SUSTITUCION:
+            invoice_vals['l10n_mx_edi_cfdi_origin'] = f"04|{sustituye}"
+            log.info(f"{so_name}: reemision con relacion 04 (sustitucion) de {sustituye}.")
 
     # Los valores de arriba son los de publico en general y solo aplican a
     # B2C. En B2B se sustituyen por los del comprobante real: receptor, uso de
@@ -3002,12 +3739,23 @@ def crear_parte(odoo, db_conn, record, so, parte, account_cxc, stats,
         if cfdi.get('metodo_pago'):
             invoice_vals['l10n_mx_edi_payment_policy'] = cfdi['metodo_pago']
 
-        # Fecha del comprobante de Amazon, no la de la corrida.
+        # Fecha del comprobante de Amazon, no la de la corrida. Solo la fecha
+        # de factura: la contable ('date') la calcula Odoo a partir de ella y
+        # respeta la fecha de bloqueo. Si el mes del CFDI ya esta cerrado, el
+        # asiento cae en el primer dia abierto en vez de rechazarse (riesgo
+        # del 18-nov: las Business del portal canceladas despues del cierre).
         fecha_cfdi = str(cfdi.get('date') or '')[:10]
         if len(fecha_cfdi) == 10:
             invoice_vals['invoice_date'] = fecha_cfdi
-            invoice_vals['date'] = fecha_cfdi
             invoice_vals['invoice_date_due'] = fecha_cfdi
+
+        # Diario de los CFDI de Amazon (AMZB) con el nombre del comprobante.
+        if catalogos.get('diario_b2b'):
+            invoice_vals['journal_id'] = catalogos['diario_b2b']
+            serie = str(cfdi.get('series') or '').strip()
+            folio = str(cfdi.get('folio') or '').strip()
+            if serie and folio and ',' not in folio:
+                invoice_vals['name'] = f"{serie}-{folio}"
 
         log.info(f"{so_name}{parte['etiqueta']}: B2B -> receptor "
                  f"{cfdi.get('receiver_rfc')} ({cfdi.get('receiver_name')}) | "
@@ -3066,12 +3814,46 @@ def crear_parte(odoo, db_conn, record, so, parte, account_cxc, stats,
             f"CFDI Amazon Business {cfdi.get('series') or ''}-"
             f"{cfdi.get('folio') or ''} | UUID {uuid_amazon}").strip(' |-')
 
+    # Se confirma LEYENDO que quedaron. INV/2026/286552 (AB-1317, 23-nov): el
+    # write devolvio 502, solo se registro el aviso y la factura se publico
+    # sin UUID. Reescribir los mismos valores es inofensivo, asi que se
+    # reintenta una vez; si sigue sin quedar, el borrador se borra y la orden
+    # va a ERROR. Nunca se publica una B2B sin el UUID de Amazon.
+    def escritura_ok():
+        r = odoo.execute_kw('account.move', 'read', [[inv_id]],
+                            {'fields': ['l10n_mx_edi_cfdi_uuid']})[0]
+        if uuid_amazon and (r['l10n_mx_edi_cfdi_uuid'] or '').upper() != uuid_amazon.upper():
+            return False
+        cuentas = odoo.execute_kw('account.move.line', 'search_read',
+                                  [[('move_id', '=', inv_id),
+                                    ('account_type', '=', 'asset_receivable')]],
+                                  {'fields': ['account_id']})
+        return all(c['account_id'][0] == account_cxc for c in cuentas)
+
     if update_vals:
-        try:
-            odoo.execute_kw('account.move', 'write', [[inv_id], update_vals],
-                            {'context': {'tracking_disable': True}})
-        except OdooWriteUncertain as e:
-            log.warning(f"{so_name}: write incierto de CxC/UUID: {e}")
+        for intento in (1, 2):
+            try:
+                odoo.execute_kw('account.move', 'write', [[inv_id], update_vals],
+                                {'context': {'tracking_disable': True}})
+            except OdooWriteUncertain as e:
+                log.warning(f"{so_name}: write incierto de CxC/UUID (intento {intento}): {e}")
+            except xmlrpc.client.Fault as e:
+                log.warning(f"{so_name}: Odoo rechazo el write de CxC/UUID: {e}")
+            if escritura_ok():
+                break
+        else:
+            try:
+                odoo.execute_kw('account.move', 'unlink', [[inv_id]])
+            except Exception as e:
+                log.error(f"{so_name}: no se pudo borrar el borrador {inv_id}: {e}")
+            # Es un fallo de red, no de datos: vuelve a pendiente y la
+            # siguiente corrida reintenta (hasta 3 veces, retry_count_loader).
+            update_staging(db_conn, record['id'],
+                           'PENDING_B2B_LINK' if es_b2b else 'PENDING_WB_INVOICE',
+                           sumar_retry=True,
+                           error_log='No quedo la CxC de Amazon o el UUID en la factura; '
+                                     'se borro el borrador sin publicar y se reintenta.')
+            return None
 
     # --- B2B, paso 2: el IVA (y el total) tiene que ser el del CFDI ---
     ajuste_cfdi = 0.0
@@ -3196,6 +3978,14 @@ def crear_parte(odoo, db_conn, record, so, parte, account_cxc, stats,
                      f"C-ENVIO por {parte['envio_agregado']:,.2f} (base e IVA de "
                      f"las transacciones de Amazon).")
         stats['envio_agregado'].append(so_name)
+        if ENVIO_EN_SO:
+            try:
+                _, motivo = ligar_envio_a_so(odoo, so['id'], inv_id, catalogos.get('producto_envio'))
+                extra.append('C-ENVIO insertado en la SO y ligado.' if not motivo
+                             else f"C-ENVIO no se ligo a la SO: {motivo}")
+            except Exception as e:
+                log.warning(f"{so_name}: no se pudo insertar C-ENVIO en la SO: {e}")
+                extra.append(f"C-ENVIO no se ligo a la SO: {e}")
     if so['state'] == 'cancel':
         extra.append("SO CANCELADA en Odoo: se factura porque Amazon cobro la "
                      "venta. La nota de credito sale por el flujo de "
@@ -3243,6 +4033,7 @@ def nuevos_stats(reclasificadas_b2b=0):
             'confirmadas': [], 'en_global': [], 'b2b_facturada_pg': [],
             'envio_agregado': [], 'envio_sin_confirmar': [], 'envio_aparte': [],
             'kit_sin_costo': [], 'timbrado_fallido': [], 'mes_anterior_fuera_cierre': [],
+            'liberacion_parcial': [],
             'conciliacion_205': {},
             'reclasificadas_b2b': reclasificadas_b2b,
             'cuota': {'B2B': 0, 'B2C_PUBLICO_GENERAL': 0}}
@@ -3251,6 +4042,13 @@ def nuevos_stats(reclasificadas_b2b=0):
 def run_loader(db_conn):
     reset_stuck_processing(db_conn)
     reabrir_b2b_pg(db_conn)
+    # Odoo se abre antes de leer la cola: la reapertura de facturas canceladas
+    # tiene que consultarlo y sus filas entran en esta misma corrida.
+    odoo = OdooModelProxy(timeout=300)
+    alertar_sat_cancelado_vivo(odoo)
+    alertar_generico_reemplazado(odoo, db_conn)
+    marcar_business_en_so(odoo, db_conn)
+    reabiertas = reabrir_facturas_canceladas(odoo, db_conn)
     records = fetch_pendientes(db_conn)
     if not records:
         log.info("[LOADER] Sin registros pendientes.")
@@ -3266,12 +4064,12 @@ def run_loader(db_conn):
         stats_reclasificadas = len(reclasificadas)
     else:
         stats_reclasificadas = 0
-    odoo = OdooModelProxy(timeout=300)
     account_cxc = get_account_id(odoo, ACCOUNT_AMAZON_CXC)
     catalogos = cargar_catalogos(odoo)
     partner_cache = {}
 
     stats = nuevos_stats(stats_reclasificadas)
+    stats['reabiertas'] = reabiertas
     hechas = stats['cuota']
 
     for idx, record in enumerate(records):
@@ -3364,12 +4162,16 @@ def reportar(stats):
     log.info(f"  Envio sin confirmar (excepcion) : {len(stats['envio_sin_confirmar'])}")
     log.info(f"  B2C con timbrado fallido        : {len(stats['timbrado_fallido'])}")
     log.info(f"  Venta mes anterior fuera cierre : {len(stats['mes_anterior_fuera_cierre'])}")
+    log.info(f"  Reabiertas (factura cancelada)  : {len(stats.get('reabiertas') or [])}")
+    for r in (stats.get('reabiertas') or [])[:20]:
+        log.info(f"    {r}")
     log.info(f"  205.06.003 de las facturas      : "
              f"{', '.join(f'{k} {v}' for k, v in sorted(stats['conciliacion_205'].items())) or '-'}")
     log.info(f"  Sin SO en Odoo                  : {len(stats['sin_so'])}")
     log.info(f"  B2B sin receptor en el CFDI     : {len(stats['b2b_sin_receptor'])}")
     log.info(f"  B2C con promocion de Amazon     : {len(stats['promo_amazon'])}")
     log.info(f"  TOTAL_DIFF (no facturadas)      : {len(stats['total_diff'])}")
+    log.info(f"  Liberacion parcial (en espera)  : {len(stats['liberacion_parcial'])}")
     log.info(f"  Reparto B2B fallido             : {len(stats['split_fallido'])}")
     log.info(f"  Reclasificadas a B2B (tardias)  : {stats['reclasificadas_b2b']}")
     log.info(f"  Adoptadas tras create incierto  : {stats['adoptadas']}")

@@ -41,7 +41,7 @@ class ErrorsAndSummaryFilter(logging.Filter):
 
 
 # ── Parámetros por variables de entorno ────────────────────────
-# Credenciales Odoo (definidas en flows/wonderbrands/financial/mercadolibre/ml_billing_process_flow.yml
+# Credenciales Odoo (definidas en flows/wonderbrands/financial/billing_processes/mercadolibre/ml_billing_process_flow.yml
 # y ml_oficiales_billing_process_flow.yml)
 ODOO_URL      = os.getenv("ODOO_URL")
 ODOO_DB       = os.getenv("ODOO_DB")
@@ -65,9 +65,27 @@ if LOG_ERRORS_AND_SUMMARY:
 STORE                   = get_store_config()
 MKP_MARKETPLACE         = STORE['marketplace']
 ACCOUNT_CODE_CXC_ML     = STORE['account_code_cxc']
+# Finanzas (12/24-nov): los CFDI de terceros entran a su diario (MELI / MLOF) con nombre = serie-folio del CFDI,
+# nunca al diario de facturas de Somos Reyes (Odoo numera el diario desde el folio más alto). Sin serie-folio
+# en el XML, la factura entra al diario por defecto como hasta hoy y se reporta. THIRD_PARTY_JOURNAL=false lo apaga.
+INVOICE_JOURNAL_CODE    = os.getenv("INVOICE_JOURNAL_CODE", STORE.get('invoice_journal_code') or '')
+THIRD_PARTY_JOURNAL     = os.getenv("THIRD_PARTY_JOURNAL", "true").strip().lower() == "true"
 
 PARTNER_ID_PUBLICO_GENERAL = int(os.getenv("PARTNER_ID_PUBLICO_GENERAL", "13436"))
-TAX_ID_MARKETPLACES     = int(os.getenv("TAX_ID_MARKETPLACES", "38"))
+# IVA 16% de venta AL COBRO (Finanzas, correo de Jero del 25-nov-2026, A1): el IVA de la factura queda en la
+# transitoria 209.01.001 (trasladado NO cobrado) y Odoo lo pasa a la 208.01.001 cuando 04 concilia el cobro
+# (asiento de base de flujo). Antes era el 38 "IVA(16%) Marketplaces", directo a la 208.01.001 al facturar.
+# validar_impuesto() aborta la corrida si el impuesto no es así en Odoo.
+TAX_ID_MARKETPLACES     = int(os.getenv("TAX_ID_MARKETPLACES", "14"))
+# Envío pagado por el comprador dentro de la orden (Finanzas 3-dic, TOTAL_DIFF con envío): MeLi lo factura como
+# concepto "Servicios de transporte terrestre de entrega de bienes" y la SO de Yuju no trae la línea. Se agrega
+# la línea de envío (producto C-ENVIO -> 401.01.002) por el importe del CFDI cuando esa es la diferencia exacta.
+ENVIO_PRODUCT_CODE      = os.getenv("ENVIO_PRODUCT_CODE", "C-ENVIO")
+ENVIO_CLAVES_SAT        = ("78102203", "78101800", "78101801", "78101802", "78102200")
+BILLING_TABLE           = os.getenv("BILLING_TABLE", "finance.mkp_billing_prod")   # pruebas: finance.mkp_billing_staging
+NOMBRE_OCUPADO_SUFIJO   = os.getenv("NOMBRE_OCUPADO_SUFIJO", "true").strip().lower() == "true"   # ver traslado
+ONLY_ORDER_IDS          = [o.strip() for o in os.getenv("ONLY_ORDER_IDS", "").split(",") if o.strip()]   # vacío = todas
+ACCOUNT_IVA_NO_COBRADO  = "209.01.001"
 BATCH_LIMIT             = int(os.getenv("BATCH_LIMIT", "40"))            # Facturas por lote
 MAX_WORKERS             = int(os.getenv("MAX_WORKERS", "1"))             # Hilos concurrentes
 SLEEP_BETWEEN_BATCHES   = int(os.getenv("SLEEP_BETWEEN_BATCHES", "10"))  # Segundos de respiro tras cada lote
@@ -211,6 +229,24 @@ def get_account_id(models, db, uid, pwd, code):
     return acc[0]
 
 
+def validar_impuesto(models):
+    """El IVA tiene que ser al cobro y pasar por la 209.01.001 (A1 de Finanzas). Si alguien cambia el
+    impuesto en Odoo, no se factura con el equivocado: la corrida se detiene antes de tomar registros."""
+    t = models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.tax', 'read', [[TAX_ID_MARKETPLACES]],
+                          {'fields': ['name', 'amount', 'type_tax_use', 'tax_exigibility',
+                                      'cash_basis_transition_account_id']})
+    if not t:
+        raise Exception(f"No existe el impuesto {TAX_ID_MARKETPLACES} (TAX_ID_MARKETPLACES) en {ODOO_DB}.")
+    t = t[0]
+    transitoria = (t['cash_basis_transition_account_id'] or [None, ''])[1] or ''
+    if (t['type_tax_use'] != 'sale' or float(t['amount']) != 16 or t['tax_exigibility'] != 'on_payment'
+            or not transitoria.startswith(ACCOUNT_IVA_NO_COBRADO)):
+        raise Exception(f"El impuesto {TAX_ID_MARKETPLACES} ({t['name']}) no es IVA 16% de venta al cobro "
+                        f"con transitoria {ACCOUNT_IVA_NO_COBRADO} (exigibilidad {t['tax_exigibility']}, "
+                        f"transitoria {transitoria or 'ninguna'}). Revisar TAX_ID_MARKETPLACES.")
+    return t
+
+
 # -------------------------------------------------------------------------------
 def reset_stuck_processing_records(marketplace=MKP_MARKETPLACE):
     """
@@ -227,8 +263,8 @@ def reset_stuck_processing_records(marketplace=MKP_MARKETPLACE):
     try:
         db = get_db_connection()
         cursor = db.cursor()
-        cursor.execute("""
-            UPDATE finance.mkp_billing_prod
+        cursor.execute(f"""
+            UPDATE {BILLING_TABLE}
             SET status = 'PENDING'
             WHERE status = 'PROCESSING' AND marketplace = %s
         """, (marketplace,))
@@ -249,6 +285,7 @@ def process_single_invoice(record, context):
     dict con el resultado y process_batch_concurrently lo agrega al resumen del lote.
     """
     global ERROR_502_COUNTER
+    envio_note = None
 
     odoo_db = context['odoo_db']
     uid = context['uid']
@@ -340,7 +377,7 @@ def process_single_invoice(record, context):
                 # y falla con "Factura publicada para None no encontrada" (justo el
                 # patrón de error que confirmaste que ya habías notado).
                 cursor.execute(
-                    "UPDATE finance.mkp_billing_prod SET status = 'ALREADY_ODOO_INVOICED', odoo_so_name = %s, processed_at = NOW() WHERE id = %s",
+                    f"UPDATE {BILLING_TABLE} SET status = 'ALREADY_ODOO_INVOICED', odoo_so_name = %s, processed_at = NOW() WHERE id = %s",
                     (so_data['name'], record_id)
                 )
                 db.commit()
@@ -405,6 +442,39 @@ def process_single_invoice(record, context):
                 # Calcular total estimado (Costo * Qty * 1.16 de IVA marketplace)
                 total_odoo += (line['product_uom_qty'] * line['price_unit']) * 1.16
 
+            # Diferencias explicadas por el CFDI de MeLi (Finanzas 3 y 9-dic). Se prueban, en este orden, las
+            # combinaciones que cuadren al peso (±$1.00) el total de la SO con el del CFDI:
+            #   - ENVÍO pagado por el comprador: el CFDI trae el concepto de envío y la SO no trae línea de envío ->
+            #     línea C-ENVIO (401.01.002) por el importe del CFDI, sin ligar a la SO.
+            #   - CUPÓN DEL VENDEDOR (coupon_amount < 0 en la fila SETTLEMENT): MeLi factura el producto neto del
+            #     cupón -> las líneas de producto se ajustan en proporción para quedar con los importes del CFDI.
+            #     El cobro se aplica con tope al saldo, así que queda aplicado el neto del cupón.
+            ship_base, ship_total = xml_parsed.get('ship_base', 0.0), xml_parsed.get('ship_total', 0.0)
+            so_has_ship = any('ENVIO' in str((lines_map[i].get('product_id') or [0, ''])[1]).upper()
+                              for i in so_data['order_line'] if lines_map.get(i))
+            coupon = float(context.get('coupon_map', {}).get(record['mkp_order_id'], 0.0) or 0.0)   # negativo
+            can_ship = ship_base > 0 and not so_has_ship and bool(context.get('envio_product_id'))
+            if abs(total_odoo - total_xml) > 1.0:
+                for add_ship, add_coupon in ((True, False), (False, True), (True, True)):
+                    if (add_ship and not can_ship) or (add_coupon and coupon >= 0):
+                        continue
+                    if abs(total_odoo + (ship_total if add_ship else 0) + (coupon if add_coupon else 0) - total_xml) <= 1.0:
+                        notes = []
+                        if add_coupon and total_odoo > 0:
+                            factor = (total_odoo + coupon) / total_odoo
+                            for cmd in invoice_lines:
+                                cmd[2]['price_unit'] = round(cmd[2]['price_unit'] * factor, 6)
+                            total_odoo += coupon
+                            notes.append(f"cupón del vendedor ${-coupon:,.2f}")
+                        if add_ship:
+                            invoice_lines.append((0, 0, {'display_type': 'product', 'product_id': context['envio_product_id'],
+                                                         'quantity': 1, 'price_unit': ship_base,
+                                                         'tax_ids': [(6, 0, [TAX_ID_MARKETPLACES])]}))
+                            total_odoo += ship_base * 1.16
+                            notes.append(f"envío ${ship_total:,.2f} del CFDI (C-ENVIO)")
+                        envio_note = "; ".join(notes)
+                        break
+
             # Validación de tolerancia +- $1.00 peso contra el XML
             diff = abs(total_odoo - total_xml)
             if total_xml > 0 and diff > 1.0:
@@ -415,8 +485,8 @@ def process_single_invoice(record, context):
                 )
 
                 # Actualizamos al estado TOTAL_DIFF sin tocar retry_count_loader
-                cursor.execute("""
-                    UPDATE finance.mkp_billing_prod
+                cursor.execute(f"""
+                    UPDATE {BILLING_TABLE}
                     SET status = 'TOTAL_DIFF', error_log = %s, processed_at = NOW()
                     WHERE id = %s
                 """, (mensaje_log, record_id))
@@ -437,6 +507,15 @@ def process_single_invoice(record, context):
                 'l10n_mx_edi_payment_policy': metodo_pago,
             }
 
+            if context.get('invoice_journal_id') and xml_parsed.get('serie') and xml_parsed.get('folio'):
+                invoice_vals['journal_id'] = context['invoice_journal_id']
+                invoice_vals['name'] = f"{xml_parsed['serie']}-{xml_parsed['folio']}"   # serie-folio del CFDI de MeLi
+                # Folio repetido (MeLi reinició el folio el 13-nov): si el nombre ya existe en el diario, con
+                # NOMBRE_OCUPADO_SUFIJO=true entra como serie-folio-AAAAMM; si no, Odoo rechaza el create (ERROR).
+                if NOMBRE_OCUPADO_SUFIJO and invoice_date and models.execute_kw(
+                        odoo_db, uid, odoo_pwd, 'account.move', 'search_count',
+                        [[('journal_id', '=', invoice_vals['journal_id']), ('name', '=', invoice_vals['name'])]]):
+                    invoice_vals['name'] += f"-{str(invoice_date)[:7].replace('-', '')}"
             if invoice_date:
                 invoice_vals['invoice_date'] = invoice_date
                 invoice_vals['date'] = invoice_date
@@ -517,7 +596,8 @@ def process_single_invoice(record, context):
             'record_id': record_id,
             'so_name': so_data['name'],
             'mkp_order': mkp_order,
-            'resumed_draft': resuming_draft
+            'resumed_draft': resuming_draft,
+            'envio_note': envio_note
         }
 
     except Exception as e:
@@ -528,8 +608,8 @@ def process_single_invoice(record, context):
         if "502" in error_str or "bad gateway" in error_str.lower() or "<html" in error_str.lower() or "doctype" in error_str.lower() or "protocolerror" in error_str.lower():
             ERROR_502_COUNTER += 1
 
-            cursor.execute("""
-            UPDATE finance.mkp_billing_prod
+            cursor.execute(f"""
+            UPDATE {BILLING_TABLE}
             SET status = 'ERROR_BG', error_log = %s, processed_at = NOW()
             WHERE id = %s
             """, (error_str, record_id))
@@ -540,8 +620,8 @@ def process_single_invoice(record, context):
 
         # 1.2 ORDEN AÚN NO EXISTENTE EN ODOO
         elif "no encontrada en odoo" in error_str.lower() or "not found in odoo" in error_str.lower():
-            cursor.execute("""
-            UPDATE finance.mkp_billing_prod
+            cursor.execute(f"""
+            UPDATE {BILLING_TABLE}
             SET status = 'ORDER_NOT_ODOO_YET', error_log = %s, processed_at = NOW()
             WHERE id = %s
             """, (error_str, record_id))
@@ -551,8 +631,8 @@ def process_single_invoice(record, context):
 
         # 1.5 CUALQUIER OTRO ERROR (Conserva lógica de retry_count_loader)
         else:
-            cursor.execute("""
-            UPDATE finance.mkp_billing_prod
+            cursor.execute(f"""
+            UPDATE {BILLING_TABLE}
             SET status = 'ERROR', error_log = %s, retry_count_loader = retry_count_loader + 1, processed_at = NOW()
             WHERE id = %s
             """, (error_str, record_id))
@@ -587,6 +667,19 @@ def process_batch_concurrently():
         pm_data = models.execute_kw(odoo_db, uid, odoo_pwd, 'l10n_mx_edi.payment.method', 'search_read', [[]], {'fields': ['id', 'code']})
         payment_methods_cache = {pm['code']: pm['id'] for pm in pm_data}
 
+        invoice_journal_id = False
+        if THIRD_PARTY_JOURNAL and INVOICE_JOURNAL_CODE:
+            j = models.execute_kw(odoo_db, uid, odoo_pwd, 'account.journal', 'search',
+                                  [[('code', '=', INVOICE_JOURNAL_CODE), ('type', '=', 'sale')]], {'limit': 1})
+            invoice_journal_id = j[0] if j else False
+            if not j:
+                log.warning(f"No existe el diario {INVOICE_JOURNAL_CODE}: las facturas entran al diario por defecto.")
+        ep = models.execute_kw(odoo_db, uid, odoo_pwd, 'product.product', 'search',
+                               [[('default_code', '=', ENVIO_PRODUCT_CODE)]], {'limit': 1})
+        envio_product_id = ep[0] if ep else False
+        if not ep:
+            log.warning(f"No existe el producto {ENVIO_PRODUCT_CODE}: las facturas con envío seguirán en TOTAL_DIFF.")
+
     except Exception as e:
         log.error(f"Error de conexión inicial con Odoo: {e}")
         return 0
@@ -600,8 +693,8 @@ def process_batch_concurrently():
 
     # 1.4 Caso B: Expiración automática de órdenes aún no existentes en Odoo (> 10 días / 240 horas)
     try:
-        cursor_main.execute("""
-            UPDATE finance.mkp_billing_prod
+        cursor_main.execute(f"""
+            UPDATE {BILLING_TABLE}
             SET status = 'ORDER_NEVER_IN_ODOO', processed_at = NOW()
             WHERE  marketplace = %s
               AND status = 'ORDER_NOT_ODOO_YET'
@@ -634,11 +727,14 @@ def process_batch_concurrently():
             placeholders = ','.join(['%s'] * len(retried_special_ids))
             exclude_sql = f" AND id NOT IN ({placeholders}) "
             query_params.extend(list(retried_special_ids))
+    if ONLY_ORDER_IDS:
+        exclude_sql += f" AND mkp_order_id IN ({','.join(['%s'] * len(ONLY_ORDER_IDS))}) "
+        query_params.extend(ONLY_ORDER_IDS)
     query_params.append(BATCH_LIMIT)
 
     cursor_main.execute(f"""
         SELECT id, mkp_order_id, cfdi_uuid, xml_data, retry_count_loader, status
-        FROM finance.mkp_billing_prod
+        FROM {BILLING_TABLE}
         WHERE marketplace = %s
           AND (
                 status = 'PENDING'
@@ -657,6 +753,19 @@ def process_batch_concurrently():
         ORDER BY id ASC LIMIT %s
     """, tuple(query_params))
     records = cursor_main.fetchall()
+    # Cupón del vendedor por orden (fila SETTLEMENT de la tabla financiera, negativo): regla de TOTAL_DIFF
+    coupon_map = {}
+    if records:
+        try:
+            ids = [r['mkp_order_id'] for r in records]
+            cursor_main.execute(f"""
+                SELECT order_id, SUM(coupon_amount) AS coupon FROM somos_reyes.ml_financial_transactions_master
+                WHERE transaction_type = 'SETTLEMENT' AND coupon_amount < 0
+                  AND order_id IN ({','.join(['%s'] * len(ids))}) GROUP BY order_id
+            """, tuple(ids))
+            coupon_map = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
+        except Exception as e:
+            log.warning(f"No se pudo leer el cupón del vendedor: {e}")
     # ---------------------------------------------------------------------------------------
 
     if not records:
@@ -674,7 +783,7 @@ def process_batch_concurrently():
 
     record_ids = tuple(r['id'] for r in records)
     format_strings = ','.join(['%s'] * len(record_ids))
-    cursor_main.execute(f"UPDATE finance.mkp_billing_prod SET status = 'PROCESSING' WHERE id IN ({format_strings})", record_ids)
+    cursor_main.execute(f"UPDATE {BILLING_TABLE} SET status = 'PROCESSING' WHERE id IN ({format_strings})", record_ids)
     db_main.commit()
     cursor_main.close()
     db_main.close()
@@ -737,8 +846,19 @@ def process_batch_concurrently():
                 ns = {'cfdi': 'http://www.sat.gob.mx/cfd/4', 'tfd': 'http://www.sat.gob.mx/TimbreFiscalDigital'}
 
                 parsed['forma_pago_code'] = root.get('FormaPago', '03')
+                parsed['serie'] = root.get('Serie') or ''
+                parsed['folio'] = root.get('Folio') or ''
                 parsed['metodo_pago'] = root.get('MetodoPago', 'PUE')
                 parsed['total_xml'] = float(root.get('Total', 0.0))
+                # Envío facturado por MeLi (concepto de transporte): importe sin IVA y su IVA
+                ship_base, ship_tax = 0.0, 0.0
+                for con in root.findall('cfdi:Conceptos/cfdi:Concepto', ns):
+                    desc = (con.get('Descripcion') or '').lower()
+                    if con.get('ClaveProdServ') in ENVIO_CLAVES_SAT or 'transporte' in desc or 'envío' in desc or 'envio' in desc:
+                        ship_base += float(con.get('Importe', 0) or 0) - float(con.get('Descuento', 0) or 0)
+                        for tr in con.findall('cfdi:Impuestos/cfdi:Traslados/cfdi:Traslado', ns):
+                            ship_tax += float(tr.get('Importe', 0) or 0)
+                parsed['ship_base'], parsed['ship_total'] = round(ship_base, 2), round(ship_base + ship_tax, 2)
 
                 receptor = root.find('cfdi:Receptor', ns)
                 if receptor is not None:
@@ -801,7 +921,10 @@ def process_batch_concurrently():
         'models': models,
         'so_map': so_map, 'lines_map': lines_map, 'invoice_map': invoice_map,
         'partner_map': partner_map, 'xml_parsed_map': xml_parsed_map,
-        'payment_methods_cache': payment_methods_cache
+        'payment_methods_cache': payment_methods_cache,
+        'invoice_journal_id': invoice_journal_id,
+        'envio_product_id': envio_product_id,
+        'coupon_map': coupon_map,
     }
 
     ready_to_post_list = []
@@ -859,8 +982,8 @@ def process_batch_concurrently():
                 cursor_err = db_err.cursor()
                 err_msg = f"Error en action_post() por lote: {error_str}"
                 for item in ready_to_post_list:
-                    cursor_err.execute("""
-                        UPDATE finance.mkp_billing_prod
+                    cursor_err.execute(f"""
+                        UPDATE {BILLING_TABLE}
                         SET status = 'ERROR', error_log = %s, retry_count_loader = retry_count_loader + 1, processed_at = NOW()
                         WHERE id = %s
                     """, (err_msg, item['record_id']))
@@ -876,11 +999,12 @@ def process_batch_concurrently():
                 db_ok = get_db_connection()
                 cursor_ok = db_ok.cursor()
                 for item in ready_to_post_list:
-                    cursor_ok.execute("""
-                        UPDATE finance.mkp_billing_prod
-                        SET status = 'ODOO_INVOICED', odoo_so_name = %s, processed_at = NOW()
+                    cursor_ok.execute(f"""
+                        UPDATE {BILLING_TABLE}
+                        SET status = 'ODOO_INVOICED', odoo_so_name = %s, processed_at = NOW(),
+                            error_log = COALESCE(%s, error_log)
                         WHERE id = %s
-                    """, (item['so_name'], item['record_id']))
+                    """, (item['so_name'], item.get('envio_note'), item['record_id']))
                 db_ok.commit()
                 cursor_ok.close()
                 db_ok.close()
@@ -894,7 +1018,7 @@ def process_batch_concurrently():
         format_strings = ','.join(['%s'] * len(record_ids))
         cursor_summary.execute(f"""
             SELECT status, COUNT(*) as count
-            FROM finance.mkp_billing_prod
+            FROM {BILLING_TABLE}
             WHERE id IN ({format_strings})
             GROUP BY status
         """, record_ids)
@@ -930,6 +1054,13 @@ if __name__ == "__main__":
     log.info(f"=== Iniciando Inyección CONCURRENTE de Facturas ML a Odoo "
              f"| {STORE['seller_name']} ({STORE['seller_id']}) -> {MKP_MARKETPLACE}, CxC {ACCOUNT_CODE_CXC_ML} ===")
     validate_env()
+
+    # IVA al cobro (209.01.001): FAIL-CLOSED. Si no se puede confirmar, no se factura.
+    try:
+        validar_impuesto(OdooModelProxy(ODOO_URL, ODOO_DB, ODOO_USER, ODOO_PASSWORD))
+    except Exception as e:
+        log.error(f"ABORTADO antes de facturar: {e}")
+        raise SystemExit(1)
 
     # Al arrancar la ejecución, se limpia el set de IDs especiales reintentados
     with retried_lock:

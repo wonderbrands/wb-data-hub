@@ -33,6 +33,7 @@ Namespaces administrados por este repo:
 | Namespace | Carpeta |
 |---|---|
 | `wonderbrands.financial.*` | `flows/wonderbrands/financial/` |
+| `wonderbrands.etl.*` | `flows/wonderbrands/etl/` |
 | `wonderbrands.shipping_labels.*` | `flows/wonderbrands/shipping_labels/` |
 | `wonderbrands.system.*` | `flows/wonderbrands/system/` |
 
@@ -43,13 +44,25 @@ y este sync no los toca. No agregues aquí flujos de esos namespaces.
 
 ## Reglas
 
-1. **Carpeta = namespace.** `wonderbrands.financial.odoo` → `flows/wonderbrands/financial/odoo/`.
+1. **Carpeta = namespace.** `wonderbrands.financial.billing_processes.odoo` → `flows/wonderbrands/financial/billing_processes/odoo/`.
+   En `financial` la carpeta repite la ruta del script en `processes/`: `billing_processes/<marketplace>/`
+   o `credit_note_refund_processes/<marketplace>/`.
 2. **Nombre de archivo = `id` del flujo.** `id: coppel_shipping_labels_pipeline` →
    `coppel_shipping_labels_pipeline.yml`.
 3. **Un flujo por archivo**, extensión `.yml`.
 4. **Nunca editar en la UI de Kestra** flujos de estos namespaces. Para probar, usa el sandbox (ver abajo).
 5. **Secrets siempre con `{{ secret('NOMBRE') }}`.** Nunca credenciales en el YAML.
 6. Todo flujo productivo lleva un bloque `errors` con alerta a Slack.
+7. **Todo `taskRunner` Docker declara `memory`.** Kestra v2 ya no tiene defaults globales de plugin:
+   sin este bloque el contenedor no tiene límite (`docker inspect` → `Memory 0`) y un script
+   descontrolado puede tumbar a Kestra y Postgres en la EC2 (4 GB). Valores actuales:
+   - Guías, reportes, alertas: `memory: "512MB"`, `memorySwap: "1024MB"`.
+   - Facturación/pagos de ML: `memory: "768MB"`, `memorySwap: "1024MB"`. Más holgado porque
+     si el kernel mata el script a media escritura en Odoo, el estado queda incierto.
+
+   `memorySwap` es RAM **+** swap (no solo swap). No subirlo de más: un script que vive en swap
+   es muy lento y retiene un hilo del worker. Si un flujo necesita más, se ajusta en su YAML
+   con el pico medido (`memory.peak` del cgroup del contenedor).
 
 ---
 
@@ -71,7 +84,7 @@ Abrir PR → merge. El cambio llega a Kestra en ≤ 15 min.
 ### Crear un flujo
 
 1. Crear el archivo en la carpeta de su namespace, con nombre = `id`:
-   `flows/wonderbrands/financial/odoo/odoo_mi_nuevo_flow.yml`
+   `flows/wonderbrands/financial/billing_processes/odoo/odoo_mi_nuevo_flow.yml`
 2. Probarlo en el sandbox (ver abajo).
 3. PR → merge.
 
@@ -79,7 +92,7 @@ Plantilla base (patrón de los flujos actuales):
 
 ```yaml
 id: odoo_mi_nuevo_flow
-namespace: wonderbrands.financial.odoo
+namespace: wonderbrands.financial.billing_processes.odoo
 description: "Qué hace este flujo, en una línea"
 
 concurrency:
@@ -106,10 +119,13 @@ tasks:
         taskRunner:
           type: io.kestra.plugin.scripts.runner.docker.Docker
           pullPolicy: NEVER
+          memory:                 # obligatorio (regla 7)
+            memory: "512MB"
+            memorySwap: "1024MB"
         env:
           LOG_LEVEL: "INFO"
         commands:
-          - python processes/wonderbrands/financial/odoo/mi_script.py
+          - python processes/wonderbrands/financial/billing_processes/odoo/mi_script.py
 
 triggers:
   - id: cron_diario

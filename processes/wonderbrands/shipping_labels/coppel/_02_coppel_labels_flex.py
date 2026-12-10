@@ -30,8 +30,12 @@ from _00_shipping_labels_db import (
     sku_shipping_cost_from_rates,
 )
 import pricing_check
+import manual_quote
 from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
+from _02_automation_run_log import track_run, add, count
+
+AUTOMATION_ID = 'coppel_flex_labels'  # id en tools.automation_run_log
 
 # ------------------------------------------------------------
 
@@ -327,8 +331,8 @@ def convert_zpl_to_pdf_bytes(zpl_string: str) -> Optional[bytes]:
     """
     Convierte un string ZPL a bytes de PDF usando la API de Labelary.
     """
-    # 8dpmm = 203dpi, 4x6 in
-    url = "http://api.labelary.com/v1/printers/8dpmm/labels/4x6/"
+    # 8dpmm = 203dpi, 4x8 in: el papel es 4x8; la guía DHL (MyDHL) mide 4x8 y en 4x6 se cortaba
+    url = "http://api.labelary.com/v1/printers/8dpmm/labels/4x8/"
     headers = {"Accept": "application/pdf"}
 
     try:
@@ -450,10 +454,12 @@ def attach_file_to_so_attachment(models, db, uid, password, so_id, file_name, fi
 
         if attachment_id:
             logger.info(f"Odoo: ÉXITO. Se adjuntó '{file_name}' al modelo sale.order.attachment para la SO {so_id}.")
+            return True
         else:
             logger.error(f"Odoo: FALLO. No se pudo crear adjunto para la SO {so_id}.")
     except Exception as e:
         logger.error(f"Odoo: FALLO. Error al adjuntar '{file_name}' a la SO {so_id}: {e}")
+    return False
 
 
 def consolidate_and_attach_labels_odoo(models, db, uid, password, so_id, labels: list, so_name: str):
@@ -463,7 +469,7 @@ def consolidate_and_attach_labels_odoo(models, db, uid, password, so_id, labels:
     """
     if not labels:
         logger.warning("Odoo: No hay etiquetas (labels) para consolidar y adjuntar.")
-        return
+        return False
 
     first_label = labels[0]
     file_data_b64 = None
@@ -529,13 +535,14 @@ def consolidate_and_attach_labels_odoo(models, db, uid, password, so_id, labels:
 
         else:
             logger.error("Odoo: Las guías no son ni PDF ni ZPL. No se puede adjuntar.")
-            return
+            return False
 
         # Adjuntar el archivo único (PDF o ZPL.txt)
         if file_data_b64 and file_name:
-            attach_file_to_so_attachment(models, db, uid, password, so_id, file_name, file_data_b64)
+            return attach_file_to_so_attachment(models, db, uid, password, so_id, file_name, file_data_b64)
     except Exception as e:
         logger.error(f"Odoo: Error fatal durante la consolidación de guías: {e}", exc_info=True)
+    return False
 
 
 def insert_log_message_pick(models, db, uid, password, picking_id, so_name: str):
@@ -689,7 +696,7 @@ def post_shipments_to_mirakl(mirakl_headers: dict, order: dict, labels: list, mi
 
     if not labels or not order.get('order_lines'):
         logger.error("Mirakl ST01: No hay guías o order_lines en la lista. No se puede reportar shipment.")
-        return
+        return False
 
     # Mapeo de la cantidad comprada originalmente por SKU
     lines_remaining_qty = {}
@@ -749,9 +756,13 @@ def post_shipments_to_mirakl(mirakl_headers: dict, order: dict, labels: list, mi
                 logger.info(f"Mirakl ST01: {len(success)} shipments creados exitosamente.")
             if errors:
                 logger.error(f"Mirakl ST01: {len(errors)} errores al crear shipments: {json.dumps(errors)}")
+                return False
 
         except Exception as e:
             logger.error(f"Mirakl ST01: Excepción al llamar a /api/shipments: {e}")
+            return False
+
+    return True
 
 
 def upload_documents_to_mirakl(mirakl_headers_auth: dict, order_id: str, labels: list):
@@ -766,6 +777,7 @@ def upload_documents_to_mirakl(mirakl_headers_auth: dict, order_id: str, labels:
     if 'Content-Type' in headers_multipart:
         del headers_multipart['Content-Type']
 
+    all_ok = True
     for label in labels:
         try:
             tracking_number = label['tracking_number']
@@ -797,6 +809,7 @@ def upload_documents_to_mirakl(mirakl_headers_auth: dict, order_id: str, labels:
 
             else:
                 logger.warning(f"Mirakl OR74: Guía {tracking_number} sin archivo (PDF/ZPL). Omitiendo subida.")
+                all_ok = False
                 continue
 
             # --- Preparar payload multipart ---
@@ -813,12 +826,16 @@ def upload_documents_to_mirakl(mirakl_headers_auth: dict, order_id: str, labels:
             response_data = response.json()
             if response_data.get('errors_count', 0) > 0:
                 logger.error(f"Mirakl OR74: Error al subir {file_name}: {response.text}")
+                all_ok = False
             else:
                 logger.info(f"Mirakl OR74: Archivo {file_name} subido exitosamente.")
 
         except Exception as e:
             logger.error(f"Mirakl OR74: Excepción al subir el documento de la guía {label.get('tracking_number')}: {e}")
+            all_ok = False
             # Continuar con la siguiente guía
+
+    return all_ok
 
 
 # --- FUNCIONES DE GOOGLE SHEETS ---
@@ -837,10 +854,79 @@ def authenticate_google_sheets():
         return None
 
 
-def log_to_sr_sheet(sh_sr, sheet_name: str, row_data: list):
+# --- COTIZACIÓN DE REFERENCIA PARA CUSTOMER SERVICE ---
+# Hojas donde CS decide a mano (aceptar guía, generarla o reprocesar). Cada fila
+# nueva lleva en `Cotizaciones_CS` las 3 opciones más baratas, o SIN_COTIZACION.
+MANUAL_QUOTE_SHEETS = ('Sin_cobertura', 'Costo_guia_excesivo',
+                       'SO_no_bloqueadas / canceladas', 'PICK-pendiente')
+_QUOTE_COLS = {}  # hoja -> nº de columna (None = no disponible); 1 resolución por corrida
+
+
+def get_quote_col(sh_sr, sheet_name: str):
+    """
+    Columna (1-based) de `Cotizaciones_CS` en la hoja; la crea al final de los
+    encabezados si falta. En `Costo_guia_excesivo` nunca queda antes de la columna
+    siguiente a `Estado` (la usa el VoBo y, sin encabezado, se asume la I).
+    Devuelve None si no se puede garantizar: en ese caso la fila sale como siempre.
+    """
+    if sheet_name not in _QUOTE_COLS:
+        try:
+            worksheet = sh_sr.worksheet(sheet_name)
+            min_col = COSTO_EXCESIVO_ESTADO_COL + 1 if sheet_name == 'Costo_guia_excesivo' else 1
+            _QUOTE_COLS[sheet_name] = manual_quote.ensure_quote_header(worksheet, min_col=min_col)
+        except Exception as e:
+            logger.error(f"Cotización manual: no se pudo abrir '{sheet_name}': {e}")
+            _QUOTE_COLS[sheet_name] = None
+    return _QUOTE_COLS[sheet_name]
+
+
+def build_order_quote_cell(order: dict, quote_reason: str = None) -> str:
+    """
+    Cotiza la orden de Mirakl y devuelve el texto de la celda. `quote_reason`
+    se usa cuando ya se sabe que no hay precio posible (no vuelve a llamar a la
+    API). Nunca lanza: registrar la orden en la hoja es lo importante.
+    """
+    if quote_reason:
+        return manual_quote.no_quote_cell(quote_reason)
+    try:
+        customer = order.get('customer') or {}
+        shipping_addr = customer.get('shipping_address') or {}
+        full_name = f"{(customer.get('firstname') or '').strip()} {(customer.get('lastname') or '').strip()}".strip()
+        recipient_data = {
+            "name": full_name or "Cliente Coppel", "company": "",
+            "email": customer.get('customer_notification_email') or 'no-email@coppel.com',
+            "phone": (shipping_addr.get('phone') or '0000000000')[:10],
+            "street1": shipping_addr.get('street_1') or '.',
+            "street2": shipping_addr.get('street_2') or '',
+            "city": shipping_addr.get('city') or '',
+            "state": shipping_addr.get('state') or '',
+            "country": shipping_addr.get('country') or 'MX',
+            "zip": shipping_addr.get('zip_code') or '',
+        }
+        items = [{
+            "sku": line['offer_sku'], "quantity": int(line['quantity']),
+            "price": float(line['price']), "name": line.get('product_title') or 'Producto Coppel',
+        } for line in order.get('order_lines', [])]
+    except Exception as e:
+        logger.error(f"Cotización manual: datos de la orden {order.get('order_id')} no legibles: {e}")
+        return manual_quote.no_quote_cell(manual_quote.REASON_BAD_ORDER_DATA)
+
+    if not items:
+        return manual_quote.no_quote_cell(manual_quote.REASON_NO_SKUS)
+    if not recipient_data['zip']:
+        return manual_quote.no_quote_cell(manual_quote.REASON_NO_ADDRESS)
+    return manual_quote.build_quote_cell(
+        {"origin": {"zip": ORIGIN_ZIP, "country": "MX"}, "destination": recipient_data, "items": items},
+        API_URL_LIVE_RATES, API_AUTH,
+    )
+
+
+def log_to_sr_sheet(sh_sr, sheet_name: str, row_data: list, quote_cell: str = None):
     """
     Registra una fila de datos en una hoja específica del SPREADSHEET_ID_SR.
     Añade un timestamp (Fecha_Log) al inicio de la fila.
+    Con `quote_cell`, lo escribe en la columna `Cotizaciones_CS` de la hoja
+    (rellenando con vacíos hasta ella para no pisar columnas como `Estado`).
     INCLUYE: Mecanismo de seguridad para verificar dónde se escribió.
     """
     if not sh_sr:
@@ -850,6 +936,14 @@ def log_to_sr_sheet(sh_sr, sheet_name: str, row_data: list):
     # Preparar datos
     log_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     full_row_data = [log_time] + row_data
+
+    if quote_cell:
+        quote_col = get_quote_col(sh_sr, sheet_name)
+        padded = manual_quote.pad_row_to_column(full_row_data, quote_col, quote_cell) if quote_col else None
+        if padded:
+            full_row_data = padded
+        else:
+            logger.warning(f"Cotización manual: no se escribe en '{sheet_name}' (columna no disponible u ocupada).")
 
     try:
         # Refrescamos la selección de la hoja para evitar objetos 'stale'
@@ -1175,7 +1269,7 @@ def check_order_pricing(order: dict, conn, gc) -> list:
 
 # --- BUCLE PRINCIPAL REFACTORIZADO ---
 
-def procesar_ordenes_coppel():
+def procesar_ordenes_coppel(run=None):
     logger.info("=== Iniciando Procesamiento Flex Híbrido (100% API) ===")
 
     conn = get_db_connection()
@@ -1183,7 +1277,10 @@ def procesar_ordenes_coppel():
 
 
     gc = authenticate_google_sheets()
-    if not gc: return
+    if not gc:
+        if run is not None:
+            run['status'], run['error_message'] = 'FAILED', "No se pudo autenticar en Google Sheets."
+        return
     logger.info("Conectado a Google Sheets.")
 
     # --- Conexión al Sheet de Logs (SR) ---
@@ -1198,7 +1295,10 @@ def procesar_ordenes_coppel():
 
     #Conexión Odoo
     models, db, uid, password = connect_to_odoo(ODOO_URL, ODOO_DB, ODOO_USER, ODOO_PASSWORD)
-    if not models: return
+    if not models:
+        if run is not None:
+            run['status'], run['error_message'] = 'FAILED', "No se pudo conectar a Odoo."
+        return
     logger.info("Conectado a Odoo.")
 
     #Headers Mirakl
@@ -1212,10 +1312,15 @@ def procesar_ordenes_coppel():
     MIRAKL_CARRIER_MAP = load_carrier_map_from_json(CARRIER_JSON)
     if not MIRAKL_CARRIER_MAP:
         logger.critical("No se pudo cargar el mapa de carriers de Mirakl. El script no puede continuar.")
+        if run is not None:
+            run['status'], run['error_message'] = 'FAILED', "No se pudo cargar el mapa de carriers de Mirakl."
         return
 
     #Obtener órdenes directo de Mirakl
     orders_to_process = fetch_pending_orders_from_mirakl(headers_mirakl)
+    add(run, 'orders_seen', len(orders_to_process or []))
+    add(run, 'orders_ok', 0)
+    add(run, 'orders_blocked', 0)
     if not orders_to_process:
         logger.info("No hay órdenes SHIPPING pendientes para procesar.")
         if conn: conn.close()
@@ -1238,12 +1343,25 @@ def procesar_ordenes_coppel():
             continue
 
         # Función auxiliar para registrar en Sheets y DB evitando el spam
-        def smart_log(sheet_name, data):
+        def smart_log(sheet_name, data, quote_reason=None):
+            # `quote_reason`: motivo por el que ya se sabe que no hay cotización
+            # posible (evita repetir la llamada a la API que acaba de fallar).
+            # Registro de la corrida: una orden por pestaña de resultado.
+            count(run, sheet_name)
+            if sheet_name == 'Guias_generadas':
+                add(run, 'orders_ok')
+            elif sheet_name != 'Fulfillment':
+                add(run, 'orders_blocked')
             register_vobo_result(conn, sh_sr, order, sheet_name, data)
             if db_sheet == sheet_name:
                 logger.info(f"  -> Orden {order_id}: Ya registrada en '{sheet_name}'. Evitando spam en Sheets.")
             else:
-                log_to_sr_sheet(sh_sr, sheet_name, data)
+                # La cotización se calcula solo cuando la fila se va a crear: una
+                # orden que sigue en la misma hoja no se recotiza cada hora.
+                quote_cell = None
+                if sh_sr and manual_quote.is_enabled() and sheet_name in MANUAL_QUOTE_SHEETS:
+                    quote_cell = build_order_quote_cell(order, quote_reason)
+                log_to_sr_sheet(sh_sr, sheet_name, data, quote_cell)
                 update_order_db_sheet(conn, order_id, sheet_name, data)
 
         # Extracción de SKUs
@@ -1371,7 +1489,7 @@ def procesar_ordenes_coppel():
             reason = f"Error al extraer datos de Mirakl: {e}"
             logger.error(f"Orden {order_id}: {reason}")
             log_data = [fecha_orden, order_id, so_name, skus_str, reason]
-            smart_log('Sin_cobertura', log_data)
+            smart_log('Sin_cobertura', log_data, quote_reason=manual_quote.REASON_BAD_ORDER_DATA)
             continue
 
         # --- PASO B: Cotizar (Multi-Caja) ---
@@ -1384,7 +1502,7 @@ def procesar_ordenes_coppel():
             if best_rates_map == None:
                 reason = "API no devolvió tarifas válidas"
                 log_data = [fecha_orden, order_id, so_name, skus_str, reason]
-                smart_log('Sin_cobertura', log_data)
+                smart_log('Sin_cobertura', log_data, quote_reason=manual_quote.REASON_NO_COVERAGE)
                 continue
             elif best_rates_map == 'CONNECTION-ERROR':
                 reason = "Error conexión con API SRS"
@@ -1393,6 +1511,9 @@ def procesar_ordenes_coppel():
                 continue
             else:
                 reason = f"Error desconocido. {type(best_rates_map)}"
+                logger.error(f"Orden {order_id}: {reason}")
+                add(run, 'orders_blocked')
+                count(run, 'error_desconocido_cotizacion')
                 continue
 
         # --- PASO C: Validar Costo Total ---
@@ -1568,8 +1689,10 @@ def procesar_ordenes_coppel():
 
         # --- PASO E: Actualizar Mirakl (ST01 y OR74) ---
         logger.info(f"Iniciando actualización de Mirakl para la orden {order_id}...")
-        post_shipments_to_mirakl(headers_mirakl, order, labels, MIRAKL_CARRIER_MAP)
-        upload_documents_to_mirakl(headers_mirakl, order_id, labels)
+        mirakl_ok = post_shipments_to_mirakl(headers_mirakl, order, labels, MIRAKL_CARRIER_MAP)
+        mirakl_ok = upload_documents_to_mirakl(headers_mirakl, order_id, labels) and mirakl_ok
+        if not mirakl_ok:
+            count(run, 'post_guia_falla_mirakl')
 
         # --- PASO F: Actualizar Odoo (SO y Picking) ---
         logger.info(f"Iniciando actualización de Odoo para la orden {order_id}...")
@@ -1579,16 +1702,20 @@ def procesar_ordenes_coppel():
             num_packages = len(labels)
             client_reference = full_name
 
-            update_sale_order(models, db, uid, password, so_id, tracking_numbers_str, carrier_odoo_id,
-                              num_packages, client_reference)
+            odoo_ok = update_sale_order(models, db, uid, password, so_id, tracking_numbers_str, carrier_odoo_id,
+                                        num_packages, client_reference)
 
             if picking_id:
-                consolidate_and_attach_labels_odoo(models, db, uid, password, so_id, labels, so_name)
+                odoo_ok = consolidate_and_attach_labels_odoo(models, db, uid, password, so_id, labels, so_name) and odoo_ok
                 insert_log_message_sale(models, db, uid, password, so_id, so_name)
             else:
                 logger.error(f"Odoo: No se encontró PICKING para SO {so_name}. Las guías no fueron adjuntadas.")
+                odoo_ok = False
         else:
             logger.error(f"Odoo: No se encontró SO para MKT Ref {order_id}. No se pudo actualizar Odoo.")
+            odoo_ok = False
+        if not odoo_ok:
+            count(run, 'post_guia_falla_odoo')
 
         # --- PASO G: Actualizar Sheet (Éxito Log SR) ---
         try:
@@ -1645,8 +1772,17 @@ def procesar_ordenes_coppel():
         time.sleep(4)
 
     if conn: conn.close()
+
+    # Guías generadas que no quedaron reflejadas en Mirakl u Odoo, o errores sin
+    # registro en Sheets/BD -> la corrida terminó, pero PARCIAL.
+    if run is not None and run['status'] is None and any(
+            run['summary'].get(k) for k in ('post_guia_falla_mirakl', 'post_guia_falla_odoo',
+                                            'error_desconocido_cotizacion')):
+        run['status'] = 'PARTIAL'
     logger.info("=== Procesamiento finalizado ===")
 
 
 if __name__ == "__main__":
-    procesar_ordenes_coppel()
+    # Registra la corrida en tools.automation_run_log (si falla el registro, el script sigue igual).
+    with track_run(AUTOMATION_ID) as run:
+        procesar_ordenes_coppel(run)
