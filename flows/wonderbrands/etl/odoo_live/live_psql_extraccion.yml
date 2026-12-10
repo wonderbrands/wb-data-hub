@@ -1,0 +1,156 @@
+id: live_psql_extraccion
+namespace: wonderbrands.etl.odoo_live
+description: "Extraccion live de Odoo 18 (PostgreSQL de Odoo.sh, solo lectura) a odoo18.live_psql_*. Reemplaza al crawler de la VM de Azure. Al terminar bien dispara live_core_mart."
+
+# Una sola a la vez: si la anterior sigue corriendo, el disparo nuevo se
+# cancela (se saltea) y la proxima vuelta toma lo que falte (es incremental).
+# Ademas imports.py toma el lock global live_psql:imports_all_tables en MySQL:
+# si la VM de Azure esta corriendo al mismo tiempo, el que llega segundo sale
+# sin hacer nada.
+concurrency:
+  limit: 1
+  behavior: CANCEL
+
+variables:
+  # Mismo repo y deploy key que master_txns_live y psql_deleted_rows.
+  repo_url: "git@github.com:miguelalexsa1/wonderbrands.git"
+  branch: "main"
+  carpeta: "02_ETL/A_Somos_Reyes/Odoo_18/psql"
+  db_user: "kestra_bot"
+  db1_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  # Acceso externo de Odoo.sh. La IP de salida de Kestra tiene que estar en
+  # Odoo.sh > Settings > Firewall (34.230.188.172 al 2026-12-10). Si Odoo.sh
+  # cambia el numero de la build, cambia el host y la base.
+  odoo_pg_host: "wonderbrands2026-main-28990431.dev.odoo.com"
+  odoo_pg_db: "wonderbrands2026-main-28990431"
+
+tasks:
+  - id: working_env_live_psql
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      # Clon SPARSE: solo la carpeta psql (live_psql_sync.py, imports.py y los
+      # new_psql_<tabla>.py). Mismo bloque que psql_deleted_rows.
+      - id: clone_repo_sparse
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v2.0
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+        env:
+          DEPLOY_KEY: "{{ secret('GITHUB_DEPLOY_KEY_WONDERBRANDS_NS') }}"
+        commands:
+          - |
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            python - "$HOME/.ssh/deploy_key" <<'PYKEY'
+            import base64, os, re, sys
+
+            # Kestra aplasta los saltos de linea de la llave; se reconstruye el
+            # PEM (ver master_txns_live para el detalle).
+            crudo = os.environ.get("DEPLOY_KEY", "")
+            PEM = re.compile(r'-----BEGIN ([A-Z0-9 ]+?)-----(.*?)-----END \1-----', re.S)
+            candidatos = [crudo]
+            try:
+                uno = base64.b64decode(re.sub(r'\s+', '', crudo)).decode("utf-8", "replace")
+                candidatos.append(uno)
+                candidatos.append(base64.b64decode(re.sub(r'\s+', '', uno)).decode("utf-8", "replace"))
+            except Exception:
+                pass
+            for valor in candidatos:
+                m = PEM.search(valor)
+                if not m:
+                    continue
+                tipo = m.group(1).strip()
+                cuerpo = re.sub(r'\s+', '', m.group(2))
+                renglones = [cuerpo[i:i + 70] for i in range(0, len(cuerpo), 70)]
+                with open(sys.argv[1], "w", newline="\n") as f:
+                    f.write("-----BEGIN %s-----\n%s\n-----END %s-----\n" % (tipo, "\n".join(renglones), tipo))
+                sys.exit(0)
+            print("ERROR: el secret GITHUB_DEPLOY_KEY_WONDERBRANDS_NS no contiene una llave PEM.")
+            sys.exit(1)
+            PYKEY
+            chmod 600 ~/.ssh/deploy_key
+            ssh-keyscan -t rsa,ecdsa,ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null || true
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes"
+
+            git clone --depth 1 --filter=blob:none --sparse --branch "{{ vars.branch }}" "{{ vars.repo_url }}" repo
+            cd repo && git sparse-checkout set --no-cone "{{ vars.carpeta }}"
+            cd .. && ls -la "repo/{{ vars.carpeta }}"
+
+      - id: imports
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v2.0
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+        # Corrida normal: 4 a 6 min. Cuando Odoo agrega o cambia una columna,
+        # la tabla pasa por SCHEMA_RECONCILIATION y en las tablas grandes eso
+        # ya tardo 2,6 a 5,4 h dentro de Odoo.sh (desde afuera puede ser mas).
+        # 12 h deja margen para que termine en vez de cortarla a mitad y
+        # empezar de nuevo. Mientras tanto los disparos de cada 15 min se
+        # cancelan por la concurrencia.
+        timeout: PT12H
+        env:
+          MYSQL_HOST: "{{ vars.db1_host }}"
+          MYSQL_USER: "{{ vars.db_user }}"
+          MYSQL_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          ODOO_PG_HOST: "{{ vars.odoo_pg_host }}"
+          ODOO_PG_DB: "{{ vars.odoo_pg_db }}"
+          ODOO_PG_USER: "{{ secret('ODOO_PG_USER') }}"
+          ODOO_PG_PASSWORD: "{{ secret('ODOO_PG_PASSWORD') }}"
+          ODOO_PG_SSLMODE: "require"
+          # Queda en odoo18.live_psql_etl_run_log.runner_host.
+          LIVE_SYNC_RUNNER_HOST: "kestra"
+        commands:
+          - |
+            set -e
+            cd "repo/{{ vars.carpeta }}"
+            # La imagen puede no traer el driver de PostgreSQL.
+            python -c "import psycopg2" 2>/dev/null || pip install --quiet psycopg2-binary==2.9.13
+            python -c "import MySQLdb, psycopg2, live_psql_sync; print('contrato ok: motor', live_psql_sync.ENGINE_VERSION)"
+            ls new_psql_*.py | wc -l | xargs echo "tablas:"
+            # imports.py corre todas las tablas una tras otra y sigue si una
+            # falla. Codigos: 0 todo bien; 1 alguna tabla fallo o se salteo
+            # (FAILED, Slack, live_core_mart no corre); 3 otra ejecucion tiene
+            # el lock global y no se corrio nada: el task termina bien pero
+            # avisa con el output "salteada" y el flujo cierra en WARNING
+            # (tarea siguiente), que tampoco dispara live_core_mart.
+            rc=0
+            python -u imports.py || rc=$?
+            if [ "$rc" -eq 3 ]; then
+              echo '::{"outputs":{"salteada":true}}::'
+              exit 0
+            fi
+            echo '::{"outputs":{"salteada":false}}::'
+            exit "$rc"
+
+  # Si imports.py no corrio porque otra ejecucion tenia el lock global, la
+  # ejecucion termina en WARNING: no es un error (no avisa a Slack) pero
+  # tampoco es SUCCESS, asi live_core_mart (que solo escucha SUCCESS) no corre.
+  - id: si_salteada
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.imports.vars.salteada }}"
+    then:
+      - id: terminar_en_warning
+        type: io.kestra.plugin.core.execution.Exit
+        state: WARNING
+
+triggers:
+  # Cada 15 minutos en punto (hora CDMX). psql_deleted_rows corre a los 7, 22,
+  # 37 y 52; si toca la misma tabla, comparten el lock por tabla y no se pisan.
+  - id: cron_live_psql
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/15 * * * *"
+    timezone: "America/Mexico_City"
+    # Apagado hasta el pase (D130): se prende en el mismo momento en que se
+    # apaga la tarea programada de la VM de Azure.
+    disabled: true
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en live_psql_extraccion* 🚨\n*Flujo:* {{ flow.id }}\n*Ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Detalle por tabla en odoo18.live_psql_etl_run_log. core_mart no corre en esta vuelta._"
+      }
