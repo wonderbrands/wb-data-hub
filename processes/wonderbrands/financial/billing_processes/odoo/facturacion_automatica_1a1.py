@@ -623,6 +623,12 @@ def filter_and_group_by_team(context, records, delta_days, failed_ids_set):
         if not order_date_str:
             continue
 
+        # SO de $0: no se facturan aqui (Finanzas, 9-dic, punto 5). Las de
+        # Team_TikTok y Team_Muestras con salida las factura a $0.01
+        # 01_mkp_billing.py (MKP=MUESTRAS); las demas siguen sin factura.
+        if not record.get('amount_total'):
+            continue
+
         real_order_date = datetime.strptime(order_date_str, '%Y-%m-%d %H:%M:%S')
         difference_days = (context.today_date - real_order_date).days
         team_name = record['team_id'][1]
@@ -639,6 +645,14 @@ def filter_and_group_by_team(context, records, delta_days, failed_ids_set):
 
     teams_dict.pop('Team_Walmart', None)
     teams_dict.pop('Salderos / Facebook', None)
+
+    # TikTok, Coppel y muestras pasan a su propio proceso
+    # (billing_processes/marketplaces/01_mkp_billing.py, flujo mkp_billing_flow):
+    # facturan lo que el marketplace cobro, sin restriccion de OUT y con IVA al
+    # cobro. Se sacan de aqui en el MISMO release, de cualquier fecha, para que
+    # ninguna orden quede visible para los dos (como Amazon el 1-oct).
+    for _team in ('Team_TikTok', 'Team_Coppel', 'Team_Muestras'):
+        teams_dict.pop(_team, None)
 
     # Amazon migra a su propio proceso (01_amz_billing.py): excluye las ordenes
     # B2B (Amazon Business ya emitio el CFDI) y factura sin restriccion de OUT.

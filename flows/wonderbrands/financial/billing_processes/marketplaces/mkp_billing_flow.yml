@@ -1,0 +1,149 @@
+id: mkp_billing_flow
+namespace: wonderbrands.financial.billing_processes.marketplaces
+description: |
+  Facturación de TikTok Shop, Coppel y muestras de $0 (01_mkp_billing.py, un
+  solo script con MKP=TIKTOK | COPPEL | MUESTRAS). Ver
+  processes/wonderbrands/financial/billing_processes/marketplaces/README_MARKETPLACES.md
+
+  Reemplaza al 1a1 para Team_TikTok, Team_Coppel y Team_Muestras: el mismo PR
+  los saca de facturacion_automatica_1a1.py. Entre los dos no hay hueco.
+
+# =====================================================================
+# EXCLUSION MUTUA (incidente del 26-jul-2026: 549 dobles CFDI).
+# FAIL: la ejecución nueva falla y avisa por Slack; no se encola.
+# =====================================================================
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+# El cron usa los valores por defecto. Solo se llenan en una corrida manual.
+inputs:
+  - id: start_date
+    type: STRING
+    required: false
+    displayName: "Desde (AAAA-MM-DD). Vacío = día 1 del mes anterior (automático)"
+  - id: end_date
+    type: STRING
+    required: false
+    displayName: "Hasta, exclusivo (AAAA-MM-DD). Vacío = hoy"
+  - id: max_facturas
+    type: STRING
+    required: false
+    displayName: "Tope de facturas por marketplace (vacío = sin tope)"
+  - id: barrido
+    type: BOOL
+    defaults: false
+    displayName: "Barrido del remanente del mes anterior sin esperar la gracia (solo en cierre)"
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  scripts: "processes/wonderbrands/financial/billing_processes/marketplaces"
+
+tasks:
+  - id: working_env_marketplaces
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      # Sin retry automático: reintentar a ciegas un script que timbra puede
+      # relanzar trabajo que ya se hizo. Un fallo se revisa a mano.
+      - id: facturacion
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT6H
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          MKP_ENTORNO: "prod"
+          PYTHONUNBUFFERED: "1"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          KESTRA_EXECUTION_ID: "{{ execution.id }}"
+          MKP_START_DATE: "{{ inputs.start_date ?? '' }}"
+          MKP_END_DATE: "{{ inputs.end_date ?? '' }}"
+          MKP_MAX_FACTURAS: "{{ inputs.max_facturas ?? '' }}"
+          MKP_BARRIDO: "{{ inputs.barrido ? '1' : '0' }}"
+          # Consulta EN VIVO antes de facturar sin salida (solo para NO facturar).
+          # Coppel: la misma llave de las guías.
+          API_KEY_MIRAKL: "{{ secret('API_KEY_MIRAKL') }}"
+          # TikTok: tiendas con credenciales en Kestra (las de las guías). Para
+          # sumar Somos Reyes y Rumbo Maletas: crear los secrets
+          # TIKTOK_SR_* y TIKTOK_RUMBO_* (los tiene el ETL de Data) y agregar
+          # aquí sus cuatro variables. Sin credenciales, esa tienda se factura
+          # con la regla de la lectura (estado leído después del plazo).
+          TIKTOK_KH_SELLER_NAME: "KingsHouse Furniture"
+          TIKTOK_KH_APP_KEY: "{{ secret('TIKTOK_KH_APP_KEY') }}"
+          TIKTOK_KH_APP_SECRET: "{{ secret('TIKTOK_KH_APP_SECRET') }}"
+          TIKTOK_KH_SHOP_CIPHER: "{{ secret('TIKTOK_KH_SHOP_CIPHER') }}"
+          TIKTOK_CDH_SELLER_NAME: "ColorDreams"
+          TIKTOK_CDH_APP_KEY: "{{ secret('TIKTOK_CDH_APP_KEY') }}"
+          TIKTOK_CDH_APP_SECRET: "{{ secret('TIKTOK_CDH_APP_SECRET') }}"
+          TIKTOK_CDH_SHOP_CIPHER: "{{ secret('TIKTOK_CDH_SHOP_CIPHER') }}"
+          TIKTOK_NEOND_SELLER_NAME: "Neon Deportes"
+          TIKTOK_NEOND_APP_KEY: "{{ secret('TIKTOK_NEOND_APP_KEY') }}"
+          TIKTOK_NEOND_APP_SECRET: "{{ secret('TIKTOK_NEOND_APP_SECRET') }}"
+          TIKTOK_NEOND_SHOP_CIPHER: "{{ secret('TIKTOK_NEOND_SHOP_CIPHER') }}"
+          TIKTOK_NEON_SELLER_NAME: "Neon"
+          TIKTOK_NEON_APP_KEY: "{{ secret('TIKTOK_NEON_APP_KEY') }}"
+          TIKTOK_NEON_APP_SECRET: "{{ secret('TIKTOK_NEON_APP_SECRET') }}"
+          TIKTOK_NEON_SHOP_CIPHER: "{{ secret('TIKTOK_NEON_SHOP_CIPHER') }}"
+          TIKTOK_VOLTIO_SELLER_NAME: "Voltio"
+          TIKTOK_VOLTIO_APP_KEY: "{{ secret('TIKTOK_VOLTIO_APP_KEY') }}"
+          TIKTOK_VOLTIO_APP_SECRET: "{{ secret('TIKTOK_VOLTIO_APP_SECRET') }}"
+          TIKTOK_VOLTIO_SHOP_CIPHER: "{{ secret('TIKTOK_VOLTIO_SHOP_CIPHER') }}"
+        commands:
+          # Una corrida por fuente. Si una falla, las siguientes no corren y
+          # Slack avisa; la siguiente corrida retoma (todo es idempotente).
+          - MKP=TIKTOK python {{ vars.scripts }}/01_mkp_billing.py
+          - MKP=COPPEL python {{ vars.scripts }}/01_mkp_billing.py
+          - MKP=MUESTRAS python {{ vars.scripts }}/01_mkp_billing.py
+
+triggers:
+  # HORARIO (CDMX). Las tablas crudas de TikTok y Coppel (estado de cada orden)
+  # se cargan ~01:50 y la financiera de Coppel ~23:30: a las 07:30 el estado es
+  # el de la madrugada. Hueco en Odoo: ML 06:00, Walmart 10:30, ML 12:00,
+  # Amazon 02:30 y 15:00, 1a1 04:30 y 19:30.
+  # Días 1 a 3 (cierre): una corrida más a las 13:30. El día 3 es el barrido
+  # del remanente del mes anterior (lo decide el script por la fecha).
+  - id: corrida_diaria
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "30 7 * * *"
+    timezone: America/Mexico_City
+    recoverMissedSchedules: LAST
+  - id: corrida_cierre
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "30 13 1-3 * *"
+    timezone: America/Mexico_City
+    recoverMissedSchedules: LAST
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en la facturación de TikTok / Coppel / muestras* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecución sigue activa: NO relanzar a mano._"
+      }
