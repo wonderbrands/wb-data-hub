@@ -165,10 +165,14 @@ def ventas_en_amazon(db_conn, ordenes):
         return ventas
     # amz_transactions no tiene indice por orden: una sola lectura de las
     # ventas (~4 s) y el filtro aqui. Liberada = cualquier estado distinto de
-    # DEFERRED, como en 02.
-    estados = {}
+    # DEFERRED, y el settlement es el de la fila autoritativa de cada pieza
+    # (posted_date mas reciente), la misma regla de 02: una DEFERRED_RELEASED
+    # puede traer un settlement provisional y la RELEASED posterior el real
+    # (702-8519563-3657858: 28164775551 provisional, 28203760341 real).
+    estados, autoritativa = {}, {}
     for t in leer(db_conn, f"""
-            SELECT DISTINCT order_id, transaction_status, settlement_id
+            SELECT DISTINCT order_id, transaction_status, settlement_id, posted_date,
+                   COALESCE(shipment_id, transaction_id) AS pieza
             FROM somos_reyes.amz_transactions
             WHERE description = 'Order Payment'
               AND posted_date >= NOW() - INTERVAL {VENTA_LOOKBACK_DAYS} DAY"""):
@@ -176,9 +180,13 @@ def ventas_en_amazon(db_conn, ordenes):
             continue
         if t['transaction_status'] == 'DEFERRED':
             estados.setdefault(t['order_id'], set()).add('DEFERRED')
-        else:
-            estados.setdefault(t['order_id'], set()).add('LIBERADA')
-            ventas[t['order_id']]['liberados'][str(t['settlement_id'])] = None
+            continue
+        estados.setdefault(t['order_id'], set()).add('LIBERADA')
+        actual = autoritativa.get((t['order_id'], t['pieza']))
+        if not actual or t['posted_date'] > actual['posted_date']:
+            autoritativa[(t['order_id'], t['pieza'])] = t
+    for (orden, _), t in autoritativa.items():
+        ventas[orden]['liberados'][str(t['settlement_id'])] = None
     for parte in en_lotes(ventas):
         marcas = ','.join(['%s'] * len(parte))
         for p in leer(db_conn, f"""
