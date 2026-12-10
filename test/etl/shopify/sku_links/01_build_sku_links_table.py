@@ -9,7 +9,8 @@ except ImportError:
     pass
 
 # Credenciales por variables de entorno: DB_HOST, DB_USER, DB_PASSWORD (schema fijo somos_reyes).
-# Tabla somos_reyes.sku_links_marketplace: una fila por SKU de Shopify con su título y, por marketplace
+# Tabla somos_reyes.sku_links_marketplace: una fila por SKU con publicación activa (de cualquiera de las tiendas
+# Shopify: somosreyes, Rumbo, ColorDreams; el título solo viene de somosreyes) y, por marketplace
 # (MeLi, Amazon, Walmart, Coppel, TikTok), los links de sus publicaciones activas con su precio:
 #   link_<mkp>            links, separados por ' | '
 #   precio_<mkp>          precio de venta de cada publicación (mismo orden que los links)
@@ -50,12 +51,32 @@ SELECT
     f.precio_tiktok,
     f.precio_tachado_tiktok
 FROM (
-    SELECT v.sku,
-           MAX(IF(v.title = 'Default Title', p.title, CONCAT(p.title, ' - ', v.title))) AS titulo
-    FROM somos_reyes.shopify_product_variants v
-    JOIN somos_reyes.shopify_products p ON p.id = v.product_id
-    WHERE v.sku IS NOT NULL AND v.sku <> ''
-    GROUP BY v.sku
+    -- Todo SKU con una publicación activa en algún marketplace, sea de la tienda Shopify que sea
+    -- (somosreyes, Rumbo, ColorDreams). El título solo existe para los SKUs de somosreyes.
+    SELECT s.sku, t.titulo
+    FROM (
+        SELECT lp.sku AS sku
+        FROM somos_reyes.ml_listing_product_id lp
+        JOIN somos_reyes.ml_listing l ON lp.mlm = l.mlm
+        WHERE l.status = 'active'
+        UNION
+        SELECT seller_sku FROM somos_reyes.amz_listing_report WHERE status = 'Active'
+        UNION
+        SELECT sku FROM somos_reyes.wm_listing WHERE status = 'PUBLISHED'
+        UNION
+        SELECT shop_sku FROM somos_reyes.coppel_offers WHERE active = 1
+        UNION
+        SELECT seller_sku FROM somos_reyes.tiktok_products WHERE product_status = 'ACTIVATE'
+    ) s
+    LEFT JOIN (
+        SELECT v.sku,
+               MAX(IF(v.title = 'Default Title', p.title, CONCAT(p.title, ' - ', v.title))) AS titulo
+        FROM somos_reyes.shopify_product_variants v
+        JOIN somos_reyes.shopify_products p ON p.id = v.product_id
+        WHERE v.sku IS NOT NULL AND v.sku <> ''
+        GROUP BY v.sku
+    ) t ON t.sku = s.sku
+    WHERE s.sku IS NOT NULL AND s.sku <> ''
 ) a
 -- MeLi
 LEFT JOIN (

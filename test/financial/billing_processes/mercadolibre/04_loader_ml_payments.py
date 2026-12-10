@@ -72,10 +72,11 @@ class TimeoutTransport(xmlrpc.client.SafeTransport):
         return conn
 
 
-def find_invoice(models, uid, so_name, cfdi_uuid):
+def find_invoice(models, uid, so_name, cfdi_uuid, amount=None):
     """Factura publicada de la SO; si no aparece por invoice_origin, por el UUID del CFDI.
-    Devuelve (factura, None) o (None, status)."""
-    opts = {'fields': ['id', 'name', 'amount_residual'], 'limit': 2}
+    Si la SO tiene varias (p. ej. la de MeLi y la de envío acordado AUTOINV:<SO>:ENVIO): la que tiene de saldo el
+    monto del cobro; si ninguna, la única que no es de envío con saldo. Devuelve (factura, None) o (None, status)."""
+    opts = {'fields': ['id', 'name', 'amount_residual', 'ref'], 'limit': 5}
     inv = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search_read',
                             [[('invoice_origin', '=', so_name), ('move_type', '=', 'out_invoice'),
                               ('state', '=', 'posted')]], opts)
@@ -85,6 +86,13 @@ def find_invoice(models, uid, so_name, cfdi_uuid):
                                   ('state', '=', 'posted')]], opts)
     if len(inv) == 1:
         return inv[0], None
+    if len(inv) > 1 and amount is not None:
+        exact = [i for i in inv if abs(i['amount_residual'] - amount) <= CENTS_TOLERANCE]
+        if len(exact) == 1:
+            return exact[0], None
+        open_prod = [i for i in inv if i['amount_residual'] > SETTLED_TOLERANCE and not str(i.get('ref') or '').endswith(':ENVIO')]
+        if len(open_prod) == 1:
+            return open_prod[0], None
     if len(inv) > 1:
         return None, 'MULTIPLE_INVOICES'
     # Factura global (invoice_origin con varias SO): fuera del alcance de este flujo (Finanzas, 21-nov)
@@ -115,7 +123,7 @@ def apply_payment(models, uid, ctx_cfg, record):
     Tope al saldo (Finanzas, 21-nov): nunca se aplica más que el saldo de la factura. Lo que sobra
     (envío pagado por el comprador, pago posterior a una NC, ...) queda sin aplicar y se reporta.
     Diferencia de hasta $0.15 entre pago y saldo: se salda contra 704.23.001."""
-    inv, missing = find_invoice(models, uid, record['odoo_so_name'], record.get('cfdi_uuid'))
+    inv, missing = find_invoice(models, uid, record['odoo_so_name'], record.get('cfdi_uuid'), float(record['amount']))
     if missing:
         return missing, f"{record['odoo_so_name']} (UUID {record.get('cfdi_uuid') or '-'})"
     amount = float(record['amount'])

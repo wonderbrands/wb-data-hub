@@ -26,6 +26,7 @@ from _00_shipping_labels_db import (
 )
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run, add, count
+from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'amz_selfship_labels'  # id en tools.automation_run_log
 
@@ -725,6 +726,11 @@ def process_amazon_self_ship_labels(run=None):
         # Inyectar en Odoo
         if so_id:
             process_odoo_integration(models, uid, so_id, so_name, all_labels, latest_ship_formatted)
+
+            # --- Desglose por caja en sale.order.shipping.guide (no sustituye lo anterior) ---
+            guides = sync_shipping_guides(models, ODOO_DB, uid, ODOO_PASSWORD, so_id, all_labels)
+            if guides['status'] == 'ERROR':
+                count(run, 'guias_odoo_falla')
 
             # --- Inyectar línea de costo de envío si aplica ---
             if shipping_total > 0:

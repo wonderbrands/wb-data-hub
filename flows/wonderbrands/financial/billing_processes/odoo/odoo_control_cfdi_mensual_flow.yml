@@ -1,0 +1,140 @@
+id: odoo_control_cfdi_mensual_flow
+namespace: wonderbrands.financial.billing_processes.odoo
+description: |
+  Control mensual de CFDI (Finanzas, Jero, 8-dic-2026, puntos 6 y 8), día 3.
+  1. Estado SAT de los CFDI de terceros del ejercicio acumulado (Mercado Libre,
+     Amazon Business, Walmart): Odoo no los consulta. Alerta de los cancelados
+     ante el SAT con el asiento publicado. No cancela nada: Finanzas aprueba.
+  2. CFDI duplicados por SO en todos los equipos (incluye genérico + nominativo
+     del mismo importe: sobrevive el nominativo).
+  3. CFDI a Público en General vigentes que no se importaron a Odoo (Amazon
+     emite el genérico y 01 vincula el nominativo; Jero, 9-dic-2026).
+  Solo lee Odoo. Escribe únicamente el cache del SAT (finance.cfdi_sat_estado).
+  Correo a Finanzas con el Excel (una hoja por control y canal).
+
+  REANUDABLE: si se corta (tiempo o SAT caído), relanzar a mano. Lo consultado
+  en los últimos 20 días no se repite.
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: desde
+    type: STRING
+    required: false
+    displayName: "Desde (AAAA-MM-DD). Vacío = 1-ene del ejercicio del mes cerrado"
+  - id: hasta
+    type: STRING
+    required: false
+    displayName: "Hasta, exclusivo (AAAA-MM-DD). Vacío = día 1 del mes en curso"
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  scripts: "processes/wonderbrands/financial/billing_processes/odoo"
+  # Los mismos de la alerta SAT diaria (Jero, 26-nov).
+  destinatarios: "carlos.hinojosa@wonderbrands.co, jeronimo@wonderbrands.co, luisgonzalez@wonderbrands.co, rodrigo@somos-reyes.com"
+  copia: "sergio@wonderbrands.co"
+
+tasks:
+  - id: working_env_control_cfdi
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      # Sin retry: es solo lectura, pero relanzar a ciegas repite horas de
+      # consultas al SAT; con el cache, un relanzamiento manual continúa.
+      - id: control_cfdi
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT10H
+        # v2.0 = docker/python_librariesv2.Dockerfile, que trae openpyxl. El pip
+        # de abajo es red de seguridad mientras no se reconstruya la imagen
+        # (si ya está instalada no hace nada); se puede quitar después.
+        containerImage: wonderbrands-python:v2.0
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+        env:
+          AMZ_ENTORNO: "prod"
+          PYTHONUNBUFFERED: "1"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          CFDI_DESDE: "{{ inputs.desde ?? '' }}"
+          CFDI_HASTA: "{{ inputs.hasta ?? '' }}"
+          CFDI_CACHE: "mysql"
+          CFDI_SALIDA: "."
+          # Keep-alive: ~5 consultas/s por hilo; 4 hilos = ~210k UUID en 3-4 h.
+          # Cada mes se reconsultan todos los vigentes (una cancelación puede
+          # llegar semanas después); los cancelados ya no. Los 20 días solo
+          # evitan repetir lo consultado si se relanza a mano.
+          CFDI_SAT_HILOS: "4"
+          CFDI_SAT_LOTE: "1000"
+          CFDI_SAT_PAUSA_SEG: "1"
+          CFDI_SAT_RECONSULTAR_DIAS: "20"
+          # Deja ~1 h de margen dentro del timeout de la tarea para el control
+          # de duplicados y el reporte.
+          CFDI_SAT_MAX_MINUTOS: "480"
+        commands:
+          - pip install --quiet --no-cache-dir openpyxl==3.1.5
+          - "python {{ vars.scripts }}/control_cfdi_mensual.py"
+        outputFiles:
+          - "control_cfdi.xlsx"
+          - "email_body_control_cfdi.html"
+
+      - id: enviar_control
+        type: io.kestra.plugin.email.MailSend
+        host: smtp.gmail.com
+        port: 587
+        transportStrategy: SMTP_TLS
+        username: "{{ secret('SMTP_USERNAME') }}"
+        password: "{{ secret('SMTP_PASSWORD') }}"
+        from: "data@wonderbrands.co"
+        to: "{{ vars.destinatarios }}"
+        cc: "{{ vars.copia }}"
+        subject: "Control mensual de CFDI: estado SAT de terceros y duplicados"
+        htmlTextContent: |
+          {{ read(outputs.control_cfdi.outputFiles['email_body_control_cfdi.html']) }}
+        attachments:
+          - name: "control_cfdi_{{ now() | date('yyyyMMdd') }}.xlsx"
+            uri: "{{ outputs.control_cfdi.outputFiles['control_cfdi.xlsx'] }}"
+
+triggers:
+  # HORARIO (CDMX). Odoo es el recurso compartido:
+  #   ML 00/06/12/18 · ML Oficiales 03/09/15/21 · Amazon 02:30/15:00
+  #   1a1 04:30/19:30 · alertas 08:00-09:00 L-V · Walmart 10:30
+  # Día 3, 07:00: entre ML 06:00 y las alertas. Las lecturas de Odoo (~30-60
+  # min) van al inicio y alcanzan a encimarse con ML Oficiales 09:00; después
+  # solo se consulta al SAT (no carga Odoo). Solo lee: no hay riesgo de CFDI.
+  # El día 3 ya cerró Finanzas el mes (72 h del SAT).
+  - id: mensual
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 7 3 * *"
+    timezone: America/Mexico_City
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en el control mensual de CFDI* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Es reanudable: relanzar a mano continúa donde se quedó (cache del SAT)._"
+      }

@@ -120,7 +120,7 @@ from _amz_common import (
     validar_entorno, banner, notify_slack, get_db_connection,
     OdooModelProxy, OdooWriteUncertain, get_account_id, a_float,
     ejecutar_sin_retorno, sp_api_token, sp_api_get, get_order_items,
-    validar_impuesto,
+    validar_impuesto, normalizar_uuid,
 )
 
 # =============================================================================
@@ -434,10 +434,13 @@ MINER_OVERFETCH = int(os.getenv('AMZ_MINER_OVERFETCH', '3'))
 #   LIBERACION_PARCIAL  la SO coincide con lo que pago el cliente pero Amazon
 #                       solo ha liberado parte de las piezas. Caia en TOTAL_DIFF,
 #                       que es final: 102 ordenes de noviembre sin facturar.
+#
+# Desde el 8-dic-2026 (Jero): B2B_GENERICO_ESPERA, CFDI generico de Amazon en
+# espera de una posible refactura nominativa (ver CFDI GENERICO Y NOMINATIVO).
 REFRESCABLES = ('PENDING_B2B_LINK', 'PENDING_WB_INVOICE', 'SKIPPED_GRACE', 'ERROR',
                 'SO_DRAFT', 'SO_CANCELLED', 'B2B_NO_RECEPTOR', 'B2B_FACTURADA_PG',
                 'ENVIO_SIN_CONFIRMAR', 'B2B_SIN_CFDI', 'B2B_SPLIT_MISMATCH',
-                'NO_SO_IN_ODOO', 'LIBERACION_PARCIAL')
+                'NO_SO_IN_ODOO', 'LIBERACION_PARCIAL', 'B2B_GENERICO_ESPERA')
 
 # Las que el miner regresa a pendiente al refrescarlas (todas menos ERROR, que
 # se reintenta por retry_count_loader y lo revisa una persona).
@@ -480,6 +483,37 @@ TOLERANCIA_TOTAL = float(os.getenv('AMZ_TOLERANCIA_TOTAL', '1.00'))
 #   3. dedup por order_adjustment_item_id, gana el posted_date mas reciente
 #      -> sin el, una pieza re-publicada en dos settlements se factura dos veces
 # =============================================================================
+
+# =============================================================================
+# CFDI GENERICO Y NOMINATIVO DE LA MISMA VENTA -- Jero, 8-dic-2026
+# =============================================================================
+# Desde el 27-nov Amazon timbra TODAS las Business: si el cliente no pidio
+# factura sale a XAXX010101000. Si despues la pide, Amazon timbra otro CFDI a
+# su RFC por el mismo importe, sin relacion, y cancela el generico dias despues
+# (AB-1473 y AB-1454, AB-1474 y AB-1455, AB-1477 y AB-1457: genericos
+# cancelados el 7-dic). amz_b2b_invoices no actualiza estados, asi que el
+# generico se ve vivo.
+#
+# Regla de Finanzas: sobrevive y se importa el NOMINATIVO, nunca el generico.
+#   1. Un generico con un nominativo vivo de la misma orden y el mismo importe
+#      (+-1) se ignora en todas las lecturas de amz_b2b_invoices.
+#   2. Una orden cuyo unico CFDI es generico espera GENERICO_ESPERA_HORAS desde
+#      el CFDI antes de vincularse (B2B_GENERICO_ESPERA), para dar tiempo a la
+#      refactura. La factura lleva la fecha del CFDI, asi que esperar no mueve
+#      la venta de mes.
+#   3. Si un generico ya vinculado queda reemplazado despues, se alerta
+#      (alertar_generico_reemplazado) para revincular la factura.
+# =============================================================================
+RFC_GENERICO = 'XAXX010101000'
+GENERICO_ESPERA_HORAS = int(os.getenv('AMZ_GENERICO_ESPERA_HORAS', '72'))
+SIN_GENERICO_REEMPLAZADO = """
+      AND NOT (x.receiver_rfc = 'XAXX010101000' AND EXISTS (
+          SELECT 1 FROM somos_reyes.amz_b2b_invoices nom
+          WHERE nom.order_id = x.order_id AND nom.receipt_type = 'I'
+            AND nom.receiver_rfc <> 'XAXX010101000'
+            AND ABS(nom.total - x.total) <= 1
+            AND (nom.status IS NULL OR nom.status <> 'CANCEL')
+            AND (nom.cancellation_date IS NULL OR nom.cancellation_date = '')))"""
 
 QUERY_LOTE = """
 SELECT
@@ -536,6 +570,7 @@ SELECT
     f.receiver_cfdi_key, f.receiver_tax_regime, f.receiver_zip,
     f.forma_pago, f.metodo_pago,
     f.date       AS amz_cfdi_date,
+    f.date_max   AS amz_cfdi_date_max,
     f.series     AS amz_cfdi_series,
     f.folios     AS amz_cfdi_folio
 
@@ -657,11 +692,13 @@ LEFT JOIN (
            MAX(payment_type)                   AS forma_pago,
            MAX(payment_method)                 AS metodo_pago,
            MIN(date)                           AS date,
-           MAX(series)                         AS series
-    FROM somos_reyes.amz_b2b_invoices
+           MAX(series)                         AS series,
+           MAX(date)                           AS date_max
+    FROM somos_reyes.amz_b2b_invoices x
     WHERE receipt_type = 'I'
       AND (status IS NULL OR status <> 'CANCEL')
       AND (cancellation_date IS NULL OR cancellation_date = '')
+      {SIN_GENERICO}
     GROUP BY order_id
 ) f ON a.order_id = f.order_id
 
@@ -675,10 +712,10 @@ GROUP BY a.order_id, c.so, f.uuid, f.uuids, f.n_cfdi, f.total, f.subtotal,
          f.discount,
          f.taxes, f.receiver_rfc, f.receiver_name, f.receiver_cfdi_key,
          f.receiver_tax_regime, f.receiver_zip, f.forma_pago, f.metodo_pago,
-         f.date, f.series, f.folios
+         f.date, f.date_max, f.series, f.folios
 HAVING cfdi_total > 0
 ORDER BY posted_date DESC
-"""
+""".replace('{SIN_GENERICO}', SIN_GENERICO_REEMPLAZADO)
 
 
 def filtro_alcance():
@@ -812,13 +849,14 @@ SELECT uuid, total, subtotal, IFNULL(discount, 0) AS discount,
        invoice AS folio, receiver_rfc, receiver_name, receiver_cfdi_key,
        receiver_tax_regime, receiver_tax_residence AS receiver_zip,
        payment_type AS forma_pago, payment_method AS metodo_pago
-FROM somos_reyes.amz_b2b_invoices
+FROM somos_reyes.amz_b2b_invoices x
 WHERE order_id = %s
   AND receipt_type = 'I'
   AND (status IS NULL OR status <> 'CANCEL')
   AND (cancellation_date IS NULL OR cancellation_date = '')
+  {SIN_GENERICO}
 ORDER BY date, invoice
-"""
+""".replace('{SIN_GENERICO}', SIN_GENERICO_REEMPLAZADO)
 
 
 def leer_envios(cursor, order_id):
@@ -1042,7 +1080,7 @@ def run_miner(db_conn):
 
     if not rows:
         return {'b2b': 0, 'b2c': 0, 'ya_existian': 0, 'gracia': 0,
-                'business_sin_cfdi': 0,
+                'business_sin_cfdi': 0, 'generico_espera': 0,
                 'multi_cfdi': [], 'split_fallido': [], 'refrescadas': 0}
 
     # posted_date viene en hora de CDMX (QUERY_LOTE resta las 6 h).
@@ -1054,7 +1092,7 @@ def run_miner(db_conn):
                  f"{corte_gracia:%Y-%m-%d} se factura sin gracia y con fecha "
                  f"{corte_gracia - timedelta(days=1):%Y-%m-%d} (incluye DEFERRED).")
     res = {'b2b': 0, 'b2c': 0, 'ya_existian': 0, 'gracia': 0,
-           'business_sin_cfdi': 0,
+           'business_sin_cfdi': 0, 'generico_espera': 0,
            'multi_cfdi': [], 'split_fallido': [], 'refrescadas': 0}
     w = db_conn.cursor()
     # Cursor aparte, con diccionario, para las consultas de desglose de las
@@ -1166,6 +1204,19 @@ def run_miner(db_conn):
         else:
             importe_ref = a_float(row['cfdi_total'])
 
+        # CFDI generico de Amazon: se espera la posible refactura nominativa
+        # antes de vincularlo (ver CFDI GENERICO Y NOMINATIVO).
+        if status == 'PENDING_B2B_LINK' and                 (row.get('receiver_rfc') or '').strip().upper() == RFC_GENERICO:
+            fecha_cfdi = row.get('amz_cfdi_date_max') or row.get('amz_cfdi_date')
+            if isinstance(fecha_cfdi, str):
+                try:
+                    fecha_cfdi = datetime.strptime(fecha_cfdi[:19], '%Y-%m-%d %H:%M:%S')
+                except ValueError:
+                    fecha_cfdi = None
+            if fecha_cfdi and (hoy - fecha_cfdi).total_seconds() < GENERICO_ESPERA_HORAS * 3600:
+                status = 'B2B_GENERICO_ESPERA'
+                res['generico_espera'] += 1
+
         # Periodo de gracia: solo aplica a B2C. Si Amazon ya emitio el CFDI no
         # hay nada que esperar. Se cuenta desde la compra; si amazon_orders no
         # trae PurchaseDate, desde el cobro.
@@ -1218,7 +1269,8 @@ def run_miner(db_conn):
             # la tomara igual, porque busca por status y no por id.
             res['refrescadas'] += 1
             continue
-        if status in ('SKIPPED_GRACE', 'B2B_SPLIT_MISMATCH', 'B2B_SIN_CFDI'):
+        if status in ('SKIPPED_GRACE', 'B2B_SPLIT_MISMATCH', 'B2B_SIN_CFDI',
+                      'B2B_GENERICO_ESPERA'):
             continue
         if es_b2b:
             res['b2b'] += 1
@@ -1229,7 +1281,8 @@ def run_miner(db_conn):
     w_dict.close()
     log.info(f"[MINER] Nuevas -> B2B: {res['b2b']} | B2C: {res['b2c']} | "
              f"en gracia: {res['gracia']} | Business sin CFDI de Amazon (no se "
-             f"facturan): {res['business_sin_cfdi']} | refrescadas: "
+             f"facturan): {res['business_sin_cfdi']} | CFDI generico en espera "
+             f"({GENERICO_ESPERA_HORAS} h): {res['generico_espera']} | refrescadas: "
              f"{res['refrescadas']} | ya cerradas: {res['ya_existian']}")
 
     if res['multi_cfdi']:
@@ -1541,6 +1594,51 @@ def alertar_sat_cancelado_vivo(odoo):
     return lista
 
 
+def alertar_generico_reemplazado(odoo, db_conn):
+    """Facturas de Odoo vinculadas a un CFDI generico de Amazon que despues fue
+    reemplazado por uno nominativo de la misma orden y el mismo importe (ver
+    CFDI GENERICO Y NOMINATIVO). Hay que revincular la factura al nominativo.
+    Solo avisa; nunca rompe la corrida. Devuelve la lista de casos."""
+    try:
+        cur = db_conn.cursor(dictionary=True)
+        cur.execute("""
+            SELECT g.uuid AS generico, g.order_id,
+                   CONCAT(n.series, '-', n.invoice) AS nominativo, n.receiver_rfc
+            FROM somos_reyes.amz_b2b_invoices g
+            JOIN somos_reyes.amz_b2b_invoices n
+              ON n.order_id = g.order_id AND n.receipt_type = 'I'
+             AND n.receiver_rfc <> 'XAXX010101000' AND ABS(n.total - g.total) <= 1
+             AND (n.status IS NULL OR n.status <> 'CANCEL')
+             AND (n.cancellation_date IS NULL OR n.cancellation_date = '')
+            WHERE g.receipt_type = 'I' AND g.receiver_rfc = 'XAXX010101000'
+        """)
+        pares = {normalizar_uuid(r['generico']): r for r in cur.fetchall() if r['generico']}
+        cur.close()
+        if not pares:
+            return []
+        lista = list(pares)
+        facturas = odoo.execute_kw('account.move', 'search_read',
+                                   [[('state', '=', 'posted'),
+                                     ('l10n_mx_edi_cfdi_uuid', 'in', lista + [u.lower() for u in lista])]],
+                                   {'fields': ['name', 'invoice_origin', 'l10n_mx_edi_cfdi_uuid']})
+    except Exception as e:
+        log.warning(f"[ALERTA GENERICO] No se pudo revisar: {e}")
+        return []
+    casos = []
+    for f in facturas:
+        r = pares.get(normalizar_uuid(f['l10n_mx_edi_cfdi_uuid']))
+        if r:
+            casos.append(f"{f['name']} ({f['invoice_origin']}, orden {r['order_id']}) -> "
+                         f"nominativo {r['nominativo']} {r['receiver_rfc']}")
+    if casos:
+        log.warning(f"[ALERTA GENERICO] {len(casos)} factura(s) vinculadas a un CFDI generico de "
+                    f"Amazon ya reemplazado por uno nominativo: {'; '.join(casos[:15])}")
+        notify_slack(f":warning: *{len(casos)} factura(s) de Amazon vinculadas a un CFDI generico "
+                     f"(XAXX010101000) que Amazon reemplazo por uno nominativo.* Regla de Finanzas: "
+                     f"sobrevive el nominativo. Revincular:\n" + '\n'.join(casos[:15]))
+    return casos
+
+
 # =============================================================================
 # MARCA DE AMAZON BUSINESS EN LA SO (Demian, Tech, 24-nov)
 # =============================================================================
@@ -1724,11 +1822,12 @@ def detectar_b2b_tardio(db_conn, records):
     cursor = db_conn.cursor()
     cursor.execute(f"""
         SELECT order_id, MIN(uuid)
-        FROM somos_reyes.amz_b2b_invoices
+        FROM somos_reyes.amz_b2b_invoices x
         WHERE order_id IN ({marcas})
           AND receipt_type = 'I'
           AND (status IS NULL OR status <> 'CANCEL')
           AND (cancellation_date IS NULL OR cancellation_date = '')
+          {SIN_GENERICO_REEMPLAZADO}
         GROUP BY order_id
     """, tuple(ids))
     con_cfdi = dict(cursor.fetchall())
@@ -2139,6 +2238,68 @@ def religar_kits(odoo, inv_id, religar, so_name):
         except Exception as e:
             log.warning(f"{so_name}: no se pudo ligar a la SO la linea de kit "
                         f"{linea['id']}: {e}")
+
+
+# =============================================================================
+# LINEA DE ENVIO EN LA SO -- Jero, 8-dic-2026, punto 8
+# =============================================================================
+# Yuju no pone la linea de envio en la SO; 01 agrega C-ENVIO solo en la
+# factura (85 facturas desde octubre quedaron con una linea suelta). Finanzas
+# pide insertar la linea en la SO y ligarla a la factura. Las SO son de Yuju y
+# estan bloqueadas: se desbloquea, se agrega la linea, se liga y se vuelve a
+# bloquear. APAGADO por defecto (AMZ_ENVIO_EN_SO=0) hasta el OK de Tech (Will y
+# Demian): una resincronizacion de Yuju podria tocar la SO.
+# Las SO canceladas no se tocan (Demian, 8-dic: las 80 confirmadas se ligaron;
+# las 5 canceladas esperan su NC tipo A).
+# =============================================================================
+ENVIO_EN_SO = os.getenv('AMZ_ENVIO_EN_SO', '0').strip() == '1'
+
+
+def ligar_envio_a_so(odoo, so_id, inv_id, producto_envio):
+    """Inserta en la SO la linea C-ENVIO de una factura PUBLICADA y la liga.
+    Devuelve (sale_line_id, None) o (None, motivo). Nunca toca el asiento."""
+    l_inv = odoo.execute_kw('account.move.line', 'search_read',
+                            [[('move_id', '=', inv_id), ('display_type', '=', 'product'),
+                              ('product_id', '=', producto_envio), ('sale_line_ids', '=', False)]],
+                            {'fields': ['id', 'name', 'quantity', 'price_unit', 'tax_ids']})
+    if len(l_inv) != 1:
+        return None, f"la factura tiene {len(l_inv)} lineas C-ENVIO sin ligar"
+    l_inv = l_inv[0]
+    so = odoo.execute_kw('sale.order', 'read', [[so_id]], {'fields': ['name', 'state', 'locked']})[0]
+    # SO cancelada: no se le agregan lineas. Su factura espera la NC tipo A,
+    # que la revierte completa con el envio (criterio de Tech, 8-dic-2026).
+    if so.get('state') == 'cancel':
+        return None, 'SO cancelada: no se toca (la factura espera su NC tipo A)'
+    # Si la SO ya trae una linea de envio sin facturar, se liga a esa.
+    previa = odoo.execute_kw('sale.order.line', 'search_read',
+                             [[('order_id', '=', so_id), ('product_id', '=', producto_envio)]],
+                             {'fields': ['id', 'product_uom_qty', 'qty_invoiced']})
+    libre = next((l for l in previa if l['qty_invoiced'] < l['product_uom_qty']), None)
+    bloqueada = bool(so.get('locked'))
+    try:
+        if libre:
+            sale_line_id = libre['id']
+        else:
+            if bloqueada:
+                ejecutar_sin_retorno(odoo, 'sale.order', 'action_unlock', [so_id])
+            sale_line_id = odoo.execute_kw('sale.order.line', 'create', [{
+                'order_id': so_id, 'product_id': producto_envio, 'name': l_inv['name'],
+                'product_uom_qty': l_inv['quantity'], 'price_unit': l_inv['price_unit'],
+                'tax_id': [(6, 0, l_inv['tax_ids'])], 'sequence': 999}],
+                {'context': {'tracking_disable': True}})
+            # Servicio: se marca entregado para que la SO no quede "por facturar".
+            try:
+                odoo.execute_kw('sale.order.line', 'write', [[sale_line_id], {'qty_delivered': l_inv['quantity']}])
+            except Exception as e:
+                log.info(f"{so['name']}: qty_delivered de C-ENVIO no editable ({e}); se deja el calculado.")
+        odoo.execute_kw('account.move.line', 'write', [[l_inv['id']], {'sale_line_ids': [(4, sale_line_id)]}])
+    finally:
+        if bloqueada and not libre:
+            try:
+                ejecutar_sin_retorno(odoo, 'sale.order', 'action_lock', [so_id])
+            except Exception as e:
+                log.warning(f"{so['name']}: no se pudo volver a bloquear la SO: {e}")
+    return sale_line_id, None
 
 
 def es_kit(odoo, product_id, catalogos):
@@ -3817,6 +3978,14 @@ def crear_parte(odoo, db_conn, record, so, parte, account_cxc, stats,
                      f"C-ENVIO por {parte['envio_agregado']:,.2f} (base e IVA de "
                      f"las transacciones de Amazon).")
         stats['envio_agregado'].append(so_name)
+        if ENVIO_EN_SO:
+            try:
+                _, motivo = ligar_envio_a_so(odoo, so['id'], inv_id, catalogos.get('producto_envio'))
+                extra.append('C-ENVIO insertado en la SO y ligado.' if not motivo
+                             else f"C-ENVIO no se ligo a la SO: {motivo}")
+            except Exception as e:
+                log.warning(f"{so_name}: no se pudo insertar C-ENVIO en la SO: {e}")
+                extra.append(f"C-ENVIO no se ligo a la SO: {e}")
     if so['state'] == 'cancel':
         extra.append("SO CANCELADA en Odoo: se factura porque Amazon cobro la "
                      "venta. La nota de credito sale por el flujo de "
@@ -3877,6 +4046,7 @@ def run_loader(db_conn):
     # tiene que consultarlo y sus filas entran en esta misma corrida.
     odoo = OdooModelProxy(timeout=300)
     alertar_sat_cancelado_vivo(odoo)
+    alertar_generico_reemplazado(odoo, db_conn)
     marcar_business_en_so(odoo, db_conn)
     reabiertas = reabrir_facturas_canceladas(odoo, db_conn)
     records = fetch_pendientes(db_conn)

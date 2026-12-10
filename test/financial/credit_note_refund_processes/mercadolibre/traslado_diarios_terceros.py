@@ -86,8 +86,8 @@ ALL_SERIE_JOURNAL = dict(SERIE_JOURNAL)
 CANDADO_EXCEPCION = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
 # Folio repetido (MeLi reinició el folio de la serie MELI el 13-nov; Reventa y otras): si el serie-folio ya existe
 # en el diario destino, con NOMBRE_OCUPADO_SUFIJO=true el documento entra como serie-folio-AAAAMM (año y mes de su
-# fecha). Apagado por defecto: el documento se omite como NOMBRE_OCUPADO y se reporta.
-NOMBRE_OCUPADO_SUFIJO = os.getenv("NOMBRE_OCUPADO_SUFIJO", "false").strip().lower() == "true"
+# fecha). Encendido (OK de Finanzas, 9-dic); con false el documento se omite como NOMBRE_OCUPADO.
+NOMBRE_OCUPADO_SUFIJO = os.getenv("NOMBRE_OCUPADO_SUFIJO", "true").strip().lower() == "true"
 SERIES = [x.strip().upper() for x in os.getenv("SERIES", "").split(",") if x.strip()]
 if SERIES:
     SERIE_JOURNAL = {k: v for k, v in SERIE_JOURNAL.items() if k in SERIES}
