@@ -17,8 +17,10 @@ ENTRADA
   Odoo                                 la SO, sus facturas y sus NC
 
 SALIDA
-  Odoo: una NC publicada por devolucion, con ref AUTONC:<orden>:<refund_id>,
-  reversed_entry_id = factura y l10n_mx_edi_cfdi_origin = '<rel>|<UUID factura>'.
+  Odoo: una NC publicada por devolucion y SIN CONCILIAR, con ref
+  AUTONC:<orden>:<refund_id>, reversed_entry_id = factura y
+  l10n_mx_edi_cfdi_origin = '<rel>|<UUID factura>'. La concilia 08 (con el
+  reverso del cobro o con su factura).
   Log en el chatter de la NC, de la factura y de la SO.
   MySQL: odoo_invoice_*, odoo_refund_*, cfdi_uuid y status.
   CSV en esta carpeta: lote_nc_<fecha>.csv (o corrida_en_seco_nc_<fecha>.csv)
@@ -39,23 +41,41 @@ ESTADOS
                        SIN_SALDO_POR_ACREDITAR      las NC previas ya cubren la factura
                        DIFERENCIA_SIN_EXPLICACION   la NC no cuadra con la factura
                                                     y las tablas no lo explican
+                       CXC_INCORRECTA               la factura no esta en la 105.01.006
+                                                    ni en la 105.01.001 (portal)
                        FACTURA_GLOBAL, EGRESO_NO_VIGENTE, FACTURA_SIN_UUID
-  ERROR                fallo de Odoo. Para reintentar: regresarla a CLASSIFIED
+  ERROR               fallo de Odoo. Para reintentar: regresarla a CLASSIFIED
                        (la revalidacion por ref impide duplicar)
 
 COMO SE ARMA LA NC
   A  diario DEV, ingreso 402.01.003. El costo regresa a la 205.06.003 y se
      concilia con el de la factura (la venta nunca salio del almacen).
   B  diario DEV, ingreso 402.01.001. El costo, 100 % y al costo de la factura,
-     nace en la 107.06.001 (devoluciones en transito) por la posicion fiscal
-     AMZ_NC_FP_TIPO_B (205.06.003 -> 107.06.001), igual que MeLi. Sin esa
-     posicion fiscal la NC tipo B se queda en CLASSIFIED.
+     nace en la 107.06.001 (devoluciones en transito), igual que MeLi. Lleva
+     la posicion fiscal AMZ_NC_FP_TIPO_B (205.06.003 -> 107.06.001); sin ella
+     la NC tipo B se queda en CLASSIFIED.
      Solo envio: una linea de C-ENVIO a 402.01.001, sin costo.
   C  diario BON, producto BON_SRV, ingreso 402.01.002. Sin costo.
-  IVA: el del impuesto 38 (208.01.001); nunca se edita.
+  IVA: el mismo impuesto de la factura (regla 2.C): al cobro (209.01.001) si
+  la factura lo trae, el 38 (208.01.001) si es anterior al cambio. La base de
+  flujo (CBMX) solo nace cuando 08 concilia la NC con el reverso del cobro;
+  contra su factura se concilia sin CBMX. En la NC regular no se edita la
+  linea de IVA; en la de Business se iguala al centavo con el CFDI de Amazon.
+
+  SIN CONCILIAR AL PUBLICAR (correo de Jero, 8-dic-2026): la NC se publica en
+  cuanto se detecta el reembolso, en su mes, sin esperar el cobro. Odoo
+  concilia una NC con su factura al publicarla si trae reversed_entry_id, asi
+  que se crea sin el y con las lineas de costo copiadas de la factura (el
+  mismo costo unitario por la cantidad acreditada: sin la liga Odoo tomaria el
+  costo vigente del producto), se publica con move_reverse_cancel (Odoo no
+  recalcula el costo) y reversed_entry_id se escribe ya publicada. La
+  relacion del CFDI va en l10n_mx_edi_cfdi_origin desde el create.
   Lineas A/B: las de la factura si el reembolso es por su total; si es menor,
-  las del SKU devuelto y el envio reembolsado en su propia linea. Sin
-  sale_line_ids: ligarlas reabre la SO para facturar.
+  las del SKU devuelto y el envio reembolsado en su propia linea.
+  SO: la NC se crea sin liga (asi el costo sale de la factura) y, ya
+  publicada, sus lineas se ligan a la linea de venta (ligar_a_so), para que
+  aparezca en la SO cobrada o no (correo de Jero, 1-dic-2026). Odoo baja la
+  cantidad facturada de la SO en lo que la NC acredita.
   Regular: fecha del barrido (el SAT no deja timbrar con mas de 72 h),
   relacion 01; nunca mas que el saldo no acreditado de la factura.
   Business: diario propio (AMZ_B2B_JOURNAL), numero = serie y folio del CFDI
@@ -78,7 +98,7 @@ VARIABLES
                         cruza contra la factura; no escribe nada
   AMZ_NC_QUOTA_TIPO     en pruebas, NC por combinacion tipo/canal (default 3)
   AMZ_NC_ORDER_IDS      limita la corrida a esas ordenes (separadas por coma)
-  AMZ_B2B_JOURNAL       codigo del diario de CFDI de Amazon Business (AMZB)
+  AMZ_B2B_JOURNAL      codigo del diario de CFDI de Amazon Business (AMZB)
   AMZ_NC_FP_TIPO_B      nombre de la posicion fiscal del tipo B
 """
 
@@ -103,7 +123,7 @@ for _p in (_dir, os.path.normpath(os.path.join(_dir, '..', '..', 'billing_proces
         break
 
 from _amz_common import (
-    ENTORNO, MARKETPLACE, ODOO_URL, TAX_ID_MARKETPLACES, ACCOUNT_AMAZON_CXC,
+    ENTORNO, MARKETPLACE, ODOO_URL, ACCOUNT_AMAZON_CXC,
     ACCOUNT_DEV_TRANSITO, ACCOUNT_MERC_NO_ENVIADA, IDEMPOTENCY_PREFIX, UTC_local,
     validar_entorno, banner, notify_slack, get_db_connection, a_float,
     OdooModelProxy, OdooWriteUncertain, get_account_id, ejecutar_sin_retorno,
@@ -117,6 +137,11 @@ DO_STAMPING = (ENTORNO == 'prod')
 QUOTA_TIPO = None if ENTORNO == 'prod' else int(os.getenv('AMZ_NC_QUOTA_TIPO', '3'))
 ORDER_IDS = [o.strip() for o in os.getenv('AMZ_NC_ORDER_IDS', '').split(',') if o.strip()]
 
+# CxC de la factura que admite NC: la de Amazon y la del portal anterior al
+# 1-dic (105.01.001, ya cobradas ahi). La NC y su reverso van en la misma
+# cuenta que la factura (correo de Jero, 8-dic-2026).
+ACCOUNT_CXC_PORTAL = '105.01.001'
+
 DIARIO = {'A': 'DEV', 'B': 'DEV', 'C': 'BON'}
 DIARIO_B2B = os.getenv('AMZ_B2B_JOURNAL', 'AMZB').strip()
 CUENTA_INGRESO = {'A': '402.01.003', 'B': '402.01.001', 'C': '402.01.002'}
@@ -128,7 +153,7 @@ PRODUCTO_ENVIO = 'C-ENVIO'
 # Odoo se salda en el cobro (704.23.001), igual que en las facturas.
 # Business: el importe es el del CFDI de Amazon, al centavo.
 TOLERANCIA_TOTAL = 1.00
-TOLERANCIA_B2B = 0.01
+TOLERANCIA_B2B = 0.01   # centavo de IVA entre Odoo (por linea) y el CFDI de Amazon
 STUCK_PROCESSING_MIN_AGE_HOURS = 6
 
 # Lo que no se registra (backlog), para el CSV.
@@ -269,7 +294,8 @@ def actualizar(db_conn, record_id, status, error_log=None, sumar_retry=False,
 
 def leer_egreso(db_conn, uuid):
     filas = leer(db_conn, """
-        SELECT uuid, series, invoice AS folio, total, date, status, cancellation_date,
+        SELECT uuid, series, invoice AS folio, total, subtotal, discount,
+               total_charged_taxes AS iva, date, status, cancellation_date,
                receiver_cfdi_key, related_cfdi_relation_type AS relacion
         FROM somos_reyes.amz_b2b_invoices
         WHERE uuid = %s AND receipt_type = 'E'""", (uuid,))
@@ -283,7 +309,7 @@ def leer_egreso(db_conn, uuid):
 def cargar_catalogos(odoo):
     cat = {'cuenta': {c: get_account_id(odoo, c) for c in
                       set(CUENTA_INGRESO.values()) | {ACCOUNT_AMAZON_CXC, ACCOUNT_DEV_TRANSITO,
-                                                      ACCOUNT_MERC_NO_ENVIADA}},
+                                                      ACCOUNT_MERC_NO_ENVIADA, ACCOUNT_CXC_PORTAL}},
            'diario': {}, 'producto': {}}
     for codigo in set(DIARIO.values()) | {DIARIO_B2B}:
         j = odoo.execute_kw('account.journal', 'search',
@@ -400,39 +426,61 @@ def elegir_factura(r, facturas, ncs, es_b2b):
                                    f"las tablas: {detalle}"), None
 
 
-def linea_servicio(cat, codigo, nombre, total, cuenta):
+def linea_servicio(cat, codigo, nombre, total, cuenta, impuesto):
     """Una linea de servicio (envio o bonificacion) por un importe con IVA."""
     base = round(total / 1.16, 2)
     return (0, 0, {'product_id': cat['producto'][codigo]['id'],
                    'product_uom_id': cat['producto'][codigo]['uom_id'][0],
                    'name': nombre, 'quantity': 1, 'price_unit': base,
-                   'tax_ids': [(6, 0, [TAX_ID_MARKETPLACES])], 'account_id': cuenta}), round(base * 1.16, 2)
+                   'tax_ids': [(6, 0, impuesto)], 'account_id': cuenta}), round(base * 1.16, 2)
+
+
+def impuesto_de_la_factura(odoo, lineas, factura):
+    """El IVA de la NC es el de su factura (regla 2.C del Playbook, correo de
+    Jero del 1-dic-2026): IVA al cobro (209.01.001) si la factura lo trae, y el
+    38 (208.01.001) si es anterior al cambio. Asi la NC revierte exactamente lo
+    que hizo la factura. Devuelve (ids, None) o (None, motivo)."""
+    juegos = {tuple(sorted(l['tax_ids'])) for l in lineas if l['tax_ids']}
+    if len(juegos) != 1:
+        return None, (f"IMPUESTO_FACTURA: {factura['name']} trae {len(juegos)} juegos de impuestos "
+                      f"en sus lineas; no se puede replicar")
+    ids = list(next(iter(juegos)))
+    taxes = odoo.execute_kw('account.tax', 'read', [ids],
+                            {'fields': ['amount', 'type_tax_use', 'amount_type']})
+    if len(taxes) != 1 or taxes[0]['type_tax_use'] != 'sale' or float(taxes[0]['amount']) != 16:
+        return None, (f"IMPUESTO_FACTURA: el impuesto de {factura['name']} no es un IVA 16% de "
+                      f"venta; no se puede replicar")
+    return ids, None
 
 
 def armar_lineas(odoo, r, factura, cat):
     """Devuelve (comandos, total_estimado) o (None, motivo)."""
     tipo = r['refund_type']
     cuenta = cat['cuenta'][CUENTA_INGRESO[tipo]]
-
-    if tipo == 'C':
-        linea, total = linea_servicio(cat, PRODUCTO_BONIFICACION,
-                                      f"{PRODUCTO_BONIFICACION}-{r['mkp_order_id']}", r['total'], cuenta)
-        return [linea], total
-    if r['solo_envio']:
-        linea, total = linea_servicio(cat, PRODUCTO_ENVIO,
-                                      f"Reembolso de envio {r['mkp_order_id']}", r['total'], cuenta)
-        return [linea], total
-
     lineas = odoo.execute_kw('account.move.line', 'search_read',
                              [[('move_id', '=', factura['id']), ('display_type', '=', 'product')]],
                              {'fields': ['product_id', 'name', 'quantity', 'price_unit', 'discount',
-                                         'product_uom_id', 'price_total']})
+                                         'product_uom_id', 'price_total', 'tax_ids']})
+    impuesto, problema = impuesto_de_la_factura(odoo, lineas, factura)
+    if problema:
+        return None, problema
+
+    if tipo == 'C':
+        linea, total = linea_servicio(cat, PRODUCTO_BONIFICACION,
+                                      f"{PRODUCTO_BONIFICACION}-{r['mkp_order_id']}", r['total'],
+                                      cuenta, impuesto)
+        return [linea], total
+    if r['solo_envio']:
+        linea, total = linea_servicio(cat, PRODUCTO_ENVIO,
+                                      f"Reembolso de envio {r['mkp_order_id']}", r['total'],
+                                      cuenta, impuesto)
+        return [linea], total
 
     def comando(l, q):
         return (0, 0, {'product_id': l['product_id'][0] if l['product_id'] else False,
                        'product_uom_id': l['product_uom_id'][0] if l['product_uom_id'] else False,
                        'name': l['name'], 'quantity': q, 'price_unit': l['price_unit'],
-                       'discount': l['discount'], 'tax_ids': [(6, 0, [TAX_ID_MARKETPLACES])],
+                       'discount': l['discount'], 'tax_ids': [(6, 0, l['tax_ids'])],
                        'account_id': cuenta})
 
     def total_de(sel):
@@ -469,7 +517,8 @@ def armar_lineas(odoo, r, factura, cat):
     comandos, total = [comando(l, q) for l, q in elegidas], total_de(elegidas)
     if r['envio'] > 0.01:
         linea, total_envio = linea_servicio(cat, PRODUCTO_ENVIO,
-                                            f"Reembolso de envio {r['mkp_order_id']}", r['envio'], cuenta)
+                                            f"Reembolso de envio {r['mkp_order_id']}", r['envio'],
+                                            cuenta, impuesto)
         comandos.append(linea)
         total += total_envio
     return comandos, round(total, 2)
@@ -478,6 +527,44 @@ def armar_lineas(odoo, r, factura, cat):
 # =============================================================================
 # ODOO: ESCRITURAS
 # =============================================================================
+
+def lineas_de_costo(odoo, nc_id, factura, r, cat):
+    """Lineas de costo (cogs) de la NC en borrador, copiadas de la factura:
+    el mismo costo unitario por la cantidad que acredita la NC, como lo haria
+    Odoo con reversed_entry_id. A: contra la cuenta puente de la factura
+    (205.06.003); B: a la 107.06.001; C y solo envio: sin costo. Devuelve los
+    comandos (0, 0, vals) para line_ids."""
+    if r['refund_type'] == 'C' or r['solo_envio']:
+        return []
+    de_factura = odoo.execute_kw('account.move.line', 'search_read', [[
+        ('move_id', '=', factura['id']), ('display_type', '=', 'cogs')]],
+        {'fields': ['product_id', 'account_id', 'debit', 'credit', 'quantity'], 'order': 'id asc'})
+    puente, gasto = {}, {}
+    for l in de_factura:
+        if not l['product_id'] or not l['quantity']:
+            continue
+        destino = puente if l['credit'] > 0 else gasto
+        destino.setdefault(l['product_id'][0], l)
+    nc_lineas = odoo.execute_kw('account.move.line', 'search_read', [[
+        ('move_id', '=', nc_id), ('display_type', '=', 'product')]],
+        {'fields': ['product_id', 'quantity', 'name']})
+    comandos = []
+    for l in nc_lineas:
+        p = l['product_id'][0] if l['product_id'] else None
+        if p not in puente or p not in gasto:
+            continue
+        unitario = a_float(puente[p]['credit']) / a_float(puente[p]['quantity'])
+        importe = round(unitario * a_float(l['quantity']), 2)
+        if importe <= 0:
+            continue
+        cuenta = (cat['cuenta'][ACCOUNT_DEV_TRANSITO] if r['refund_type'] == 'B'
+                  else puente[p]['account_id'][0])
+        comun = {'display_type': 'cogs', 'product_id': p, 'quantity': l['quantity'],
+                 'name': (l['name'] or '')[:64], 'partner_id': factura['partner_id'][0]}
+        comandos += [(0, 0, dict(comun, account_id=cuenta, debit=importe, credit=0)),
+                     (0, 0, dict(comun, account_id=gasto[p]['account_id'][0], debit=0, credit=importe))]
+    return comandos
+
 
 def ajustar_costo(odoo, r, nc_id, factura_id, cat):
     """Deja el costo de la NC donde pide Finanzas. Devuelve el texto del estado."""
@@ -498,15 +585,14 @@ def ajustar_costo(odoo, r, nc_id, factura_id, cat):
         en_205 = [l['id'] for l in de_nc if l['account_id'][0] == cuenta_205]
 
         if tipo == 'B':
-            # La posicion fiscal lo deja en la 107.06.001 desde el create.
-            return (f"EN {ACCOUNT_DEV_TRANSITO} (posicion fiscal)" if not en_205
-                    else f"REVISAR: el costo quedo en {ACCOUNT_MERC_NO_ENVIADA}; "
-                         f"la posicion fiscal no lo mapeo")
+            # lineas_de_costo lo deja en la 107.06.001 desde el borrador.
+            return (f"EN {ACCOUNT_DEV_TRANSITO}" if not en_205
+                    else f"REVISAR: el costo quedo en {ACCOUNT_MERC_NO_ENVIADA}")
 
         # Tipo A: no hubo salida, la 205.06.003 de la factura sigue abierta.
-        # Con reversed_entry_id Odoo suele conciliarlas al publicar la NC.
+        # Se concilia aqui (no es CxC: no genera base de flujo).
         if all(l['reconciled'] for l in de_nc):
-            return 'CONCILIADO con la factura (por Odoo al publicar)'
+            return 'CONCILIADO con la factura'
         de_factura = odoo.execute_kw('account.move.line', 'search',
                                      [[('move_id', '=', factura_id), ('account_id', '=', cuenta_205),
                                        ('reconciled', '=', False)]])
@@ -519,6 +605,77 @@ def ajustar_costo(odoo, r, nc_id, factura_id, cat):
                 else 'PARCIAL: quedo residuo contra la factura')
     except Exception as e:
         return f"ERROR: {str(e)[:200]}"
+
+
+def cuadrar_iva_con_egreso(odoo, nc_id, egreso):
+    """NC de Business: iguala el IVA del borrador al CFDI de egreso de Amazon,
+    como cuadrar_con_cfdi() de 01 con la factura. Odoo calcula el IVA por
+    linea y Amazon por comprobante: pueden diferir un centavo. Solo se toca la
+    linea de IVA y solo si la base coincide y la diferencia es de centavos.
+    Devuelve el ajuste aplicado al IVA (0.0 si no hubo)."""
+    total, iva = round(a_float(egreso['total']), 2), round(a_float(egreso['iva']), 2)
+    base = round(a_float(egreso['subtotal']) - a_float(egreso['discount']), 2)
+    nc = odoo.execute_kw('account.move', 'read', [[nc_id]],
+                         {'fields': ['amount_untaxed', 'amount_tax', 'amount_total']})[0]
+    dif = round(total - a_float(nc['amount_total']), 2)
+    if dif == 0 or iva <= 0:
+        return 0.0
+    if (abs(dif) > TOLERANCIA_B2B * 2 or round(a_float(nc['amount_untaxed']), 2) != base
+            or round(iva - a_float(nc['amount_tax']), 2) != dif):
+        return 0.0
+    lineas_iva = odoo.execute_kw('account.move.line', 'search_read',
+                                 [[('move_id', '=', nc_id), ('display_type', '=', 'tax')]],
+                                 {'fields': ['id', 'balance']})
+    if len(lineas_iva) != 1:
+        return 0.0
+    # En una NC el IVA es un cargo: balance positivo.
+    nuevo = round(a_float(lineas_iva[0]['balance']) + dif, 2)
+    odoo.execute_kw('account.move', 'write', [[nc_id], {'line_ids': [(1, lineas_iva[0]['id'], {
+        'amount_currency': nuevo, 'balance': nuevo})]}])
+    return dif
+
+
+def ligar_a_so(odoo, nc_id, factura_id, r):
+    """Liga las lineas de la NC a su linea de venta para que la NC aparezca en
+    la SO, cobrada o no la factura (correo de Jero, 1-dic-2026). Se hace con la
+    NC ya publicada, como religar_kits() de 01: el asiento no cambia (el costo
+    ya salio de la factura) y la SO ve la NC.
+
+    Cada linea va a la linea de venta de su mismo producto en la factura. La
+    bonificacion (BON_SRV) y el envio sin linea propia van a la del SKU
+    devuelto. Efecto en Odoo: la SO baja su cantidad facturada en lo que la NC
+    acredita (una bonificacion cuenta como 1 unidad). Devuelve el texto."""
+    de_nc = odoo.execute_kw('account.move.line', 'search_read',
+                            [[('move_id', '=', nc_id), ('display_type', '=', 'product')]],
+                            {'fields': ['id', 'product_id', 'sale_line_ids']})
+    sueltas = [l for l in de_nc if not l['sale_line_ids']]
+    if not sueltas:
+        return 'LIGADA a la SO'
+    de_factura = odoo.execute_kw('account.move.line', 'search_read',
+                                 [[('move_id', '=', factura_id), ('display_type', '=', 'product'),
+                                   ('sale_line_ids', '!=', False)]],
+                                 {'fields': ['product_id', 'sale_line_ids']})
+    if not de_factura:
+        return 'SIN_LIGA: la factura no esta ligada a la SO'
+    por_producto = {l['product_id'][0]: l['sale_line_ids'][0] for l in de_factura if l['product_id']}
+    codigos = {p['id']: (p['default_code'] or '').strip().upper() for p in odoo.execute_kw(
+        'product.product', 'read', [list(por_producto)], {'fields': ['default_code']})}
+    skus = {(p.get('sku') or '').strip().upper() for p in r['raw'].get('piezas') or []}
+    del_sku = next((sl for pid, sl in por_producto.items()
+                    if codigos.get(pid) in skus and codigos.get(pid) != PRODUCTO_ENVIO),
+                   next((sl for pid, sl in por_producto.items()
+                         if codigos.get(pid) != PRODUCTO_ENVIO), None))
+    for l in sueltas:
+        destino = (por_producto.get(l['product_id'][0]) if l['product_id'] else None) or del_sku
+        if not destino:
+            continue
+        try:
+            odoo.execute_kw('account.move.line', 'write', [[l['id']], {'sale_line_ids': [(4, destino)]}])
+        except Exception as e:
+            log.warning(f"No se pudo ligar a la SO la linea {l['id']} de la NC {nc_id}: {e}")
+    quedan = odoo.execute_kw('account.move.line', 'search_count',
+                             [[('id', 'in', [l['id'] for l in sueltas]), ('sale_line_ids', '=', False)]])
+    return 'LIGADA a la SO' if not quedan else f"SIN_LIGA: {quedan} linea(s) sin ligar"
 
 
 def timbrar(odoo, move_id, etiqueta):
@@ -556,7 +713,8 @@ def postear_log(odoo, nc, r, so, factura, egreso, costo, cobrada):
         f"Settlement: {lib.get('settlement_id') or 'aun retenido por Amazon'}",
         f"Factura de origen: {factura['name']} | UUID {factura['l10n_mx_edi_cfdi_uuid'] or 'n/d'} | "
         f"{'ya cobrada' if cobrada else 'sin cobrar'} al registrar la NC",
-        f"NC: {nc['name']} | UUID {nc['l10n_mx_edi_cfdi_uuid'] or 'sin timbrar'}",
+        f"NC: {nc['name']} | UUID {nc['l10n_mx_edi_cfdi_uuid'] or 'sin timbrar'} | se publica sin "
+        f"conciliar: 08 la concilia con el reverso del cobro o con su factura",
         f"Costo: {costo}",
     ]
     if egreso:
@@ -582,7 +740,8 @@ def procesar(odoo, db_conn, r, cat, resultados):
             'so': r['odoo_so_name'], 'so_estado': '', 'factura': '', 'factura_total': '',
             'factura_cobrada': '', 'reembolso_amazon': r['total'], 'producto': r['producto'],
             'envio': r['envio'], 'nc': '', 'nc_total': '', 'diferencia': '', 'fecha': '',
-            'uuid': '', 'timbre': '', 'costo': '', 'estado': '', 'causa': '', 'liga': ''}
+            'uuid': '', 'timbre': '', 'costo': '', 'so_ligada': '', 'ajuste_iva': '',
+            'estado': '', 'causa': '', 'liga': ''}
     resultados.append(fila)
     if r['refund_type'] == 'B' and not r['solo_envio'] and not cat['posicion_b']:
         fila['estado'] = 'CLASSIFIED'
@@ -632,6 +791,21 @@ def procesar(odoo, db_conn, r, cat, resultados):
     if comandos is None:
         return cerrar('MANUAL_REVIEW', estimado, factura=factura)
 
+    # La NC va en la misma CxC que su factura, para conciliarse con ella o con
+    # su reverso: la de Amazon o, en las facturas del portal anteriores al
+    # 1-dic, la 105.01.001 donde ya se cobraron (correo de Jero, 8-dic-2026).
+    cxc_factura = odoo.execute_kw(
+        'account.move.line', 'search_read',
+        [[('move_id', '=', factura['id']), ('account_type', '=', 'asset_receivable')]],
+        {'fields': ['account_id'], 'limit': 1})
+    permitidas = {cat['cuenta'][ACCOUNT_AMAZON_CXC], cat['cuenta'][ACCOUNT_CXC_PORTAL]}
+    if not cxc_factura or cxc_factura[0]['account_id'][0] not in permitidas:
+        cuenta = cxc_factura[0]['account_id'][1].split(' ')[0] if cxc_factura else 'sin CxC'
+        return cerrar('MANUAL_REVIEW', f"CXC_INCORRECTA: la factura {factura['name']} esta en la "
+                                       f"{cuenta}, no en la {ACCOUNT_AMAZON_CXC} ni en la "
+                                       f"{ACCOUNT_CXC_PORTAL}", factura=factura)
+    cuenta_cxc = cxc_factura[0]['account_id'][0]
+
     fecha = str(egreso['date'])[:10] if es_b2b else ahora_cdmx().strftime('%Y-%m-%d')
     relacion = (egreso['relacion'] or '03') if es_b2b else '01'
     diario = DIARIO_B2B if es_b2b else DIARIO[r['refund_type']]
@@ -641,7 +815,6 @@ def procesar(odoo, db_conn, r, cat, resultados):
         'journal_id': cat['diario'][diario],
         'partner_id': factura['partner_id'][0],
         'invoice_origin': so['name'],
-        'reversed_entry_id': factura['id'],
         'invoice_date': fecha,
         'date': fecha,
         'invoice_line_ids': comandos,
@@ -694,20 +867,13 @@ def procesar(odoo, db_conn, r, cat, resultados):
         except xmlrpc.client.Fault as e:
             return cerrar('ERROR', f"Odoo rechazo el create: {e.faultString[:400]}", sumar_retry=True)
 
-        # La CxC de la NC va en la misma cuenta que la de la factura: solo asi
-        # se pueden conciliar entre si.
-        cxc_factura = odoo.execute_kw(
-            'account.move.line', 'search_read',
-            [[('move_id', '=', factura['id']), ('account_type', '=', 'asset_receivable')]],
-            {'fields': ['account_id'], 'limit': 1})
-        cuenta_cxc = cxc_factura[0]['account_id'][0] if cxc_factura else cat['cuenta'][ACCOUNT_AMAZON_CXC]
-        if cuenta_cxc != cat['cuenta'][ACCOUNT_AMAZON_CXC]:
-            log.warning(f"{etiqueta}: la factura {factura['name']} no esta en la "
-                        f"{ACCOUNT_AMAZON_CXC} (CXC_INCORRECTA); la NC usa su misma cuenta.")
+        # La CxC de la NC es la de su factura: solo asi se concilian entre si
+        # o con el reverso. Y el costo, copiado de la factura (ver docstring).
         cxc_nc = odoo.execute_kw(
             'account.move.line', 'search',
             [[('move_id', '=', nc_id), ('account_type', '=', 'asset_receivable')]])
-        cambios = {'line_ids': [(1, i, {'account_id': cuenta_cxc}) for i in cxc_nc]}
+        cambios = {'line_ids': [(1, i, {'account_id': cuenta_cxc}) for i in cxc_nc]
+                   + lineas_de_costo(odoo, nc_id, factura, r, cat)}
         if es_b2b:
             cambios['l10n_mx_edi_cfdi_uuid'] = egreso['uuid']
             cambios['narration'] = (f"CFDI de egreso Amazon Business {egreso['series']}-"
@@ -717,12 +883,15 @@ def procesar(odoo, db_conn, r, cat, resultados):
                             {'context': {'tracking_disable': True}})
         except OdooWriteUncertain as e:
             log.warning(f"{etiqueta}: write incierto de CxC/UUID: {e}")
+        if es_b2b:
+            fila['ajuste_iva'] = cuadrar_iva_con_egreso(odoo, nc_id, egreso)
 
-        # El borrador tiene que dar el importe esperado antes de publicarse.
+        # El borrador tiene que dar el importe esperado antes de publicarse:
+        # Business al centavo del XML; regular, el reembolso +-1.00.
         borrador = odoo.execute_kw('account.move', 'read', [[nc_id]],
                                    {'fields': ['amount_total']})[0]
         esperado = a_float(egreso['total']) if es_b2b else r['total']
-        tolerancia = TOLERANCIA_B2B if es_b2b else TOLERANCIA_TOTAL
+        tolerancia = 0.005 if es_b2b else TOLERANCIA_TOTAL
         if abs(a_float(borrador['amount_total']) - esperado) > tolerancia:
             odoo.execute_kw('account.move', 'unlink', [[nc_id]])
             return cerrar('MANUAL_REVIEW',
@@ -730,8 +899,11 @@ def procesar(odoo, db_conn, r, cat, resultados):
                           f"{a_float(borrador['amount_total']):,.2f} y debe ser {esperado:,.2f}. "
                           f"Se borro el borrador.", factura=factura)
 
+        # move_reverse_cancel: Odoo no recalcula el costo copiado de la factura.
+        # Sin reversed_entry_id todavia, no la concilia con la factura.
         try:
-            odoo.execute_kw('account.move', 'action_post', [[nc_id]])
+            odoo.execute_kw('account.move', 'action_post', [[nc_id]],
+                            {'context': {'move_reverse_cancel': True}})
         except OdooWriteUncertain as e:
             log.warning(f"{etiqueta}: post incierto, se verifica leyendo: {e}")
         except xmlrpc.client.Fault as e:
@@ -741,14 +913,21 @@ def procesar(odoo, db_conn, r, cat, resultados):
 
     nc = odoo.execute_kw('account.move', 'read', [[nc_id]],
                          {'fields': ['id', 'name', 'state', 'amount_total', 'invoice_date',
-                                     'l10n_mx_edi_cfdi_uuid']})[0]
+                                     'l10n_mx_edi_cfdi_uuid', 'reversed_entry_id']})[0]
     if nc['state'] != 'posted':
         return cerrar('ERROR', f"la NC {nc_id} no quedo publicada (estado {nc['state']})",
                       sumar_retry=True, factura=factura, nc=nc)
     if es_b2b and nc['name'] != vals['name'] and not adoptada:
         log.warning(f"{etiqueta}: la NC quedo como {nc['name']} y debe ser {vals['name']}.")
+    if not nc['reversed_entry_id']:
+        # Ya publicada: la liga a la factura no dispara la conciliacion.
+        try:
+            odoo.execute_kw('account.move', 'write', [[nc_id], {'reversed_entry_id': factura['id']}])
+        except Exception as e:
+            log.warning(f"{etiqueta}: no se pudo ligar la NC a la factura (reversed_entry_id): {e}")
 
     costo = ajustar_costo(odoo, r, nc_id, factura['id'], cat)
+    fila['so_ligada'] = ligar_a_so(odoo, nc_id, factura['id'], r)
 
     timbre, error_timbre = ('AMAZON' if es_b2b else 'APAGADO'), None
     if DO_STAMPING and not es_b2b and not nc['l10n_mx_edi_cfdi_uuid']:

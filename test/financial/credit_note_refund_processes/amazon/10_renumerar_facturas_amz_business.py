@@ -29,7 +29,8 @@ COMO (probado en Odoo de pruebas el 25-nov-2026)
   cambian: el id de la factura es el mismo.
 
 LO QUE NO SE TOCA
-  - Facturas con fecha en periodo cerrado (lock date): se listan.
+  - Facturas con fecha en periodo cerrado (bloqueo global, de ventas o de
+    impuestos): se listan. Para moverlas, Finanzas abre los tres bloqueos.
   - Facturas que ya estan en AMZB.
 
 BLINDAJES
@@ -201,8 +202,12 @@ def run():
     if not diario:
         raise Exception(f"No existe el diario {DIARIO_B2B} (09_setup_odoo_nc_amz.py).")
     compania = odoo.execute_kw('res.company', 'search_read', [[]],
-                               {'fields': ['fiscalyear_lock_date', 'sale_lock_date'], 'limit': 1})[0]
-    cierre = max(str(d) for d in (compania['fiscalyear_lock_date'], compania['sale_lock_date'], '') if d)
+                               {'fields': ['fiscalyear_lock_date', 'sale_lock_date', 'tax_lock_date'],
+                                'limit': 1})[0]
+    # Las tres fechas: la factura lleva IVA y el bloqueo de impuestos tambien
+    # impide pasarla a borrador (probado el 7-dic con AB-1071 y AB-1046).
+    cierre = max([str(d) for d in (compania['fiscalyear_lock_date'], compania['sale_lock_date'],
+                                    compania['tax_lock_date']) if d] or [''])
 
     facturas = candidatas(odoo, folios, diario[0])
     cerradas = [f for f in facturas if cierre and f['date'] <= cierre]
