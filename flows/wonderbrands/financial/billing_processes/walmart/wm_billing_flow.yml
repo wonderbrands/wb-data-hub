@@ -97,6 +97,7 @@ tasks:
           # 04 factura a publico general las ventas desde esta fecha.
           WM_PUSH_DESDE: "2026-12-01"
           WM_VENDEDORES: "SOMOS-REYES,Bodega Tlanepantla"   # lineas de otro vendedor no se facturan
+          WM_SELLER_IDS: "10001041851"   # nodo propio; la linea es nuestra por seller_id O por nombre (WFS trae el id del CEDIS)
           WM_DIAS_CIERRE_MES: "2"     # una corrida por dia: dias 1 y 2
           # 04 no emite si la ultima corrida buena de 00b (API de Fenix) es mas
           # vieja que esto. 00b corre en este mismo flujo minutos antes.
