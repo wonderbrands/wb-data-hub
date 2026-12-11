@@ -21,7 +21,9 @@ except ImportError:
 # mientras corre, y si algo falla queda la de la corrida anterior.
 #
 # Fuente de cada precio:
-#   MeLi    ml_listing.price (tachado: original_price si es mayor)
+#   MeLi    ml_prices_daily (snapshot más reciente): precio = MIN(amount) vigente en channel_marketplace;
+#           tachado = precio 'standard' (de lista). Si el mlm no tiene fila vigente, cae a ml_listing.price /
+#           original_price (ml_listing no refleja las promociones)
 #   Amazon  amz_listing_report.price (no maneja tachado)
 #   Walmart mauto.wm_price_inventory_latest.precio_final (tachado: precio_base) = precio de la página pública
 #   Coppel  coppel_offers.price_offer (tachado: unit_origin_price, dentro del texto de all_prices)
@@ -87,10 +89,25 @@ LEFT JOIN (
     FROM (
         SELECT lp.sku, lp.mlm,
                CONCAT('https://articulo.mercadolibre.com.mx/MLM-', SUBSTRING(lp.mlm, 4)) AS link,
-               MAX(l.price) AS precio,
-               GREATEST(MAX(l.price), IFNULL(MAX(l.original_price), 0)) AS tachado
+               MAX(COALESCE(p.precio_publicado, l.price)) AS precio,
+               GREATEST(MAX(COALESCE(p.precio_publicado, l.price)),
+                        IFNULL(COALESCE(MAX(p.precio_lista), MAX(l.original_price)), 0)) AS tachado
         FROM somos_reyes.ml_listing_product_id lp
         JOIN somos_reyes.ml_listing l ON lp.mlm = l.mlm
+        -- Precio vigente en el marketplace (con promociones) y precio de lista, del snapshot más reciente.
+        -- Una fila por mlm. Si el mlm no tiene fila vigente, se usa ml_listing.
+        LEFT JOIN (
+            SELECT mlm,
+                   MIN(amount) AS precio_publicado,
+                   MAX(IF(type = 'standard', amount, NULL)) AS precio_lista
+            FROM somos_reyes.ml_prices_daily
+            WHERE date = (SELECT MAX(date) FROM somos_reyes.ml_prices_daily)
+              AND (JSON_LENGTH(conditions->'$.context_restrictions') = 0
+                   OR JSON_CONTAINS(conditions->'$.context_restrictions', '"channel_marketplace"'))
+              AND IFNULL(STR_TO_DATE(conditions->>'$.start_time', '%Y-%m-%dT%H:%i:%sZ'), UTC_TIMESTAMP()) <= UTC_TIMESTAMP()
+              AND IFNULL(STR_TO_DATE(conditions->>'$.end_time', '%Y-%m-%dT%H:%i:%sZ'), UTC_TIMESTAMP()) >= UTC_TIMESTAMP()
+            GROUP BY mlm
+        ) p ON p.mlm = lp.mlm
         WHERE l.status = 'active' AND l.price IS NOT NULL
         GROUP BY lp.sku, lp.mlm
     ) t
