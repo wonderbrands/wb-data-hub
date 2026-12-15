@@ -104,6 +104,12 @@ DRY_RUN = os.getenv('AMZ_REFUNDS_DRY_RUN', 'false').lower().strip() in ('1', 'tr
 CON_NC = ('ODOO_NC_POSTED', 'ODOO_NC_B2B_LINKED')
 TOLERANCIA_CENTAVOS = 0.02
 TOLERANCIA_DIFERENCIA = 1.00
+# Settlements que Finanzas registra y concilia a mano (correo de Jero,
+# 10-dic-2026): la NC se publica abierta y el reverso lo hace Finanzas al
+# registrar el settlement. 27640987311 = deposito del 1-oct, ventas de
+# septiembre con facturas anteriores al flujo.
+SETTLEMENTS_A_MANO = {s.strip() for s in
+                      os.getenv('AMZ_SETTLEMENTS_A_MANO', '27640987311').split(',') if s.strip()}
 ACCOUNT_CXC_PORTAL = '105.01.001'
 
 # Cobros registrados por 03. En pruebas el Odoo es copia de produccion: se
@@ -120,7 +126,8 @@ REPORTE = ['nc', 'fecha_nc', 'monto_nc', 'saldo_nc', 'dias_abierta', 'orden', 's
 
 # Motivo de espera -> categoria del reporte de antiguedad (correo de Jero).
 CATEGORIA = {'VENTA_SIN_LIBERAR': 'venta sin liberar', 'COBRO_SIN_REGISTRAR': 'cobro sin registrar',
-             'DIFERENCIA_MAYOR_A_1': 'diferencia mayor a $1'}
+             'DIFERENCIA_MAYOR_A_1': 'diferencia mayor a $1',
+             'SETTLEMENT_A_MANO': 'settlement conciliado a mano por Finanzas'}
 
 
 # =============================================================================
@@ -268,6 +275,10 @@ def decidir(r, venta, debe):
     pendientes = sorted(depositados - venta['registrados'])
     if debe <= 0.005:
         return ('REVERSAR', 'la factura ya esta cobrada')
+    if pendientes and set(pendientes) <= SETTLEMENTS_A_MANO:
+        return ('ESPERAR', 'SETTLEMENT_A_MANO',
+                f"settlement conciliado a mano por Finanzas ({', '.join(pendientes)}): "
+                f"el reverso lo hace Finanzas al registrarlo")
     if pendientes:
         return ('ESPERAR', 'COBRO_SIN_REGISTRAR',
                 f"la venta se deposito en el settlement {', '.join(pendientes)} y el cobro "

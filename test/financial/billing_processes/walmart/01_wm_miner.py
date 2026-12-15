@@ -19,12 +19,18 @@ Fuentes, ninguna sola (CLAUDE.md regla 6):
                         <orden>:PO<purchase_order_id> por orden de compra, con la
                         SO cuyo channel_order_id es esa orden de compra (Finanzas,
                         7-dic, punto 7). FTM.so no sirve ahi.
-  * De quien es         wm_order_line.seller_name: las lineas de otro vendedor
-                        (no WM_VENDEDORES) no se facturan (Finanzas, 7-dic, punto 9).
+  * De quien es         wm_order_line: la linea es nuestra si su seller_id es el
+                        de la cuenta (WM_SELLER_IDS, nodo propio) o su vendedor
+                        es SOMOS-REYES (nodos WFS). Las de otro vendedor no se
+                        facturan (Finanzas, 7-dic punto 9 y 9-dic).
 
 Clasificacion de cada LINEA (iderp = so_prime_line_sub_line_no):
   piezas con CFDI vigente de Walmart (CON_XML_PDF, tipo I) = q_wm
     q_wm == cantidad vendida                   -> WM   (la timbro Walmart)
+    0 < q_wm < cantidad, cada peticion RECIBIDA ya con su CFDI y nada mas
+      pendiente en la API (CON_ERROR solo con el mes cerrado)
+                                               -> PARCIAL (el cliente facturo
+                                                  unas piezas; el resto, WB)
     q_wm < cantidad y peticion RECIBIDA        -> FALTA_UUID (Walmart timbro;
                                                   falta ligar su CFDI)
     q_wm == 0 y peticion CON_ERROR/NUEVA/BLOQUEADA,
@@ -39,6 +45,10 @@ Clasificacion de cada LINEA (iderp = so_prime_line_sub_line_no):
 
 Clasificacion de la ORDEN:
   todas WM        -> una fila por UUID: <orden>:<UUID>  PENDING_WM_XML / _LINK
+  WM/PARCIAL/WB, con algo de Walmart y algo sin pedir (Finanzas, 9-dic, punto 8)
+                  -> una fila por UUID (como WM) y una <orden>:RESTO
+                     PENDING_WB_INVOICE con las piezas sin pedir; 04 la emite
+                     cuando los CFDI de Walmart de la orden ya estan en Odoo
   WM + FALTA_UUID -> una fila: <orden>  PENDING_WM_UUID (02 baja y liga el XML)
   todas WB        -> una fila: <orden>  PENDING_WB_INVOICE
   si no           -> una fila: <orden> en espera (ORDEN_MIXTA, WM_CFDI_REVISAR...)
@@ -75,10 +85,11 @@ from _wm_common import (configurar_log, log, banner, get_db_connection, notify_s
                         ST_NO_SO, ST_SO_DUPLICADA, ST_SO_OTRO_EQUIPO, ST_SO_CANCELADA,
                         ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DESCARTADA,
                         ST_MANUAL_SERIE, SKUS_FACTURA_MANUAL, USAR_CRAWLER, PRE_RECIBIDO,
-                        ST_WM_CANCELADO, ST_WM_CANCELADO_PARCIAL,
-                        precfdi_por_linea, cfdis_ligados_por_linea,
+                        ST_WM_CANCELADO, ST_WM_CANCELADO_PARCIAL, PRE_CON_ERROR,
+                        precfdi_por_linea, cfdis_ligados_por_linea, recibidos_por_linea,
+                        peticiones_por_orden, es_linea_propia, SUFIJO_RESTO,
                         inicio_de_mes, a_float, a_json, normalizar_uuid, lotes, a_datetime,
-                        llenar_xml_desde_repositorio, VENDEDORES_WB)
+                        llenar_xml_desde_repositorio)
 
 DRY_RUN = os.getenv('WM_DRY_RUN', '0').strip() in ('1', 'true', 'TRUE')
 
@@ -153,13 +164,13 @@ def leer_estados_walmart(cur, pedidos):
     estados, vendedores = defaultdict(dict), {}
     for chunk in lotes(pedidos, 500):
         cur.execute(f"""
-            SELECT customer_order_id, so_prime_line_sub_line_no AS iderp, status, seller_name
+            SELECT customer_order_id, so_prime_line_sub_line_no AS iderp, status, seller_id, seller_name
             FROM somos_reyes.wm_order_line
             WHERE customer_order_id IN ({','.join(['%s'] * len(chunk))})
         """, tuple(chunk))
         for r in cur.fetchall():
             estados[r['customer_order_id']][r['iderp']] = r['status']
-            vendedores[r['iderp']] = (r['seller_name'] or '').strip().upper()
+            vendedores[r['iderp']] = (r['seller_id'], r['seller_name'])
     return estados, vendedores
 
 
@@ -255,8 +266,9 @@ def resolver_so(pedido, lineas, por_ref, por_nombre, por_po=None, po=None):
     return so, None
 
 
-def clasificar_linea(linea, filas_fenix, peticiones):
-    """peticiones = estados de la API de Fenix para la linea (RECIBIDO, CON_ERROR...)."""
+def clasificar_linea(linea, filas_fenix, peticiones, n_recibidos=0, mes_cerrado=False):
+    """peticiones = estados de la API de Fenix para la linea (RECIBIDO, CON_ERROR...).
+    n_recibidos = cuantas peticiones RECIBIDO tiene la linea (una por pieza)."""
     vigentes = [f for f in filas_fenix if f['estado_cfdi'] == ESTADO_VIGENTE and f['uuid']]
     q_wm = sum(int(f['cantidad'] or 0) for f in vigentes)
     qty = int(linea['quantity'] or 0)
@@ -266,6 +278,15 @@ def clasificar_linea(linea, filas_fenix, peticiones):
         return 'EXCEDENTE', vigentes
     if q_wm == qty and qty > 0:
         return 'WM', vigentes
+    # Factura parcial: cada pieza que el cliente pidio ya tiene su CFDI y no
+    # queda nada en camino (una peticion CON_ERROR espera a que cierre el mes,
+    # como en la orden completa: Finanzas, 7-dic, punto 10). El resto de piezas
+    # no las pidio nadie: las factura WB (Finanzas, 9-dic, punto 8).
+    en_camino = {p for p in peticiones if p not in (PRE_RECIBIDO, PRE_CON_ERROR)}
+    if (0 < q_wm < qty and n_recibidos <= q_wm and not en_camino
+            and (PRE_CON_ERROR not in peticiones or mes_cerrado)
+            and all(f['estado_cfdi'] == ESTADO_VIGENTE for f in filas_fenix)):
+        return 'PARCIAL', vigentes
     if PRE_RECIBIDO in peticiones:
         return 'FALTA_UUID', vigentes
     if q_wm == 0:
@@ -279,8 +300,48 @@ def linea_para_json(l):
                               'order_status', 'order_date', 'purchase_order_id')}
 
 
+def filas_cfdi(pedido, so_name, base_json, lineas, clases, extra=None):
+    """Una fila <pedido>:<UUID> por CFDI vigente de Walmart de las lineas."""
+    filas = []
+    for l in lineas:
+        if clases[l['iderp']][0] not in ('WM', 'PARCIAL'):
+            continue
+        precio_pieza = a_float(l['price_amount']) / max(int(l['quantity'] or 1), 1)
+        for f in clases[l['iderp']][1]:
+            uuid = normalizar_uuid(f['uuid'])
+            filas.append({
+                'mkp_order_id': f"{pedido}:{uuid}", 'odoo_so_name': so_name,
+                'cfdi_uuid': uuid, 'total_amount': round(a_float(f['total_factura']), 2),
+                'status': ST_PENDING_WM_XML, 'error_log': None,
+                'raw_json': dict(base_json, tipo='WM', linea=linea_para_json(l), fenix=f,
+                                 dif_vs_walmart=round(a_float(f['total_factura'])
+                                                      - precio_pieza * int(f['cantidad'] or 1), 2),
+                                 **(extra or {})),
+            })
+    return filas
+
+
+def lineas_resto(lineas, clases):
+    """Las piezas que nadie pidio facturar a Walmart: las lineas WB completas y,
+    de las PARCIAL, las piezas sin CFDI (importes prorrateados por pieza)."""
+    salida = []
+    for l in lineas:
+        tipo, vigentes = clases[l['iderp']]
+        qty = int(l['quantity'] or 0)
+        if tipo == 'WB':
+            salida.append(linea_para_json(l))
+        elif tipo == 'PARCIAL':
+            resto = qty - sum(int(f['cantidad'] or 0) for f in vigentes)
+            linea = linea_para_json(l)
+            for campo in ('price_without_tax_amount', 'tax_amount', 'price_amount'):
+                linea[campo] = round(a_float(l[campo]) * resto / qty, 2)
+            linea['quantity'] = resto
+            salida.append(linea)
+    return salida
+
+
 def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estados=None,
-                   por_po=None, po=None):
+                   por_po=None, po=None, recibidos=None, n_peticiones=0):
     """Lista de filas (dict) que la tabla de control debe tener para la orden.
     estados = {iderp: status de wm_order_line} de la orden. Con po (pedido
     partido en varias ordenes de compra) la fila de la orden es <pedido>:PO<po>
@@ -328,9 +389,25 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
         return [fila_orden(espera, f"SO: {espera}", tipo='ESPERA')]
 
     clases = {}
+    mes_cerrado = a_datetime(lineas[0]['order_date']) < inicio_de_mes()
     for l in lineas:
-        clases[l['iderp']] = clasificar_linea(l, fenix.get(l['iderp'], []), peticiones.get(l['iderp'], set()))
+        clases[l['iderp']] = clasificar_linea(l, fenix.get(l['iderp'], []), peticiones.get(l['iderp'], set()),
+                                              (recibidos or {}).get(l['iderp'], 0), mes_cerrado)
     tipos = {c[0] for c in clases.values()}
+
+    # Algo lo facturo Walmart y algo no lo pidio nadie (Finanzas, 9-dic, punto 8).
+    if tipos <= {'WM', 'PARCIAL', 'WB'} and tipos & {'WM', 'PARCIAL'} and tipos & {'PARCIAL', 'WB'}:
+        resto = lineas_resto(lineas, clases)
+        total_resto = round(sum(a_float(x['price_amount']) for x in resto), 2)
+        uuids = sorted(normalizar_uuid(f['uuid']) for k, v in clases.items() for f in v[1])
+        filas = filas_cfdi(pedido, so_name, base_json, lineas, clases,
+                           extra={'parcial': True, 'total_resto': total_resto})
+        filas.append({'mkp_order_id': f"{clave}{SUFIJO_RESTO}", 'odoo_so_name': so_name, 'cfdi_uuid': None,
+                      'total_amount': total_resto, 'status': ST_PENDING_WB, 'error_log': None,
+                      'raw_json': dict(base_json, tipo='WB', parcial=True, lineas=resto,
+                                       lineas_orden=base_json['lineas'], uuids_walmart=uuids,
+                                       n_peticiones=n_peticiones, total_resto=total_resto)})
+        return filas
 
     if 'FALTA_UUID' in tipos and tipos <= {'WM', 'FALTA_UUID'}:
         faltan = [k for k, v in clases.items() if v[0] == 'FALTA_UUID']
@@ -346,20 +423,7 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
         return [fila_orden(ST_PENDING_WB)]
 
     if tipos == {'WM'}:
-        filas = []
-        for l in lineas:
-            precio_pieza = a_float(l['price_amount']) / max(int(l['quantity'] or 1), 1)
-            for f in clases[l['iderp']][1]:
-                uuid = normalizar_uuid(f['uuid'])
-                filas.append({
-                    'mkp_order_id': f"{pedido}:{uuid}", 'odoo_so_name': so_name,
-                    'cfdi_uuid': uuid, 'total_amount': round(a_float(f['total_factura']), 2),
-                    'status': ST_PENDING_WM_XML, 'error_log': None,
-                    'raw_json': dict(base_json, tipo='WM', linea=linea_para_json(l), fenix=f,
-                                     dif_vs_walmart=round(a_float(f['total_factura'])
-                                                          - precio_pieza * int(f['cantidad'] or 1), 2)),
-                })
-        return filas
+        return filas_cfdi(pedido, so_name, base_json, lineas, clases)
 
     # Peticion a Walmart con error o sin atender (API:CON_ERROR / API:NUEVO) y
     # sin CFDI vigente: espera todo el mes por si el cliente la corrige; con el
@@ -429,11 +493,13 @@ def main():
 
     fenix = leer_fenix(cur, pedidos)
     peticiones = precfdi_por_linea(cur)
+    recibidos = recibidos_por_linea(cur)
+    n_pet = peticiones_por_orden(cur)
     estados, vendedores = leer_estados_walmart(cur, pedidos)
-    # Lineas de otro vendedor: no son nuestras (Finanzas, 7-dic, punto 9).
+    # Lineas de otro vendedor: no son nuestras (Finanzas, 7-dic punto 9 y 9-dic).
     ajenas = 0
     for p in pedidos:
-        propias = [l for l in ordenes[p] if vendedores.get(l['iderp'], '') in ('',) + VENDEDORES_WB]
+        propias = [l for l in ordenes[p] if es_linea_propia(*vendedores.get(l['iderp'], ('', '')))]
         ajenas += len(ordenes[p]) - len(propias)
         ordenes[p] = propias
     pedidos = [p for p in pedidos if ordenes[p]]
@@ -457,11 +523,13 @@ def main():
     for pedido in pedidos:
         if len(grupos[pedido]) == 1:
             deseadas.extend(filas_deseadas(pedido, ordenes[pedido], fenix, peticiones, por_ref, por_nombre,
-                                           estados.get(pedido)))
+                                           estados.get(pedido), recibidos=recibidos,
+                                           n_peticiones=n_pet.get(pedido, 0)))
             continue
         for po, lineas_po in sorted(grupos[pedido].items()):
             deseadas.extend(filas_deseadas(pedido, lineas_po, fenix, peticiones, por_ref, por_nombre,
-                                           estados.get(pedido), por_po, po))
+                                           estados.get(pedido), por_po, po, recibidos=recibidos,
+                                           n_peticiones=n_pet.get(pedido, 0)))
 
     # Filas abiertas de estas ordenes que ya no corresponden.
     claves = {f['mkp_order_id'] for f in deseadas}

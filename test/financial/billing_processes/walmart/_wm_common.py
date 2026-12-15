@@ -191,15 +191,38 @@ IVA_TASA = 0.16
 # publico general; va al backlog que Finanzas revisa en el cierre anual. Si
 # aparece el CFDI de reemplazo, el miner crea su fila y 03 lo importa.
 ST_WM_BACKLOG = 'WM_BACKLOG_CFDI_CANCELADO'
-# Venta anterior a WM_PUSH_DESDE (noviembre de 2026, que timbro el proceso
-# manual) sin ninguna factura: 04 no la emite (con fecha de hoy ya no es su
-# mes); la decide Finanzas. Estado cerrado: el miner no la reabre.
+# Venta anterior a WM_PUSH_DESDE sin ninguna factura. Hasta el 9-dic 04 la
+# dejaba aqui para que Finanzas decidiera; Finanzas (9-dic, punto 2): se
+# factura a publico general con fecha del dia. Ya no se produce: queda para
+# las filas historicas.
 ST_SIN_FACTURA_ANTES = 'WM_SIN_FACTURA_ANTES_ARRANQUE'
 # Lineas de la master que son de otro vendedor (p. ej. 'Mexico City DC 5976'):
-# no son nuestras y no se facturan (Finanzas, 7-dic, punto 9). SOMOS-REYES son
-# los nodos WFS y 'Bodega Tlanepantla' el nodo propio (SellerFulfilled).
+# no son nuestras y no se facturan (Finanzas, 7-dic, punto 9). Una linea es
+# nuestra si su seller_id es el de nuestra cuenta (nodo propio; cubre los
+# cambios de nombre: Bodega Naucalpan -> Bodega Tlanepantla, Finanzas 9-dic) o
+# si su vendedor es SOMOS-REYES (nodos WFS: su seller_id es el del nodo,
+# DC_5975, STORE_2670..., no el de la cuenta).
 VENDEDORES_WB = tuple(s.strip().upper() for s in
                       os.getenv('WM_VENDEDORES', 'SOMOS-REYES,Bodega Tlanepantla').split(',') if s.strip())
+SELLER_IDS_WB = tuple(s.strip() for s in os.getenv('WM_SELLER_IDS', '10001041851').split(',') if s.strip())
+
+
+def es_linea_propia(seller_id, seller_name):
+    """Sin dato en wm_order_line (linea aun no cargada) se toma como nuestra,
+    igual que antes del 9-dic."""
+    seller_id = str(seller_id or '').strip()
+    seller_name = str(seller_name or '').strip().upper()
+    if not seller_id and not seller_name:
+        return True
+    return seller_id in SELLER_IDS_WB or seller_name in VENDEDORES_WB
+
+
+# Pedido con CFDI de Walmart por unas piezas y nada pedido por el resto (el
+# cliente facturo 5 de 9 piezas; Finanzas, 9-dic, punto 8): los CFDI de Walmart
+# se importan (filas <pedido>:<UUID>) y el resto lo factura 04 a publico general
+# en la fila <clave>:RESTO, que solo emite cuando todos los CFDI de Walmart de
+# la orden ya estan en Odoo.
+SUFIJO_RESTO = ':RESTO'
 
 # Finales
 ST_WB_INVOICED = 'WB_INVOICED'            # factura de WB publicada (y timbrada en prod)
@@ -1044,6 +1067,36 @@ def precfdi_por_linea(cursor):
     return por_linea
 
 
+def peticiones_por_orden(cursor):
+    """{pedido: n} peticiones de factura de la API de Fenix (cualquier estado)
+    por orden. 01 guarda la cuenta en la fila RESTO; si 04 ve mas, el cliente
+    pidio factura de otra pieza y la fila no se emite."""
+    cursor.execute(f"""SELECT JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.orderno')) FROM {TBL_BILLING}
+                       WHERE marketplace = %s AND (mkp_order_id LIKE 'PRECFDI:%%'
+                                                   OR mkp_order_id LIKE 'BLOQUEADO:%%')""", (MKP_FENIX,))
+    cuenta = Counter()
+    for fila in cursor.fetchall():
+        orden = fila[0] if not isinstance(fila, dict) else next(iter(fila.values()))
+        if orden:
+            cuenta[str(orden)] += 1
+    return cuenta
+
+
+def recibidos_por_linea(cursor):
+    """{iderp: n} peticiones RECIBIDO (Fenix timbro) por linea: cuantas piezas
+    de la linea pidio facturar el cliente y ya tienen CFDI."""
+    cursor.execute(f"""SELECT raw_json FROM {TBL_BILLING}
+                       WHERE marketplace = %s AND mkp_order_id LIKE 'PRECFDI:%%' AND status = %s""",
+                   (MKP_FENIX, PRE_RECIBIDO))
+    cuenta = Counter()
+    for fila in cursor.fetchall():
+        raw = fila['raw_json'] if isinstance(fila, dict) else fila[0]
+        iderp = _raw(raw).get('iderp')
+        if iderp:
+            cuenta[iderp] += 1
+    return cuenta
+
+
 def cfdis_ligados_por_linea(cursor):
     """{iderp: [fila]} de los CFDI de Walmart del repositorio ya ligados a una linea.
     La fila tiene la forma de una de wm_fenix_invoices_report, para que el miner
@@ -1213,29 +1266,81 @@ def _grupos_cerrados(cfdis, pres, cuadra, ftm, usos):
         if nodo[0] == 'p':
             grupos[raiz(nodo)][1].append(por_id[nodo[1]])
     pares = []
-    for cs, ps in grupos.values():
-        if not cs or len(cs) != len(ps):
+    for cs_comp, ps_comp in grupos.values():
+        if not cs_comp or len(cs_comp) != len(ps_comp):
             continue
-        if GRUPO_CERRADO == 'orden' and len({p['orden'] for p in ps}) != 1:
-            continue
-        firma = {(c['receptor'], c['upc'], round(c['total'], 2), c['cant']) for c in cs}
-        if len(firma) != 1 or not cs[0]['receptor']:
-            continue
-        piezas = Counter()
-        for p in ps:
-            piezas[p['iderp']] += cs[0]['cant']
-        if any(usos[k] + n > ftm[k][1] for k, n in piezas.items()):
-            continue
-        # En orden: el Folio de la serie FI crece igual que el cfdiid de la
-        # peticion (0 inversiones en octubre). Si algun par queda con la
-        # peticion despues del timbrado, el grupo no se liga.
-        folios = [_folio_de(c) for c in cs]
-        if None in folios or len(set(folios)) != len(folios):
-            continue
-        grupo = list(zip(sorted(cs, key=_folio_de), sorted(ps, key=lambda p: p['cfdiid'])))
-        if all(p['t'] <= c['fecha'] for c, p in grupo):
-            pares.extend(grupo)
+        # Dos clientes que compran el mismo producto al mismo precio el mismo
+        # dia quedan en un solo componente (noviembre: OPAL12-BLA x3, x5 y x1).
+        # Cada orden es de un solo cliente, asi que se reparte por receptor.
+        if len({c['receptor'] for c in cs_comp}) == 1:
+            subgrupos = [(cs_comp, ps_comp)]
+        else:
+            subgrupos = _partir_por_receptor(cs_comp, ps_comp, cuadra) or []
+        for cs, ps in subgrupos:
+            if GRUPO_CERRADO == 'orden' and len({p['orden'] for p in ps}) != 1:
+                continue
+            firma = {(c['receptor'], c['upc'], round(c['total'], 2), c['cant']) for c in cs}
+            if len(firma) != 1 or not cs[0]['receptor']:
+                continue
+            piezas = Counter()
+            for p in ps:
+                piezas[p['iderp']] += cs[0]['cant']
+            if any(usos[k] + n > ftm[k][1] for k, n in piezas.items()):
+                continue
+            # En orden: el Folio de la serie FI crece igual que el cfdiid de la
+            # peticion (0 inversiones en octubre). Si algun par queda con la
+            # peticion despues del timbrado, el grupo no se liga.
+            folios = [_folio_de(c) for c in cs]
+            if None in folios or len(set(folios)) != len(folios):
+                continue
+            grupo = list(zip(sorted(cs, key=_folio_de), sorted(ps, key=lambda p: p['cfdiid'])))
+            if all(p['t'] <= c['fecha'] for c, p in grupo):
+                pares.extend(grupo)
     return pares
+
+
+def _partir_por_receptor(cs, ps, cuadra):
+    """Reparte un componente con varios clientes: cada receptor (RFC) se
+    empareja con una orden que tenga tantas peticiones como CFDI tiene el
+    receptor y en la que todos los pares cuadren (en orden de folio y de
+    cfdiid). Solo si hay UNA manera de repartir todo el componente; si hay
+    cero o varias (dos ordenes del mismo tamano que le sirven a dos clientes),
+    None y nada se liga. Devuelve [(cfdis, peticiones)] por receptor."""
+    por_receptor, por_orden = defaultdict(list), defaultdict(list)
+    for c in cs:
+        por_receptor[c['receptor']].append(c)
+    for p in ps:
+        por_orden[p['orden']].append(p)
+    if '' in por_receptor or len(por_receptor) != len(por_orden):
+        return None
+
+    def sirve(r, o):
+        c_r = sorted(por_receptor[r], key=lambda c: _folio_de(c) or 0)
+        p_o = sorted(por_orden[o], key=lambda p: p['cfdiid'])
+        if len(c_r) != len(p_o) or any(_folio_de(c) is None for c in c_r):
+            return False
+        return all(cuadra(p, c) for c, p in zip(c_r, p_o))
+
+    receptores, ordenes = sorted(por_receptor), sorted(por_orden)
+    opciones = {r: [o for o in ordenes if sirve(r, o)] for r in receptores}
+    soluciones = []
+
+    def buscar(i, usadas, actual):
+        if len(soluciones) > 1:
+            return
+        if i == len(receptores):
+            soluciones.append(dict(actual))
+            return
+        for o in opciones[receptores[i]]:
+            if o not in usadas:
+                actual[receptores[i]] = o
+                buscar(i + 1, usadas | {o}, actual)
+                del actual[receptores[i]]
+
+    buscar(0, frozenset(), {})
+    if len(soluciones) != 1:
+        return None
+    return [(por_receptor[r], por_orden[o]) for r, o in soluciones[0].items()]
 
 
 def _folio_de(c):

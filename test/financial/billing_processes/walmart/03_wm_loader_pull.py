@@ -5,7 +5,9 @@ Replica en Odoo los CFDI que emitio el autofacturador de Walmart (patron PULL,
 como Mercado Libre y Amazon Business). NO timbra: el comprobante ya existe en
 el SAT.
 
-Toma las filas PENDING_WM_LINK (CFDI de Walmart con su XML ya cargado por 02).
+Toma las filas PENDING_WM_LINK (CFDI de Walmart con su XML ya cargado por 02)
+y vuelve a revisar los DOBLE_CFDI de cualquier fecha: cuando Finanzas cancela
+la factura que estorbaba, el CFDI de Walmart se importa solo (9-dic).
 Una factura de Odoo por CFDI. Walmart emite un CFDI por PIEZA, asi que una
 linea de 3 piezas son 3 facturas, cada una con cantidad 1.
 
@@ -73,16 +75,30 @@ import _sat_descarga as sat
 
 
 def fetch_pendientes(db):
+    """PENDING_WM_LINK y, ademas, los DOBLE_CFDI con XML de cualquier fecha: si
+    Finanzas ya cancelo la factura que estorbaba, el CFDI de Walmart se importa
+    solo. 01 solo reabre los de su ventana (dia 1 del mes anterior); antes del
+    9-dic los dobles mas viejos se importaban a mano."""
     cur = db.cursor(dictionary=True)
     cur.execute(f"""
-        SELECT id, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json, xml_data
+        SELECT id, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json, xml_data, status
         FROM {TBL_BILLING}
-        WHERE marketplace = %s AND status = %s AND retry_count_loader < 3
+        WHERE marketplace = %s AND retry_count_loader < 3
+          AND (status = %s OR (status = %s AND xml_data IS NOT NULL))
         ORDER BY id ASC
-    """, (MARKETPLACE, ST_PENDING_WM_LINK))
+    """, (MARKETPLACE, ST_PENDING_WM_LINK, ST_DOBLE_CFDI))
     filas = cur.fetchall()
     cur.close()
     return filas
+
+
+def es_factura_del_resto(f, so_name, raw):
+    """Orden con factura parcial (fila RESTO de 01): la factura a publico general
+    de las piezas que nadie pidio a Walmart no es un doble. Se reconoce por su
+    ref AUTOINV:<SO> y porque no pasa del total del resto: una factura de toda
+    la SO (proceso manual, hotfix) si es doble."""
+    return (bool(raw.get('parcial')) and f.get('ref') == f"{IDEMPOTENCY_PREFIX}{so_name}"
+            and a_float(f.get('amount_total')) <= a_float(raw.get('total_resto')) + TOLERANCIA_TOTAL)
 
 
 def uuids_walmart_de_orden(db, pedido):
@@ -298,7 +314,8 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
             or f.get('ref') == ref]
     ajenas = [f for f in vivas if f not in mias
               and normalizar_uuid(f.get('l10n_mx_edi_cfdi_uuid')) not in uuids_orden
-              and not (f.get('ref') or '').startswith(f"{IDEMPOTENCY_PREFIX}{so['name']}:")]
+              and not (f.get('ref') or '').startswith(f"{IDEMPOTENCY_PREFIX}{so['name']}:")
+              and not es_factura_del_resto(f, so['name'], raw)]
     if len(mias) == 1 and mias[0]['state'] == 'posted':
         inv_adoptada, problemas = revisar_adoptada(odoo, mias[0]['id'], cfdi, catalogos)
         if problemas:
@@ -509,7 +526,7 @@ def main():
         if MAX_FACTURAS and creadas >= MAX_FACTURAS:
             log.info(f"Tope de {MAX_FACTURAS} facturas alcanzado; el resto queda para la siguiente corrida.")
             break
-        if not claim(db, fila['id'], ST_PENDING_WM_LINK):
+        if not claim(db, fila['id'], fila['status']):
             continue
         try:
             resultado = procesar(odoo, db, fila, catalogos, cache_clientes, stats)
@@ -517,6 +534,8 @@ def main():
             log.exception(f"{fila['mkp_order_id']}: error inesperado")
             update_fila(db, fila['id'], ST_ERROR, f"Inesperado: {str(e)[:500]}", sumar_retry=True)
             resultado = 'error'
+        if fila['status'] == ST_DOBLE_CFDI and resultado == 'doble_cfdi':
+            resultado = 'doble_cfdi_sigue'   # ya avisado; no se repite la alerta
         stats[resultado] += 1
         if resultado == 'creada':
             creadas += 1

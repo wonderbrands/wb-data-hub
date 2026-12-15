@@ -18,7 +18,7 @@ variables:
   db_name: "finance"
   db1_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
   script_dir: "processes/wonderbrands/financial/credit_note_refund_processes/mercadolibre"
-  destinatarios: "jeronimo@wonderbrands.co"
+  destinatarios: "jeronimo@wonderbrands.co, carlos.hinojosa@wonderbrands.co, martin.barone@somos-reyes.com, luisgonzalez@wonderbrands.co, rodrigo@somos-reyes.com"
   copia: "sergio@wonderbrands.co"
 
 tasks:
