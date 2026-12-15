@@ -7,8 +7,10 @@ description: |
   Walmart 3P (Team_Walmart): ETL de la API de Fenix (00b: que lineas pidieron
   factura en Walmart), miner (01), XML de los CFDI autofacturados en Walmart
   por descarga masiva del SAT y ligado con su linea (02), segunda pasada del
-  miner con lo ligado, replica de esos CFDI sin timbrar (03), factura a
-  publico general timbrada por WB (04) y control (05).
+  miner con lo ligado, replica de esos CFDI sin timbrar (03), saneamiento de
+  dobles de 2026 (07: cancela con motivo 02 la factura a publico general que
+  duplica un CFDI de Walmart e importa el de Walmart; correo a Finanzas),
+  factura a publico general timbrada por WB (04) y control (05).
   Respaldo manual del XML: wm_carga_xml_flow (02 con el ZIP de Finanzas).
   Team_Walmart ya esta excluido del 1a1. Este flujo reemplaza
   invoice_creation_1a1_local_V18.py e invoice_creation_qtyV18.py.
@@ -48,6 +50,9 @@ variables:
   db_name: "finance"
   db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
   scripts: "processes/wonderbrands/financial/billing_processes/walmart"
+  # Reporte de 07 (Jero, 14-dic: "en cada corrida, mandenos lo cancelado y lo importado").
+  destinatarios: "carlos.hinojosa@wonderbrands.co, jeronimo@wonderbrands.co, luisgonzalez@wonderbrands.co, rodrigo@somos-reyes.com"
+  copia: "sergio@wonderbrands.co"
 
 tasks:
   - id: working_env_walmart
@@ -125,6 +130,12 @@ tasks:
           # 04 detiene una orden si hay un CFDI de Walmart sin ligar que podria
           # ser suyo, timbrado hasta 7 dias despues de la venta (0 = apagado).
           WM_B2_DIAS: "7"
+          # 07: regla de saneamiento de dobles de Finanzas (14-dic), vigente
+          # hasta el cierre de 2026. Despues 07 solo reporta (2027: otra regla).
+          WM_DOBLES_AUTO_HASTA: "2026-12-31"
+        outputFiles:
+          - "dobles_wm.csv"
+          - "email_dobles_wm.html"
         commands:
           # 00 corta todo si falla. Si faltan las credenciales de Fenix o la
           # e.firma falla NO corta: avisa; 04 se niega a emitir y 02 a descargar.
@@ -139,6 +150,10 @@ tasks:
           # de ligar, para que 03 lo replique en esta misma corrida.
           - python {{ vars.scripts }}/01_wm_miner.py
           - python {{ vars.scripts }}/03_wm_loader_pull.py
+          # 07: dobles a publico general que cumplen a) a e) -> cancelar con
+          # motivo 02 e importar el CFDI de Walmart en la misma corrida. Escribe
+          # el correo solo si cancelo o importo algo. Un fallo no corta 04.
+          - python {{ vars.scripts }}/07_cancelar_dobles_pg.py --aplicar || echo "07 fallo; sigue 04"
           - |
             if [ "{{ inputs.emitir_wb }}" = "true" ]; then
               python {{ vars.scripts }}/04_wm_billing_push.py
@@ -146,6 +161,26 @@ tasks:
               echo "emitir_wb=false: 04 no se corre."
             fi
           - python {{ vars.scripts }}/05_wm_control.py
+
+      # Sin cancelaciones ni importaciones 07 no escribe el correo y este paso
+      # falla sin efecto (allowFailure), igual que amz_alerta_sat_flow.
+      - id: correo_dobles
+        type: io.kestra.plugin.email.MailSend
+        allowFailure: true
+        host: smtp.gmail.com
+        port: 587
+        transportStrategy: SMTP_TLS
+        username: "{{ secret('SMTP_USERNAME') }}"
+        password: "{{ secret('SMTP_PASSWORD') }}"
+        from: "data@wonderbrands.co"
+        to: "{{ vars.destinatarios }}"
+        cc: "{{ vars.copia }}"
+        subject: "Walmart: dobles cancelados e importados (saneamiento 2026)"
+        htmlTextContent: |
+          {{ read(outputs.walmart.outputFiles['email_dobles_wm.html']) }}
+        attachments:
+          - name: "dobles_wm.csv"
+            uri: "{{ outputs.walmart.outputFiles['dobles_wm.csv'] }}"
 
 triggers:
   # HORARIO (CDMX). Odoo es el recurso compartido:
