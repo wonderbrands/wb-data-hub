@@ -143,6 +143,11 @@ TBL_REFUNDS = f'finance.mkp_refunds_{ENTORNO}'
 NC_PREFIX = 'AUTONC:'
 
 DRY_RUN = os.getenv('AMZ_REFUNDS_DRY_RUN', 'false').lower().strip() in ('1', 'true', 'si')
+# En seco no se crea nada: las NC que crearia se recuerdan aqui para que la
+# siguiente devolucion de la misma orden vea la factura ya acreditada, como en
+# la corrida real (701-5077146-7146640: dos NCAB, una contra AB-1076 y otra
+# contra AB-1077; sin esto la corrida en seco ligaba las dos a AB-1076).
+NC_EN_SECO = []
 DO_STAMPING = (ENTORNO == 'prod')
 QUOTA_TIPO = None if ENTORNO == 'prod' else int(os.getenv('AMZ_NC_QUOTA_TIPO', '3'))
 ORDER_IDS = [o.strip() for o in os.getenv('AMZ_NC_ORDER_IDS', '').split(',') if o.strip()]
@@ -832,6 +837,8 @@ def procesar(odoo, db_conn, r, cat, resultados):
     fila['so_estado'] = so['state']
 
     facturas, ncs = facturas_y_nc(odoo, so)
+    ids = {f['id'] for f in facturas}
+    ncs += [nc for nc in NC_EN_SECO if nc['reversed_entry_id'][0] in ids]
     factura, problema, alerta = elegir_factura(r, facturas, ncs, es_b2b)
     if problema:
         return cerrar(*problema)
@@ -927,6 +934,9 @@ def procesar(odoo, db_conn, r, cat, resultados):
         fila['nc'] = previas[0]['name'] if previas else vals.get('name', f"(nueva en {diario})")
         fila['estado'] = 'ADOPTARIA' if previas else 'CREARIA'
         fila['causa'] = alerta or ''
+        if not previas:
+            NC_EN_SECO.append({'reversed_entry_id': [factura['id']], 'amount_total': estimado,
+                               'state': 'posted'})
         log.info(f"{etiqueta}: {fila['estado']} | factura {factura['name']} "
                  f"{a_float(factura['amount_total']):,.2f} | NC {estimado:,.2f} en {diario} "
                  f"con {len(comandos)} linea(s), fecha {fecha}")
