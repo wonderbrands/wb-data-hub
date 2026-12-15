@@ -34,6 +34,17 @@ inputs:
     type: BOOL
     defaults: false
     displayName: "Barrido del remanente del mes anterior sin esperar la gracia (solo en cierre)"
+  # Corrida única del histórico (Finanzas, 15-dic): 1) solo_lista con
+  # start_date=2026-04-01 deja la lista en el CSV de salida, sin facturar;
+  # 2) con el OK de Finanzas, aprobar_lista factura esa lista.
+  - id: solo_lista
+    type: BOOL
+    defaults: false
+    displayName: "Solo lista (revisión): valida todo y deja el CSV, sin facturar ni confirmar SO"
+  - id: aprobar_lista
+    type: BOOL
+    defaults: false
+    displayName: "Aprobar lista: factura lo que quedó en LISTA_PREVIA (solo con OK de Finanzas)"
 
 variables:
   repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
@@ -86,6 +97,11 @@ tasks:
           MKP_END_DATE: "{{ inputs.end_date ?? '' }}"
           MKP_MAX_FACTURAS: "{{ inputs.max_facturas ?? '' }}"
           MKP_BARRIDO: "{{ inputs.barrido ? '1' : '0' }}"
+          MKP_SOLO_LISTA: "{{ inputs.solo_lista ? '1' : '0' }}"
+          MKP_APROBAR_LISTA: "{{ inputs.aprobar_lista ? '1' : '0' }}"
+          # Impuesto de las facturas: id 39 "IVA(16% incluido) VENTAS" (Finanzas,
+          # 15-dic). El script valida sus propiedades y no factura si no cuadran.
+          MKP_TAX_ID_INCLUIDO: "39"
           # Consulta EN VIVO antes de facturar sin salida (solo para NO facturar).
           # Coppel: la misma llave de las guías.
           API_KEY_MIRAKL: "{{ secret('API_KEY_MIRAKL') }}"
@@ -114,12 +130,16 @@ tasks:
           TIKTOK_VOLTIO_APP_KEY: "{{ secret('TIKTOK_VOLTIO_APP_KEY') }}"
           TIKTOK_VOLTIO_APP_SECRET: "{{ secret('TIKTOK_VOLTIO_APP_SECRET') }}"
           TIKTOK_VOLTIO_SHOP_CIPHER: "{{ secret('TIKTOK_VOLTIO_SHOP_CIPHER') }}"
+        # Reporte por marketplace: una fila por orden revisada (facturada, en
+        # lista, esperando o cerrada con su motivo). Queda en las salidas.
+        outputFiles:
+          - "reporte_*.csv"
         commands:
           # Una corrida por fuente. Si una falla, las siguientes no corren y
           # Slack avisa; la siguiente corrida retoma (todo es idempotente).
-          - MKP=TIKTOK python {{ vars.scripts }}/01_mkp_billing.py
-          - MKP=COPPEL python {{ vars.scripts }}/01_mkp_billing.py
-          - MKP=MUESTRAS python {{ vars.scripts }}/01_mkp_billing.py
+          - MKP=TIKTOK MKP_REPORTE_CSV=reporte_tiktok.csv python {{ vars.scripts }}/01_mkp_billing.py
+          - MKP=COPPEL MKP_REPORTE_CSV=reporte_coppel.csv python {{ vars.scripts }}/01_mkp_billing.py
+          - MKP=MUESTRAS MKP_REPORTE_CSV=reporte_muestras.csv python {{ vars.scripts }}/01_mkp_billing.py
 
 triggers:
   # HORARIO (CDMX). Las tablas crudas de TikTok y Coppel (estado de cada orden)

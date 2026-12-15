@@ -168,6 +168,14 @@ if not 0 <= DIAS_CIERRE_MES <= 3:
 # Barrido del remanente: el ultimo dia de cierre, o cuando se pide a mano.
 BARRIDO = os.getenv('MKP_BARRIDO', '0') == '1'
 
+# Corrida de revision (Finanzas, 15-dic, punto 7): hace todas las validaciones
+# de una corrida normal pero no confirma SO ni crea facturas. Deja en el CSV lo
+# que se facturaria, para que Finanzas lo revise antes de timbrar.
+SOLO_LISTA = os.getenv('MKP_SOLO_LISTA', '0') == '1'
+# Reporte de la corrida: una fila por orden revisada (facturada, en lista,
+# esperando o cerrada con su motivo). Kestra lo guarda como salida.
+REPORTE_CSV = os.getenv('MKP_REPORTE_CSV', '').strip()
+
 GRACE_DAYS = int(os.getenv('MKP_GRACE_DAYS', str(FUENTE['grace_days'])))
 # Diferencia maxima que se ajusta en una linea para que la factura de
 # EXACTAMENTE lo que pago el cliente (tolerancia de +-1 de todos los canales).
@@ -180,8 +188,19 @@ PRODUCTO_ENVIO = 'C-ENVIO'
 # ademas regresa a PENDING (todos menos ERROR, que tiene su conteo de reintentos).
 REFRESCABLES = ('PENDING', 'NO_VENTA', 'NO_SO_IN_ODOO', 'SO_MULTIPLE', 'EQUIPO_DISTINTO',
                 'SO_DRAFT', 'TOTAL_DIFF', 'REEMBOLSADA_SIN_FACTURA', 'SO_CANCELADA_SIN_SALIDA',
-                'FUERA_DE_FUENTE', 'ERROR')
-REABRIBLES = tuple(s for s in REFRESCABLES if s != 'ERROR')
+                'FUERA_DE_FUENTE', 'LISTA_PREVIA', 'ERROR')
+# LISTA_PREVIA no se reabre sola: espera el OK de Finanzas (MKP_APROBAR_LISTA=1).
+REABRIBLES = tuple(s for s in REFRESCABLES if s not in ('ERROR', 'LISTA_PREVIA'))
+
+# Aprobacion de la lista de revision: las LISTA_PREVIA regresan a PENDING y se
+# facturan en esta corrida con las mismas validaciones.
+APROBAR_LISTA = os.getenv('MKP_APROBAR_LISTA', '0') == '1'
+if SOLO_LISTA and APROBAR_LISTA:
+    raise Exception("MKP_SOLO_LISTA y MKP_APROBAR_LISTA no van juntas.")
+# Inicio de la ventana normal (dia 1 del mes anterior). En la corrida de
+# revision, lo anterior queda en LISTA_PREVIA; lo de la ventana sigue en PENDING
+# porque el flujo diario lo factura de todos modos.
+INICIO_VENTANA_NORMAL = inicio_de_mes(inicio_de_mes() - timedelta(days=1))
 
 
 # =============================================================================
@@ -269,6 +288,13 @@ def clasificar_miner(orden, sos):
     if len(vigentes) > 1:
         return 'SO_MULTIPLE', None, f"SO vigentes: {', '.join(s['name'] for s in vigentes)}"
     if vigentes:
+        # Historico (antes de la ventana normal): la SO que la replica ya da por
+        # facturada no se revisa una por una en Odoo; son miles y solo sirve para
+        # NO facturar. En la ventana normal siempre se pregunta a Odoo.
+        venta = datetime.strptime(str(orden['fecha'])[:19], '%Y-%m-%d %H:%M:%S')
+        if vigentes[0]['invoice_status'] == 'invoiced' and venta < INICIO_VENTANA_NORMAL:
+            return ('ALREADY_ODOO_INVOICED', vigentes[0]['name'],
+                    'Historico: la replica de Odoo la da por facturada (invoice_status=invoiced)')
         return 'PENDING', vigentes[0]['name'], None
     if sos:
         # Cancelada o en borrador: el loader decide (se factura o se confirma).
@@ -679,14 +705,23 @@ def procesar(odoo, db_conn, record, ctx, stats):
     oid = record['mkp_order_id']
     raw = json.loads(record['raw_json']) if record.get('raw_json') else {}
 
+    def fila(decision, nota, **extra):
+        stats['filas'].append(dict({
+            'marketplace': MARKETPLACE, 'order_id': oid, 'so': so_name or '',
+            'decision': decision, 'fecha_venta': str(raw.get('fecha_venta') or '')[:10],
+            'fecha_factura': '', 'factura': '', 'total': '', 'pagado_cliente': raw.get('referencia', ''),
+            'nota': nota or ''}, **extra))
+
     def cerrar(status, nota=None, retry=False):
         update_control(db_conn, record['id'], status, error_log=nota, sumar_retry=retry)
         stats['estados'][status] = stats['estados'].get(status, 0) + 1
         stats['detalle'].setdefault(status, []).append(f"{oid} | {so_name or '-'} | {nota or ''}")
+        fila(status, nota)
 
     def esperar(nota, contador):
         update_control(db_conn, record['id'], 'PENDING', error_log=nota)
         stats[contador] += 1
+        fila('PENDING', nota)
 
     if not so_name:
         return cerrar('NO_SO_IN_ODOO', 'Sin SO cruzada')
@@ -803,10 +838,13 @@ def procesar(odoo, db_conn, record, ctx, stats):
         notas.append('SO cancelada en Odoo con venta enviada: se factura; la NC sale por el '
                      'flujo de devoluciones')
     if so['state'] in ('draft', 'sent'):
-        motivo = confirmar_so(odoo, so)
-        if motivo:
-            return cerrar('SO_DRAFT', motivo, retry=True)
-        notas.append('La SO estaba en borrador y se confirmo para facturarla')
+        if SOLO_LISTA:
+            notas.append('La SO esta en borrador: se confirmaria para facturarla')
+        else:
+            motivo = confirmar_so(odoo, so)
+            if motivo:
+                return cerrar('SO_DRAFT', motivo, retry=True)
+            notas.append('La SO estaba en borrador y se confirmo para facturarla')
 
     lineas, producto_so, envio_so = armar_lineas(odoo, so, ctx)
     if not lineas:
@@ -854,6 +892,16 @@ def procesar(odoo, db_conn, record, ctx, stats):
         notas.append(f"AJUSTE_CENTAVOS {dif:+.2f} en '{linea}' para que la factura de exactamente "
                      f"lo que pago el cliente")
         stats['ajuste_centavos'].append(f"{so_name} {dif:+.2f}")
+
+    # --- Corrida de revision: hasta aqui llegan las validaciones; no se crea nada ---
+    if SOLO_LISTA:
+        nota = ' | '.join(notas + [f"Consistencia: {consistencia}"])
+        status = 'LISTA_PREVIA' if venta < INICIO_VENTANA_NORMAL else 'PENDING'
+        update_control(db_conn, record['id'], status, error_log=f"LISTA_PREVIA: {nota}"[:1000])
+        stats['lista'].append(so_name)
+        fila('SE_FACTURARIA', nota, fecha_factura=fecha or f"{HOY_CORRIDA:%Y-%m-%d} (del dia)",
+             total=total_de(lineas), pagado_cliente=referencia)
+        return
 
     ref = f'{IDEMPOTENCY_PREFIX}{so_name}'
     vals = {
@@ -961,6 +1009,8 @@ def procesar(odoo, db_conn, record, ctx, stats):
                                               'fecha': inv['invoice_date'], 'total': total,
                                               'timbre': timbre, 'uuid': uuid}])
     stats['estados']['ODOO_INVOICED'] = stats['estados'].get('ODOO_INVOICED', 0) + 1
+    fila('ODOO_INVOICED', ' | '.join(notas), factura=inv['name'], fecha_factura=inv['invoice_date'],
+         total=total, pagado_cliente=referencia)
     log.info(f"{so_name}: {inv['name']} {inv['invoice_date']} total {total:,.2f} "
              f"(cliente {referencia:,.2f}) | 205.06.003 {conc} | timbre {timbre}")
 
@@ -996,10 +1046,13 @@ def run_loader(db_conn):
     stats = {'facturadas': [], 'estados': {}, 'detalle': {}, 'en_gracia': 0,
              'esperando_lectura': 0, 'consulta_vivo': {'API': 0, 'tablas': 0},
              'fuera_72h': [], 'cxc_incorrecta': [], 'duplicadas': [], 'ajuste_centavos': [],
-             'mes_anterior_fuera_cierre': [], 'conciliacion_205': {}}
+             'mes_anterior_fuera_cierre': [], 'conciliacion_205': {}, 'lista': [], 'filas': []}
+    if SOLO_LISTA:
+        log.info("[LOADER] CORRIDA DE REVISION (MKP_SOLO_LISTA=1): no se confirma ni se factura nada.")
 
     for i, record in enumerate(records, 1):
-        if MAX_FACTURAS and len(stats['facturadas']) >= MAX_FACTURAS:
+        hechas = len(stats['lista']) if SOLO_LISTA else len(stats['facturadas'])
+        if MAX_FACTURAS and hechas >= MAX_FACTURAS:
             log.info(f"[LOADER] Tope de {MAX_FACTURAS} facturas alcanzado (MKP_MAX_FACTURAS).")
             break
         if not claim(db_conn, record['id']):
@@ -1011,6 +1064,9 @@ def run_loader(db_conn):
             update_control(db_conn, record['id'], 'ERROR', error_log=str(e)[:1000],
                            sumar_retry=True)
             stats['estados']['ERROR'] = stats['estados'].get('ERROR', 0) + 1
+            stats['filas'].append({'marketplace': MARKETPLACE, 'order_id': record['mkp_order_id'],
+                                   'so': record['odoo_so_name'] or '', 'decision': 'ERROR',
+                                   'nota': str(e)[:300]})
         if i % 25 == 0:
             log.info(f"  ...{i}/{len(records)}")
     return stats
@@ -1019,8 +1075,30 @@ def run_loader(db_conn):
 # =============================================================================
 # REPORTE
 # =============================================================================
+COLUMNAS_CSV = ['marketplace', 'order_id', 'so', 'decision', 'fecha_venta', 'fecha_factura',
+                'factura', 'total', 'pagado_cliente', 'nota']
+
+
+def escribir_csv(filas):
+    if not REPORTE_CSV:
+        return
+    import csv
+    with open(REPORTE_CSV, 'w', newline='', encoding='utf-8-sig') as fh:
+        w = csv.DictWriter(fh, fieldnames=COLUMNAS_CSV, extrasaction='ignore')
+        w.writeheader()
+        w.writerows(filas)
+    log.info(f"Reporte de la corrida: {REPORTE_CSV} ({len(filas)} fila(s)).")
+
+
 def reportar(stats):
     if not stats:
+        return
+    escribir_csv(stats['filas'])
+    if SOLO_LISTA:
+        log.info(f"CORRIDA DE REVISION: {len(stats['lista'])} SO se facturarian. Estados: {stats['estados']}")
+        notify_slack(f"Facturacion {FUENTE['etiqueta']} (REVISION, sin facturar): "
+                     f"{len(stats['lista'])} SO se facturarian. Lista en el CSV de la ejecucion "
+                     f"{KESTRA_EXECUTION_ID}.")
         return
     log.info('')
     log.info('=' * 108)
@@ -1068,6 +1146,17 @@ def main():
     banner(f"FACTURACION {FUENTE['etiqueta'].upper()} -- 01_mkp_billing")
     db_conn = get_db_connection()
     try:
+        if APROBAR_LISTA:
+            cur = db_conn.cursor()
+            sql, params = (f"UPDATE {TBL_BILLING} SET status = 'PENDING' "
+                           f"WHERE marketplace = %s AND status = 'LISTA_PREVIA'"), [MARKETPLACE]
+            if ORDER_IDS:
+                sql += f" AND mkp_order_id IN ({','.join(['%s'] * len(ORDER_IDS))})"
+                params += ORDER_IDS
+            cur.execute(sql, tuple(params))
+            db_conn.commit()
+            log.info(f"[APROBACION] {cur.rowcount} orden(es) de la lista de revision regresan a PENDING.")
+            cur.close()
         if RUN_MINER:
             run_miner(db_conn)
         if RUN_LOADER:

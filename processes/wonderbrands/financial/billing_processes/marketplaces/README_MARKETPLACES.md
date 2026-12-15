@@ -15,11 +15,12 @@ Reemplaza al 1a1 para `Team_TikTok`, `Team_Coppel` y `Team_Muestras`. El 1a1 los
 
 La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y debe ser idéntica. El diagnóstico `00_diag_mkp_billing.py` vive solo en test.
 
-## Reglas (Playbook v2.6 y Finanzas del 24-nov, 7-dic y 9-dic-2026)
+## Reglas (Playbook v2.6 y Finanzas del 24-nov, 7-dic, 9-dic y 15-dic-2026)
 
 - **Qué se factura:** toda venta cobrada, haya salida o no. Una factura por SO, ref `AUTOINV:<SO>` (prefijo compartido con el 1a1 y Amazon).
 - **Importe exacto:** el precio va con IVA incluido.
   - Impuesto: "IVA(16% incluido) VENTAS" (id 39), al cobro: el IVA va a la 209.01.001 y pasa a la 208.01.001 al conciliar el cobro.
+  - El flujo lo fija por id (`MKP_TAX_ID_INCLUIDO=39`), no por el nombre. Antes de facturar se valida que sea de venta, 16 %, al cobro con la 209.01.001, con precio incluido y sin "Afecta la base de los impuestos subsecuentes". Si algo no cuadra, no se factura nada.
   - El total es exactamente lo que pagó el cliente (producto + envío). Hasta $1 de diferencia se ajusta en una línea de 1 pieza; más que eso → `TOTAL_DIFF`.
 - **Cuentas:** CxC 105.01.011 (TikTok) o 105.01.009 (Coppel); venta 401.01.001; envío 401.01.002 (C-ENVIO); costo 501.01.001 contra 205.06.003, conciliado con la salida.
 - **Envío de TikTok:** `tiktok_orders.shipping_fee`, agregado como C-ENVIO si la SO no lo trae.
@@ -49,6 +50,7 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 | `TOTAL_DIFF` | La SO no cuadra con lo pagado (producto, envío o cupón en el `error_log`) | Sí |
 | `NO_SO_IN_ODOO`, `SO_MULTIPLE`, `EQUIPO_DISTINTO`, `SO_DRAFT` | Hay que arreglar la SO | Sí |
 | `MUESTRA` | $0 en TikTok/Coppel; la factura `MKP=MUESTRAS` | No |
+| `LISTA_PREVIA` | Corrida de revisión: pasó todas las validaciones y se facturaría. Espera el OK de Finanzas | Solo con `aprobar_lista` |
 | `ERROR` | Fallo recuperable, hasta 3 intentos | — |
 
 ## Operación
@@ -57,6 +59,13 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 - **Ventana:** desde el día 1 del mes anterior, más las órdenes abiertas de cualquier fecha.
 - **Exclusión mutua:** `concurrency: limit 1, behavior: FAIL`, sin retry.
 - **Corrida manual:** inputs `start_date`, `end_date`, `max_facturas` y `barrido`.
+- **Reporte:** cada corrida deja en sus salidas `reporte_tiktok.csv`, `reporte_coppel.csv` y `reporte_muestras.csv`, con una fila por orden revisada: decisión, factura, fecha de venta y de factura, total, lo pagado y el motivo.
+- **Histórico (corrida única, Finanzas 15-dic):**
+  1. Correr a mano con `solo_lista` = sí y `start_date` = `2026-04-01`. Hace todas las validaciones, pero no confirma SO ni factura. Lo anterior a la ventana normal queda en `LISTA_PREVIA` y en los CSV.
+  2. Mandar los CSV a Finanzas. Lo que Finanzas rechace se pasa a mano a otro estado.
+  3. Con el OK, correr a mano con `aprobar_lista` = sí. Las `LISTA_PREVIA` vuelven a `PENDING` y se facturan con fecha del día, con las mismas validaciones.
+
+  El flujo diario no toca las `LISTA_PREVIA`. Las SO de Odoo 15 (1 a 16 de abril) no existen en Odoo 18 y quedan en `NO_SO_IN_ODOO`.
 - **Secrets:**
   - `API_KEY_MIRAKL` y los `TIKTOK_<TIENDA>_*` de las guías (KH, CDH, NEOND, NEON, VOLTIO).
   - Faltan Somos Reyes y Rumbo Maletas: hasta que Data cree sus secrets, esas tiendas usan la regla de la lectura.

@@ -274,9 +274,12 @@ def _es_iva_al_cobro(t):
 
 def resolver_impuesto(odoo):
     """Id del impuesto de las facturas: IVA 16% al cobro (209.01.001) con
-    precio incluido. FAIL-CLOSED: si no existe o hay mas de uno, no se factura."""
+    precio incluido. FAIL-CLOSED: si no existe o hay mas de uno, no se factura.
+    En produccion el flujo lo fija por id (MKP_TAX_ID_INCLUIDO=39, "IVA(16% incluido)
+    VENTAS"; Finanzas, 15-dic) y aqui se validan sus propiedades: venta, 16%, al
+    cobro con la 209.01.001, precio incluido y sin afectar la base de otros impuestos."""
     campos = ['id', 'name', 'amount', 'type_tax_use', 'tax_exigibility',
-              'cash_basis_transition_account_id', 'price_include']
+              'cash_basis_transition_account_id', 'price_include', 'include_base_amount']
     base = odoo.execute_kw('account.tax', 'read', [[TAX_ID_AL_COBRO]], {'fields': campos})
     if not base or not _es_iva_al_cobro(base[0]):
         raise Exception(f"El impuesto {TAX_ID_AL_COBRO} no es IVA 16% de venta al cobro con "
@@ -287,7 +290,8 @@ def resolver_impuesto(odoo):
         cand = odoo.execute_kw('account.tax', 'search_read', [[
             ('type_tax_use', '=', 'sale'), ('amount', '=', 16),
             ('tax_exigibility', '=', 'on_payment')]], {'fields': campos})
-    cand = [t for t in cand if t['price_include'] and _es_iva_al_cobro(t)]
+    cand = [t for t in cand if t['price_include'] and not t.get('include_base_amount')
+            and _es_iva_al_cobro(t)]
     if len(cand) != 1:
         raise Exception(
             f"Se necesita UN impuesto IVA 16% al cobro (209.01.001) con precio incluido "
