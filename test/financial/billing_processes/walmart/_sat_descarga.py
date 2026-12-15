@@ -296,6 +296,10 @@ def _post(url, accion, cuerpo, token=None):
         falla = re.search(r'<faultstring[^>]*>(.*?)</faultstring>', detalle, re.S)
         raise ErrorSAT(f"HTTP {e.code} en {accion.rsplit('/', 1)[-1]}: "
                        f"{falla.group(1) if falla else detalle[:500]}")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        # Sin conexion (WinError 10060, timeout): antes abortaba todo 02; asi
+        # solo falla esta solicitud y la corrida sigue con las demas.
+        raise ErrorSAT(f"Sin conexion con el SAT en {accion.rsplit('/', 1)[-1]}: {e}")
 
 
 def _nodo(raiz, nombre):

@@ -409,6 +409,10 @@ def avanzar_abiertas(db, sesion, solicitudes, stats):
             stats['errores_sat'] += 1
             log.error(f"{clave}: {e}")
             guardar_solicitud(db, clave, fila['status'], raw, str(e)[:900])
+            if str(e).startswith('Sin conexion'):
+                # Sin conexion no tiene caso esperar el timeout de cada abierta:
+                # siguen abiertas y se retoman en la siguiente corrida.
+                break
 
 
 def pedir(db, sesion, clave, fila, funcion, stats):
@@ -433,6 +437,12 @@ def pedir(db, sesion, clave, fila, funcion, stats):
         r = funcion()
     except sat.ErrorSAT as e:
         stats['errores_sat'] += 1
+        if str(e).startswith('Sin conexion'):
+            # El SAT dejo de responder (suele pasar tras ~35 solicitudes): no se
+            # registra como intento (el SAT acepta solo 2 con los mismos
+            # parametros) y se dejan de pedir dias en esta corrida.
+            log.warning(f"{clave}: {e}. Se dejan de pedir solicitudes en esta corrida.")
+            return 'sin_conexion'
         log.error(f"{clave}: {e}")
         fallo({'error': str(e)[:900]}, str(e)[:900])
         return
@@ -465,10 +475,12 @@ def pedir_dias(db, sesion, solicitudes, dias, stats):
         clave = f"EMITIDOS:{dia}"
         if not puede_pedirse(solicitudes.get(clave), clave):
             continue
-        pedir(db, sesion, clave, solicitudes.get(clave),
-              lambda d=dia: sat.solicitar_emitidos(sesion.fiel, sesion.token(), f"{d}T00:00:00",
-                                                   f"{d}T23:59:59", tipo_comprobante='I',
-                                                   estado_comprobante='Vigente'), stats)
+        r = pedir(db, sesion, clave, solicitudes.get(clave),
+                  lambda d=dia: sat.solicitar_emitidos(sesion.fiel, sesion.token(), f"{d}T00:00:00",
+                                                       f"{d}T23:59:59", tipo_comprobante='I',
+                                                       estado_comprobante='Vigente'), stats)
+        if r == 'sin_conexion':
+            return
         nuevas += 1
 
 
@@ -490,8 +502,10 @@ def pedir_folios(db, sesion, solicitudes, por_dia, stats):
             clave = f"FOLIO:{uuid}"
             if not puede_pedirse(solicitudes.get(clave)):
                 continue
-            pedir(db, sesion, clave, solicitudes.get(clave),
-                  lambda u=uuid: sat.solicitar_folio(sesion.fiel, sesion.token(), u), stats)
+            r = pedir(db, sesion, clave, solicitudes.get(clave),
+                      lambda u=uuid: sat.solicitar_folio(sesion.fiel, sesion.token(), u), stats)
+            if r == 'sin_conexion':
+                return
             nuevas += 1
 
 
