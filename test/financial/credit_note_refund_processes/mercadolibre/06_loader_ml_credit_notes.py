@@ -548,7 +548,7 @@ def plan_other_invoice(rec, base, other, ctx, cfg):
     plan = {**base, 'inv': pg, 'pg': pg, 'f2': f2, 'f2_xml': doc}
     if pg['l10n_mx_edi_cfdi_state']:
         return {**plan, 'status': 'MANUAL_REVIEW', 'error': f"Sustitución: {pg['name']} la timbró Odoo; no se cancela desde aquí"}
-    if abs(f2['total'] - pg['amount_total']) > 0.0101:
+    if abs(f2['total'] - pg['amount_total']) > CENTS_TOLERANCE:   # hasta $0.15, como cobros y NC (Finanzas 10-dic)
         return {**plan, 'status': 'MANUAL_REVIEW', 'error': f"Sustitución con total distinto: F2 ${f2['total']:,.2f} vs "
                                                            f"{pg['name']} ${pg['amount_total']:,.2f}"}
     if not cfg['journal_invoice']:
@@ -648,7 +648,7 @@ def substitute_invoice(odoo, rec, plan, cfg):
             if cogs:
                 odoo.call('account.move', 'write', [f2_id], {'line_ids': [(0, 0, v) for v in cogs]})
             draft = odoo.one('account.move', f2_id, ['amount_total'])
-            if abs(draft['amount_total'] - f2['total']) > 0.0101:   # ±$0.01 (redondeo de Odoo); el centavo lo cierra la regla de centavos
+            if abs(draft['amount_total'] - f2['total']) > CENTS_TOLERANCE:   # hasta $0.15 (Finanzas 10-dic); los centavos los cierra la regla de centavos
                 odoo.call('account.move', 'unlink', [f2_id], retry=False)
                 raise RuntimeError(f"Sustitución: la F2 en borrador suma ${draft['amount_total']:,.2f} y el XML ${f2['total']:,.2f} (borrador eliminado)")
             att_id = odoo.call('ir.attachment', 'create', {'name': f"{f2['uuid']}.xml", 'datas': base64.b64encode(plan['f2_xml']).decode(),
@@ -1023,6 +1023,24 @@ def sweep_cents(odoo, cfg, dry):
     return counts
 
 
+def nombre_nc_libre(odoo, refund_id):
+    """MeLi repite folios de NC (MELINC-43 de junio y de noviembre). Odoo deja crear el borrador con el nombre
+    repetido pero no publicarlo: si el serie-folio ya está publicado en el diario, la NC entra como serie-AAAAMM-folio
+    (el año-mes del documento; con ese orden Odoo no lee el folio como otra fecha)."""
+    mv = odoo.one('account.move', refund_id, ['name', 'journal_id', 'date'])
+    name = mv['name'] or '/'
+    if name == '/' or not odoo.call('account.move', 'search', [('journal_id', '=', mv['journal_id'][0]), ('name', '=', name),
+                                                              ('id', '!=', refund_id), ('state', '=', 'posted')], limit=1):
+        return None
+    serie, _, folio = name.rpartition('-')
+    alt = f"{serie}-{str(mv['date'])[:7].replace('-', '')}-{folio}"
+    if odoo.call('account.move', 'search', [('journal_id', '=', mv['journal_id'][0]), ('name', '=', alt), ('id', '!=', refund_id)], limit=1):
+        raise RuntimeError(f"{name} y {alt} ya existen en el diario de NC")
+    odoo.call('account.move', 'write', [refund_id], {'name': alt})
+    log.info(f"[NOMBRE] {name} ya está publicado en el diario: la NC entra como {alt}")
+    return alt
+
+
 def execute_plan(odoo, db, rec, plan, cfg):
     """Crea (o retoma), ajusta al XML, adjunta, publica, aplica el cobro y deja log."""
     inv, uuid, xml = plan['inv'], rec['cfdi_uuid'], plan['xml']
@@ -1059,6 +1077,8 @@ def execute_plan(odoo, db, rec, plan, cfg):
                                                      ('name', '=', f"{uuid}.xml")], limit=1):
             odoo.call('ir.attachment', 'create', {'name': f"{uuid}.xml", 'datas': rec['xml_data'],
                                                   'res_model': 'account.move', 'res_id': refund_id})
+        if NC_NAME_FROM_CFDI:
+            nombre_nc_libre(odoo, refund_id)
         odoo.call('account.move', 'action_post', [refund_id], retry=False, context=ctx_nc)
 
     refund = odoo.one('account.move', refund_id, ['name', 'state', 'date', 'invoice_date', 'amount_total'])

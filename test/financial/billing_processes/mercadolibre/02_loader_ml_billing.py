@@ -419,14 +419,17 @@ def process_single_invoice(record, context):
             total_odoo = 0.0
             total_xml = float(xml_parsed.get('total_xml', 0.0))
 
+            envio_pid = context.get('envio_product_id')
             for line_id in so_data['order_line']:
                 line = lines_map.get(line_id)
                 if not line: continue
 
-                # Excluir líneas de envío (por SKU/nombre o por producto específico si lo tienes cacheado)
-                # Si en display_type es nota o sección, o si es el producto de envío, lo saltamos:
-                nombre_linea = str(line.get('name', '')).upper()
-                if 'ENVIO' in nombre_linea or 'C-ENVIO' in nombre_linea:
+                # Se excluyen las líneas ya facturadas en otra factura (p. ej. la C-ENVIO en una factura global o del
+                # envío acordado; Finanzas 10-dic). El filtro anterior buscaba 'ENVIO' en el nombre de la línea, que no
+                # se lee de Odoo, así que nunca excluía nada: una C-ENVIO sin facturar sigue entrando como antes.
+                if line.get('display_type') in ('line_section', 'line_note'):
+                    continue
+                if line.get('qty_invoiced') and line['qty_invoiced'] >= line['product_uom_qty']:
                     continue
 
                 inv_line = {
@@ -450,13 +453,25 @@ def process_single_invoice(record, context):
             #     cupón -> las líneas de producto se ajustan en proporción para quedar con los importes del CFDI.
             #     El cobro se aplica con tope al saldo, así que queda aplicado el neto del cupón.
             ship_base, ship_total = xml_parsed.get('ship_base', 0.0), xml_parsed.get('ship_total', 0.0)
-            so_has_ship = any('ENVIO' in str((lines_map[i].get('product_id') or [0, ''])[1]).upper()
-                              for i in so_data['order_line'] if lines_map.get(i))
-            coupon = float(context.get('coupon_map', {}).get(record['mkp_order_id'], 0.0) or 0.0)   # negativo
-            can_ship = ship_base > 0 and not so_has_ship and bool(context.get('envio_product_id'))
+            # La SO ya trae envío si tiene el producto C-ENVIO o un producto con ENVIO en su código ([C-ENVIO] ...);
+            # no por el nombre: hay productos "... Envío Gratis" (Finanzas 10-dic, combo de punzones)
+            def _es_envio(pid):
+                code = str(pid[1]).split(']')[0] if pid and str(pid[1]).startswith('[') else ''
+                return bool(pid) and (pid[0] == envio_pid or 'ENVIO' in code.upper())
+            so_has_ship = any(_es_envio(lines_map[i].get('product_id')) for i in so_data['order_line'] if lines_map.get(i))
+            # Cupón del vendedor (negativo): el de la orden y, en carritos, el de todo el paquete (Finanzas 10-dic:
+            # el CFDI del carrito descuenta los cupones de todas sus órdenes)
+            coupons = []
+            for c in (context.get('coupon_map', {}).get(record['mkp_order_id'], 0.0),
+                      context.get('pack_coupon_map', {}).get(record['mkp_order_id'], 0.0)):
+                c = round(float(c or 0.0), 2)
+                if c < 0 and c not in coupons:
+                    coupons.append(c)
+            can_ship = ship_base > 0 and not so_has_ship and bool(envio_pid)
             if abs(total_odoo - total_xml) > 1.0:
-                for add_ship, add_coupon in ((True, False), (False, True), (True, True)):
-                    if (add_ship and not can_ship) or (add_coupon and coupon >= 0):
+                for add_ship, coupon in [(True, 0.0)] + [(s_, c_) for c_ in coupons for s_ in (False, True)]:
+                    add_coupon = coupon < 0
+                    if add_ship and not can_ship:
                         continue
                     if abs(total_odoo + (ship_total if add_ship else 0) + (coupon if add_coupon else 0) - total_xml) <= 1.0:
                         notes = []
@@ -511,11 +526,13 @@ def process_single_invoice(record, context):
                 invoice_vals['journal_id'] = context['invoice_journal_id']
                 invoice_vals['name'] = f"{xml_parsed['serie']}-{xml_parsed['folio']}"   # serie-folio del CFDI de MeLi
                 # Folio repetido (MeLi reinició el folio el 13-nov): si el nombre ya existe en el diario, con
-                # NOMBRE_OCUPADO_SUFIJO=true entra como serie-folio-AAAAMM; si no, Odoo rechaza el create (ERROR).
+                # NOMBRE_OCUPADO_SUFIJO=true entra como serie-AAAAMM-folio; si no, Odoo rechaza el create (ERROR).
+                # No serie-folio-AAAAMM: Odoo deduce la fecha del nombre y lee MELI-23-202606 como 2023 y
+                # MELI-2065-202606 como 2020, y rechaza publicar el lote completo (15-dic).
                 if NOMBRE_OCUPADO_SUFIJO and invoice_date and models.execute_kw(
                         odoo_db, uid, odoo_pwd, 'account.move', 'search_count',
                         [[('journal_id', '=', invoice_vals['journal_id']), ('name', '=', invoice_vals['name'])]]):
-                    invoice_vals['name'] += f"-{str(invoice_date)[:7].replace('-', '')}"
+                    invoice_vals['name'] = f"{xml_parsed['serie']}-{str(invoice_date)[:7].replace('-', '')}-{xml_parsed['folio']}"
             if invoice_date:
                 invoice_vals['invoice_date'] = invoice_date
                 invoice_vals['date'] = invoice_date
@@ -754,7 +771,7 @@ def process_batch_concurrently():
     """, tuple(query_params))
     records = cursor_main.fetchall()
     # Cupón del vendedor por orden (fila SETTLEMENT de la tabla financiera, negativo): regla de TOTAL_DIFF
-    coupon_map = {}
+    coupon_map, pack_coupon_map = {}, {}
     if records:
         try:
             ids = [r['mkp_order_id'] for r in records]
@@ -764,6 +781,24 @@ def process_batch_concurrently():
                   AND order_id IN ({','.join(['%s'] * len(ids))}) GROUP BY order_id
             """, tuple(ids))
             coupon_map = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
+            # Carritos: cupón de todas las órdenes del paquete, por orden del lote
+            cursor_main.execute(f"""SELECT DISTINCT order_id, pack_id FROM somos_reyes.ml_order_update
+                                    WHERE order_id IN ({','.join(['%s'] * len(ids))}) AND pack_id IS NOT NULL
+                                      AND pack_id NOT IN ('', 'None')""", tuple(ids))
+            pack_of = {str(r['order_id']): str(r['pack_id']) for r in cursor_main.fetchall()}
+            if pack_of:
+                packs = sorted(set(pack_of.values()))
+                cursor_main.execute(f"""SELECT DISTINCT order_id, pack_id FROM somos_reyes.ml_order_update
+                                        WHERE pack_id IN ({','.join(['%s'] * len(packs))})""", tuple(packs))
+                members = {}
+                for r in cursor_main.fetchall():
+                    members.setdefault(str(r['pack_id']), set()).add(str(r['order_id']))
+                all_orders = sorted({o for m in members.values() for o in m})
+                cursor_main.execute(f"""SELECT order_id, SUM(coupon_amount) AS coupon FROM somos_reyes.ml_financial_transactions_master
+                                        WHERE transaction_type = 'SETTLEMENT' AND coupon_amount < 0
+                                          AND order_id IN ({','.join(['%s'] * len(all_orders))}) GROUP BY order_id""", tuple(all_orders))
+                by_order = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
+                pack_coupon_map = {o: sum(by_order.get(m, 0.0) for m in members.get(p, ())) for o, p in pack_of.items()}
         except Exception as e:
             log.warning(f"No se pudo leer el cupón del vendedor: {e}")
     # ---------------------------------------------------------------------------------------
@@ -808,7 +843,7 @@ def process_batch_concurrently():
     if all_line_ids:
         lines_search = models.execute_kw(odoo_db, uid, odoo_pwd, 'sale.order.line', 'search_read',
                                          [[('id', 'in', all_line_ids)]],
-                                         {'fields': ['id', 'display_type', 'product_id', 'product_uom_qty', 'price_unit']})
+                                         {'fields': ['id', 'display_type', 'product_id', 'product_uom_qty', 'price_unit', 'qty_invoiced']})
     lines_map = {line['id']: line for line in lines_search}
 
     # 3. Buscar facturas existentes de golpe (Anti-bucle)
@@ -925,6 +960,7 @@ def process_batch_concurrently():
         'invoice_journal_id': invoice_journal_id,
         'envio_product_id': envio_product_id,
         'coupon_map': coupon_map,
+        'pack_coupon_map': pack_coupon_map,
     }
 
     ready_to_post_list = []

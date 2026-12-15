@@ -25,3 +25,52 @@ Ejemplo para **julio** (`MES=2026-07`, `DESDE=2026-07-01`, `HASTA=2026-07-31`).
 7. **Revisión**: corrida en seco del traslado del mes (debe dar 0 por trasladar) y la alerta `alerta_excepciones_ml.py`.
 
 Lo que no se resuelve en la ventana queda en la alerta diaria (`ml_alerta_excepciones_flow`).
+
+## Cierre del 14–16 de diciembre (periodos abiertos completos)
+
+Con el candado en 31-mar no hace falta `CANDADO_EXCEPCION`. Lo que se agregó en este cierre:
+
+- **Pares de órdenes canceladas** (`pares_canceladas_ml.py`): el 01 solo mina órdenes pagadas; una orden que MeLi
+  canceló después quedaba sin su factura ni su NC. El script consulta la factura (`resale` / `sale`) y la NC
+  (`resale_devolution` / `devolution`) de las canceladas sin factura cargada:
+  `PAR` (factura + NC que la relaciona), `FACTURA_VIGENTE` (factura sin NC, vigente ante el SAT), `ONLY_NC_IN_ML`
+  (a la alerta), `CANCELADA_SAT` y `CANCELADA_SIN_CFDI` (se vuelven a consultar cada 7 días hasta los 45).
+  - Histórico: `ESTADO_CARGA=PAR_PENDIENTE` deja factura y NC en espera; `LIBERAR=N` las pasa a PENDING en bloques
+    que el 02 (`ONLY_ORDER_IDS`) y el 06 cargan **entre cadenas de Kestra** (00/06/12/18 para el 02; el 06 de Kestra
+    corre tras los cobros de las 23:00).
+  - Diario: `ml_pares_canceladas_flow` (10:30, `DIAS=60`, `ESTADO_CARGA=PENDING`); no toca Odoo.
+- **Envío acordado dentro de la factura de MeLi** (`billing_processes/mercadolibre/envio_en_factura_meli.py`, una vez):
+  quita la C-ENVIO de la factura de MeLi (borrador, mismo costo, `move_reverse_cancel`), el 07 timbra el envío y se
+  vuelven a conciliar los cobros. Usado en las 28 de junio.
+- **02:** las líneas ya facturadas (`qty_invoiced`) no se vuelven a facturar (C-ENVIO en factura global); el envío se
+  reconoce por producto, no por nombre ("Envio Gratis"); el cupón del vendedor se suma por carrito (`pack_id`).
+- **04:** los cobros en `INVOICE_MISSING` se reintentan 200 días (`MISSING_RETRY_DAYS`): entran solos cuando llega
+  la factura (TOTAL_DIFF corregido, par cargado). Sin SO en la tabla de facturas, busca la factura por UUID.
+- **06 y sustituciones:** tolerancia de centavos $0.15 (`CENTS_TOLERANCE`) también en la sustitución.
+- **CFDI duplicado de MeLi** (fila 10): dos CFDI de la misma orden en el mismo segundo; uno cancelado ante el SAT y el
+  otro vigente. Si la NC relaciona el vigente y no está en Odoo: se carga el vigente como factura de la orden (XML del
+  SAT en `xml_data`, status PENDING, 02) y el 06 registra la NC normal. No es refactura.
+
+### Nombres que Odoo no deja publicar (15-dic)
+
+Odoo 18 deduce año y mes del nombre del asiento (`sequence.mixin`) y rechaza publicar si no coinciden con la fecha
+("La Date ingresada no coincide con la secuencia de número existente"). También rechaza publicar un nombre repetido
+en el diario, aunque deja crear el borrador.
+
+- **Traslado:** cuando el serie-folio ya existe, el sufijo `serie-folio-AAAAMM` fallaba con folios cortos
+  (MELI-13-202606 se lee como 2013, MELI-1907-202606 como jul-2019). Ahora `nombre_fecha_ok()` replica la deducción
+  de Odoo: folio de 1-2 dígitos va a 3 (MELI-013-202606) y, si aun así no cuadra, `serie-AAAAMM-folio`
+  (MELI-202606-1907). Los 6 documentos que quedaron en borrador se completaron a mano (nombre, `action_post` con
+  `move_reverse_cancel`, conciliación del cobro anterior por `ref` = nombre INV original).
+- **06 (NC):** MeLi repite folios de NC (MELINC-43 de junio y de noviembre). Con `NC_NAME_FROM_CFDI` el borrador
+  quedaba con el nombre repetido y fallaba al publicar ("Another entry with the same name"). `nombre_nc_libre()` lo
+  detecta antes de publicar y usa `serie-AAAAMM-folio` (MELINC-202606-43). Los borradores se retoman solos al volver
+  a PENDING.
+- **02 (facturas):** el sufijo de folio repetido pasa de `serie-folio-AAAAMM` a `serie-AAAAMM-folio`. Con el
+  anterior, un solo nombre mal leído (MELI-23-202606) hacía fallar el `action_post` del lote completo y las 40
+  quedaban en PROCESSING. Los 64 borradores con el formato viejo se renombraron el 15-dic.
+- **Borradores viejos del traslado:** 12 facturas de oct–nov quedaron en borrador por traslados fallidos del 1 al
+  6-dic (5 sin costo). Se completaron con `rescate3.py` (scratchpad): costo desde la capa de valuación de la salida
+  (cuadra con el costo de las 7 que lo conservaban), publicar con `move_reverse_cancel`, conciliar 205.06.003 con
+  la salida y 105.01.004 con el cobro (`ref` = nombre INV original). Revisión rápida: borradores en los diarios
+  227/230 que no sean del día.

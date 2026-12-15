@@ -38,6 +38,7 @@ EDADES = [int(x) for x in os.getenv("EDADES", "3,10,25").split(",") if x.strip()
 DESDE, HASTA = os.getenv("DESDE", "2026-01-01"), os.getenv("HASTA", "2099-12-31")    # fecha de la F2 (modo lista)
 MAX_CASOS = int(os.getenv("MAX_CASOS", "1000"))
 F1_DESDE = os.getenv("F1_DESDE", "")   # opcional: solo F1 con fecha >= (p. ej. para no chocar con un traslado en curso)
+F1_HASTA = os.getenv("F1_HASTA", "")   # opcional: solo F1 con fecha <=
 if nc06.ODOO_TARGET == "prod" and not DRY_RUN and os.getenv("CONFIRMAR_PROD") != "SUSTITUIR":
     raise SystemExit("Escritura en producción: falta CONFIRMAR_PROD=SUSTITUIR")
 
@@ -98,7 +99,7 @@ def main():
     for order, f2_uuid, f1 in casos[:MAX_CASOS]:
         row = {"Orden": order, "F1": f1['name'] if f1 else "", "UUID F1": f1['l10n_mx_edi_cfdi_uuid'] if f1 else "", "UUID F2": f2_uuid or ""}
         status = None
-        if f1 and F1_DESDE and str(f1['date']) < F1_DESDE:
+        if f1 and ((F1_DESDE and str(f1['date']) < F1_DESDE) or (F1_HASTA and str(f1['date']) > F1_HASTA)):
             continue
         if not f1 and f2_uuid and odoo.read('account.move', [('move_type', '=', 'out_invoice'), ('state', '=', 'posted'),
                                                             ('l10n_mx_edi_cfdi_uuid', '=ilike', f2_uuid)], ['id'], limit=1):
@@ -119,7 +120,7 @@ def main():
                 status, note = "SIN_RELACION_04", f"La vigente {f2['serie']}-{f2['folio']} no sustituye a la F1: {f2['rels']}"
             elif f1['l10n_mx_edi_cfdi_state']:
                 status, note = "F1_TIMBRADA_POR_ODOO", "La F1 la timbró Odoo: no se cancela desde aquí"
-            elif abs(f2['total'] - f1['amount_total']) > 0.0101:
+            elif abs(f2['total'] - f1['amount_total']) > nc06.CENTS_TOLERANCE:   # hasta $0.15, como cobros y NC (Finanzas 10-dic)
                 status, note = "TOTAL_DISTINTO", f"F2 ${f2['total']:,.2f} vs F1 ${f1['amount_total']:,.2f}"
             elif cfg['lock_date'] and min(f2['date'], f1['date']) <= cfg['lock_date']:
                 status, note = "PERIODO_CERRADO", f"F2 {f2['date']} / F1 {f1['date']} (candado {cfg['lock_date']})"
