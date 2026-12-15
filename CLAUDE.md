@@ -5,8 +5,8 @@
 
 Automatizamos la **facturación (CFDI)**, la **aplicación de cobros** y las **notas de crédito** de las ventas en marketplaces, conectando MySQL, las APIs de los marketplaces y la API de Odoo 18, orquestado con **Kestra**.
 
-**Estado al 8-dic-2026:**
-- **En producción:** Mercado Libre y Amazon (facturación y cobros), y Walmart (facturación desde el 7-dic, §12).
+**Estado al 10-dic-2026:**
+- **En producción:** Mercado Libre y Amazon (facturación y cobros), y Walmart (facturación desde el 7-dic; hoja de ruta de Finanzas del 9-dic cerrada con el PR #81, §12).
 - **Siguientes frentes:** notas de crédito de Amazon, cobros y NC de Walmart, y facturación del resto de marketplaces (TikTok, Coppel, Piso, etc.).
 
 ---
@@ -380,7 +380,8 @@ Las fases 1 y 2 no dependen de Finanzas.
 **Push: lo demás, a público general (04).**
 - Ventas desde el 1-dic (`WM_PUSH_DESDE`), tras **7 días de gracia** desde la compra. Una venta anterior que siga sin factura (noviembre, pedidos de `WM_SOLO_PEDIDOS`) sale con fecha del día, sin gracia (Finanzas, 9-dic).
 - **Candado:** si la marca de 00b tiene más de `WM_FENIX_MAX_HORAS` horas, 04 no emite nada, porque sin Fénix no sabe si el cliente pidió factura a Walmart. Lo mismo hace el candado B2 con los CFDI sin ligar.
-- **Factura parcial:** si el cliente pidió a Walmart factura de solo algunas piezas, 01 crea las filas de sus CFDI y una fila `<pedido>:RESTO` con las demás piezas; 04 la emite a público general cuando los CFDI de Walmart ya están en Odoo.
+- **Factura parcial:** si el cliente pidió a Walmart factura de solo algunas piezas, 01 crea las filas de sus CFDI y una fila `<pedido>:RESTO` con las demás piezas; 04 la emite a público general cuando los CFDI de Walmart ya están en Odoo. Aún no hay un caso real en producción: revisar el primero.
+- **Día 1:** el 1 y 2 de cada mes lo pendiente del mes anterior sale con fecha del último día, sin gracia (`WM_DIAS_CIERRE_MES=2`). Corre por primera vez el 1-ene.
 - Línea nuestra = `seller_id` 10001041851 (`WM_SELLER_IDS`) **o** vendedor SOMOS-REYES / Bodega Tlanepantla. Solo el `seller_id` dejaría fuera las líneas WFS.
 
 **Lo que hay que saber:**
@@ -405,7 +406,7 @@ Las fases 1 y 2 no dependen de Finanzas.
 - 🔴 Cancelar los 240 doble CFDI de Amazon Business.
 - 🟡 Reglas A/B/C, `LabmanLabelRefund` y comisiones por devolución.
 - 🟡 Estados de cuenta del 30-jul (`27044880571`) y 06-ago (`27172333181`), para validar la deduplicación contra banco.
-- 🔴 Walmart: autorizar la cancelación (motivo 02) de 8 dobles nuevos ($23,218.65, lista en `README_WALMART.md` § 9-dic); reabrir septiembre (INV/2026/147410) y ene–sep para el traslado a WALM; barrido 2026 y cancelación automática de dobles, después de su auditoría.
+- 🔴 Walmart: autorizar la cancelación (motivo 02) de 8 dobles nuevos ($23,218.65, lista en `README_WALMART.md` § 9-dic) y la regla fija de cancelar los dobles de periodo abierto; decidir SO10450608 (sin factura vigente); reabrir septiembre (INV/2026/147410) y ene–sep para el traslado a WALM; barrido 2026 y cancelación automática de dobles, después de su auditoría.
 - 🟡 Walmart: cuentas de comisión, envío, killers, WFS y retenciones para los cobros; código de la cuenta puente.
 
 **Técnicos:**
@@ -416,6 +417,8 @@ Las fases 1 y 2 no dependen de Finanzas.
 - ⏸️ NC de Mercado Libre (sin XML).
 - ⏸️ Anular automáticamente las `B2B_FACTURADA_PG`.
 - 🟡 Walmart: barrido 2026 cuando Finanzas termine la auditoría (Excel del 29-nov, producto cruzado, `PENDING_WM_UUID` de varias piezas iguales, 31 CFDI sin ligar de noviembre, SO10344034); cobros y NC. Will / Demian: cancelar las 66 SO de pedidos cancelados.
+- 🟡 Walmart: revisar la primera corrida de Kestra con el PR #81 (10-dic, 10:30): sin errores, las 4 `PENDING_WM_LINK` y las 5 `RECLASIFICAR` de las 103 de noviembre.
+- 🟡 NC sin base de efectivo: MeLi en producción desde el 7-dic, falta que Finanzas valide una NC en Odoo; en Amazon el código ya lo hace, pero `amz_credit_notes_flow` sigue apagado.
 - 🟡 Data: carga diaria de FTM y `wm_order_line` antes de las 10:30, con aviso si falla.
 - 🟡 IVA al cobro (A1): ML y Amazon pasan al impuesto 14 (rama `fix/iva-209-ml-amazon`). Falta decidir con Finanzas el 1a1 (TikTok, Coppel, Piso…) y las NC de ML, que siguen con el 38.
 
