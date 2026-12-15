@@ -58,6 +58,7 @@ DRY_RUN                  = os.getenv("DRY_RUN", "false").strip().lower() == "tru
 # aplican; se quedan como están y entran solos cuando Finanzas abra el periodo (reapertura).
 # RELEASED_SINCE (opcional) acota además a pagos liberados desde esa fecha.
 RELEASED_SINCE           = os.getenv("RELEASED_SINCE", "").strip()
+MISSING_RETRY_DAYS       = int(os.getenv("MISSING_RETRY_DAYS", "200"))
 
 
 class TimeoutTransport(xmlrpc.client.SafeTransport):
@@ -77,9 +78,11 @@ def find_invoice(models, uid, so_name, cfdi_uuid, amount=None):
     Si la SO tiene varias (p. ej. la de MeLi y la de envío acordado AUTOINV:<SO>:ENVIO): la que tiene de saldo el
     monto del cobro; si ninguna, la única que no es de envío con saldo. Devuelve (factura, None) o (None, status)."""
     opts = {'fields': ['id', 'name', 'amount_residual', 'ref'], 'limit': 5}
+    # Sin SO en la tabla de facturas (TOTAL_DIFF, par de cancelada aún sin cargar): solo por UUID. Un None en el dominio
+    # rompe XML-RPC ("cannot marshal None").
     inv = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search_read',
                             [[('invoice_origin', '=', so_name), ('move_type', '=', 'out_invoice'),
-                              ('state', '=', 'posted')]], opts)
+                              ('state', '=', 'posted')]], opts) if so_name else []
     if not inv and cfdi_uuid:
         inv = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search_read',
                                 [[('l10n_mx_edi_cfdi_uuid', '=ilike', cfdi_uuid), ('move_type', '=', 'out_invoice'),
@@ -98,7 +101,7 @@ def find_invoice(models, uid, so_name, cfdi_uuid, amount=None):
     # Factura global (invoice_origin con varias SO): fuera del alcance de este flujo (Finanzas, 21-nov)
     glob = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search',
                              [[('invoice_origin', 'ilike', so_name), ('move_type', '=', 'out_invoice'),
-                               ('state', '=', 'posted')]], {'limit': 1})
+                               ('state', '=', 'posted')]], {'limit': 1}) if so_name else []
     return None, ('GLOBAL_INVOICE' if glob else 'INVOICE_MISSING')
 
 
@@ -195,7 +198,11 @@ def load_ml_payments_to_odoo():
         raise SystemExit(1)
 
     statuses = ['PENDING', 'ERROR'] if RETRY_ERRORS else ['PENDING']
-    where, params = [f"p.status IN ({','.join(['%s'] * len(statuses))})"], [MKP_MARKETPLACE, *statuses]
+    # INVOICE_MISSING se reintenta mientras el cobro tenga menos de MISSING_RETRY_DAYS días: la factura puede llegar
+    # después (TOTAL_DIFF corregido, par de orden cancelada, sustitución) y el cobro entra solo (Finanzas 10-dic)
+    where = [f"(p.status IN ({','.join(['%s'] * len(statuses))}) OR (p.status = 'INVOICE_MISSING' "
+             f"AND p.date_released >= UTC_TIMESTAMP() - INTERVAL %s DAY))"]
+    params = [MKP_MARKETPLACE, *statuses, MISSING_RETRY_DAYS]
     if ONLY_PAYMENT_IDS:
         where.append(f"p.payment_id IN ({','.join(['%s'] * len(ONLY_PAYMENT_IDS))})")
         params += ONLY_PAYMENT_IDS

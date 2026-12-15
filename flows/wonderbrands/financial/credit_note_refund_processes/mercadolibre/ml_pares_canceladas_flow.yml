@@ -1,0 +1,103 @@
+id: ml_pares_canceladas_flow
+namespace: wonderbrands.financial.credit_note_refund_processes.mercadolibre
+description: "Pares de órdenes canceladas de MeLi (Finanzas 10-dic): el 01 solo mina órdenes pagadas, así que la factura y la NC de una orden cancelada no entraban. Consulta en MeLi las canceladas recientes sin factura cargada; si hay factura y NC, deja las dos en PENDING (el 02 de la siguiente cadena carga la factura y el 06 nocturno la NC). Solo MySQL y la API de MeLi; no toca Odoo."
+# Script: pares_canceladas_ml.py. Las órdenes sin CFDI (CANCELADA_*) se vuelven a consultar cada 7 días hasta los 45.
+# Horario: 10:30 CDMX. No escribe en Odoo; el 02 de las 12:00 carga las facturas y el 06 (tras los cobros, 23:00) las NC.
+# ONLY_NC_IN_ML (MeLi da la NC pero no la factura) va a la alerta diaria.
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  - id: dias
+    type: STRING
+    defaults: "60"
+    description: "Antigüedad (días) de las órdenes canceladas que se revisan"
+  - id: dry_run
+    type: BOOL
+    defaults: false
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db1_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  script_dir: "processes/wonderbrands/financial/credit_note_refund_processes/mercadolibre"
+
+tasks:
+  - id: working_env_pares
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: pares_mercado_libre
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        timeout: PT2H
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "768MB"
+            memorySwap: "1024MB"
+        env:
+          DIAS: "{{ inputs.dias }}"
+          DRY_RUN: "{{ inputs.dry_run }}"
+          ESTADO_CARGA: "PENDING"
+          NC_TABLE: "finance.mkp_credit_notes_prod"
+          NC_SCAN_TABLE: "finance.mkp_credit_notes_scan"
+          BILLING_TABLE: "finance.mkp_billing_prod"
+          DB_HOST: "{{ vars.db1_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          ML_SELLER_ID: "25523702"
+        commands:
+          - python {{ vars.script_dir }}/pares_canceladas_ml.py
+
+      - id: pares_oficiales
+        type: io.kestra.plugin.scripts.shell.Commands
+        containerImage: wonderbrands-python:v1
+        timeout: PT1H
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "768MB"
+            memorySwap: "1024MB"
+        env:
+          DIAS: "{{ inputs.dias }}"
+          DRY_RUN: "{{ inputs.dry_run }}"
+          ESTADO_CARGA: "PENDING"
+          NC_TABLE: "finance.mkp_credit_notes_prod"
+          NC_SCAN_TABLE: "finance.mkp_credit_notes_scan"
+          BILLING_TABLE: "finance.mkp_billing_prod"
+          DB_HOST: "{{ vars.db1_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          ML_SELLER_ID: "160190870"
+        commands:
+          - python {{ vars.script_dir }}/pares_canceladas_ml.py
+
+triggers:
+  - id: diario
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "30 10 * * *"
+    timezone: America/Mexico_City
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en los pares de órdenes canceladas de MeLi* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`"
+      }
