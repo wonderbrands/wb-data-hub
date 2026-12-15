@@ -15,9 +15,9 @@ description: |
   Arranca al terminar amz_billing_payments_flow, así 07 ve las facturas y 08
   los cobros de esa misma corrida.
 
-  ACTIVACIÓN: el trigger está apagado (disabled: true) y dry_run vale true
-  hasta que Finanzas apruebe la corrida en seco de producción (punto 8 del
-  correo de Jero del 8-dic-2026). Se activan los dos en el mismo PR.
+  ACTIVO desde el 14-dic-2026: Finanzas aprobó la corrida en seco de
+  producción (30TVaDDhofHVAJ3igwXHr, correo de Jero del 10-dic). El trigger
+  corre en firme; para una corrida en seco se lanza a mano con dry_run = true.
 
 # =====================================================================
 # EXCLUSIÓN MUTUA (incidente del 26-jul-2026: 549 dobles CFDI). 07 timbra.
@@ -30,7 +30,7 @@ concurrency:
 inputs:
   - id: dry_run
     type: BOOL
-    defaults: true
+    defaults: false
     displayName: "Corrida en seco: 07, 08 y 11 leen y reportan sin escribir. 04 y 06 siempre actualizan las devoluciones en MySQL"
   - id: order_ids
     type: STRING
@@ -105,7 +105,6 @@ triggers:
   # Termina antes de ML 06:00 / 18:00 en una corrida normal.
   - id: despues_de_amz_billing
     type: io.kestra.plugin.core.trigger.Flow
-    disabled: true
     states:
       - SUCCESS
       - WARNING
