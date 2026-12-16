@@ -57,6 +57,7 @@ from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run
 from so_name import add_so_name
+from contrato_guia import contrato_de_labels, sufijo_chatter, escribir_contrato
 from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'tiktok_bulky_labels'  # id en tools.automation_run_log
@@ -1074,6 +1075,7 @@ def generate_labels(best_rates_map: dict, recipient_data: dict,
                 'tracking_number': str(label_data['tracking_number']),
                 'provider': provider_name,
                 'service_level': rate.get('service_name', 'Estándar'),
+                'service_code': rate.get('service_code'),
                 'pdf_url': pdf_url,
                 'zpl': zpl_data,
                 'pdf_bytes': pdf_bytes,
@@ -1280,7 +1282,7 @@ def post_odoo_chatter(models, uid, so_id: int, so_name: str, order_id: str,
         f"{now_cdmx_str()}. Se generó automáticamente la(s) guía(s) Bulky de TikTok "
         f"para la orden {so_name} (TikTok: {order_id}). "
         f"Guía(s): {trackings} | Carrier: {labels[0]['provider']} | "
-        f"Costo de envío: ${shipping_cost:.2f}."
+        f"Costo de envío: ${shipping_cost:.2f}{sufijo_chatter(contrato_de_labels(labels))}."
     )
     if coupon_note:
         body += f" {coupon_note}."
@@ -2124,6 +2126,8 @@ def process_order(order, shop, access_token, conn, models, uid,
     attach_labels_to_odoo(models, uid, so_id, so_name, labels)
     # Desglose por caja en sale.order.shipping.guide (no sustituye lo anterior)
     sync_shipping_guides(models, cfg.ODOO_DB, uid, cfg.ODOO_PASSWORD, so_id, labels)
+    escribir_contrato(models, cfg.ODOO_DB, uid, cfg.ODOO_PASSWORD, so_id,
+                      contrato_de_labels(labels))  # campo Char (si ya existe)
     post_odoo_chatter(models, uid, so_id, so_name, order_id, labels, shipping_cost,
                       ctx.get('coupon_note'))
 

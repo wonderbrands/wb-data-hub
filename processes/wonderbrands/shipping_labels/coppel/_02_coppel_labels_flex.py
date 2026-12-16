@@ -35,6 +35,7 @@ from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run, add, count
 from so_name import add_so_name
+from contrato_guia import contrato_de_labels, sufijo_chatter, escribir_contrato
 from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'coppel_flex_labels'  # id en tools.automation_run_log
@@ -560,7 +561,7 @@ def insert_log_message_pick(models, db, uid, password, picking_id, so_name: str)
     )
 
 
-def insert_log_message_sale(models, db, uid, password, so_id, so_name: str):
+def insert_log_message_sale(models, db, uid, password, so_id, so_name: str, contrato: str = 'N/D'):
     current_utc_time = datetime.now()
     cdmx_time = current_utc_time - timedelta(hours=6)
     current_datetime = cdmx_time.strftime('%Y-%m-%d %H:%M:%S')
@@ -569,7 +570,7 @@ def insert_log_message_sale(models, db, uid, password, so_id, so_name: str):
         'sale.order', 'message_post',
         [[so_id]],
         {
-            'body': f'{current_datetime}. Se insertó la(s) guía(s) de Coppel para la orden {so_name} mediante automatización'}
+            'body': f'{current_datetime}. Se insertó la(s) guía(s) de Coppel para la orden {so_name} mediante automatización{sufijo_chatter(contrato)}'}
     )
 
 
@@ -1194,6 +1195,7 @@ def generate_labels(best_rates_map: dict, recipient_data: dict, total_order_valu
                         'sku_child': sku_child,  # SKU hijo/caja, para el JSON de tools.shipping_labels
                         'tracking_number': str(label_data['tracking_number']),
                         'provider': provider_name,
+                        'service_code': rate.get('service_code'),
                         'service_name': rate.get('service_name'),  # Nombre completo del servicio (carrier_service_level)
                         'shipping_label_cost': rate.get('total_price', 0) / 100.0,  # Costo de ESTA guía/caja
                         'pdf_url': pdf_url,  # El original (ej. de eShip)
@@ -1715,7 +1717,9 @@ def procesar_ordenes_coppel(run=None):
 
             if picking_id:
                 odoo_ok = consolidate_and_attach_labels_odoo(models, db, uid, password, so_id, labels, so_name) and odoo_ok
-                insert_log_message_sale(models, db, uid, password, so_id, so_name)
+                contrato = contrato_de_labels(labels)
+                escribir_contrato(models, db, uid, password, so_id, contrato)  # campo Char (si ya existe)
+                insert_log_message_sale(models, db, uid, password, so_id, so_name, contrato)
             else:
                 logger.error(f"Odoo: No se encontró PICKING para SO {so_name}. Las guías no fueron adjuntadas.")
                 odoo_ok = False
