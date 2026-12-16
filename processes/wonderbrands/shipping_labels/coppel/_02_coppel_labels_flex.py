@@ -34,6 +34,7 @@ import manual_quote
 from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run, add, count
+from so_name import add_so_name
 from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'coppel_flex_labels'  # id en tools.automation_run_log
@@ -1498,6 +1499,7 @@ def procesar_ordenes_coppel(run=None):
             "origin": {"zip": ORIGIN_ZIP, "country": "MX"},
             "destination": recipient_data, "items": items_to_quote
         }
+        add_so_name(payload_rates, so_name)  # eShip hereda el order_num de la cotización
         best_rates_map = get_best_rates_per_box(payload_rates)
         if not isinstance(best_rates_map, dict):
             if best_rates_map == None:
