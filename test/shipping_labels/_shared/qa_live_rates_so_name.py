@@ -40,12 +40,14 @@ SHIPPER_DATA = {
 }
 
 
-def generate_qa(rates, payload, service_filter, auth):
+def generate_qa(rates, payload, service_filter, auth, service_code=None):
     """Genera una guía en /qa_generate-label por caja, con el mismo service_code (solo QA)."""
     candidates = [r for r in rates if not service_filter
                   or service_filter.lower() in str(r.get('service_name', '')).lower()]
+    if service_code:
+        candidates = [r for r in candidates if r.get('service_code') == service_code]
     if not candidates:
-        sys.exit(f"Ninguna tarifa coincide con --service {service_filter!r}")
+        sys.exit(f"Ninguna tarifa coincide con --service {service_filter!r} / --service-code {service_code!r}")
     chosen_code = min(candidates, key=lambda r: r.get('total_price', 0))['service_code']
     to_generate = [r for r in candidates if r.get('service_code') == chosen_code]
     shipper = dict(SHIPPER_DATA, zip=payload["origin"]["zip"])
@@ -84,6 +86,8 @@ def main():
     ap.add_argument('--service', default=None,
                     help="Texto del service_name a usar al generar (ej. 'FedEx Nacional Económico'); "
                          "por defecto, el servicio más barato de la cotización")
+    ap.add_argument('--service-code', default=None,
+                    help="service_code exacto (ver la lista impresa); úsalo para elegir uno de eShip")
     args = ap.parse_args()
 
     auth = (os.getenv('AUTH_USER'), os.getenv('AUTH_PASS'))
@@ -111,10 +115,11 @@ def main():
     if not isinstance(rates, list) or not rates:
         sys.exit(f"Respuesta sin tarifas: {str(rates)[:300]}")
     print(f"Tarifas recibidas: {len(rates)}")
-    for r in rates[:10]:
-        print(f"  - package_id={r.get('package_id')} {r.get('service_name')} total_price={r.get('total_price')}")
+    for r in rates:
+        print(f"  - {r.get('service_code')} | {r.get('service_name')} | sku_child={r.get('sku_child')} "
+              f"total_price={r.get('total_price')}")
     if args.generate:
-        generate_qa(rates, payload, args.service, auth)
+        generate_qa(rates, payload, args.service, auth, args.service_code)
 
     esperado = f"{payload['so_name']} / <sku_child>#BOXn" if 'so_name' in payload else "LIVE-ESHIP-<sku_child>"
     print(f"\nEn eShip debe verse order_num = {esperado}")
