@@ -26,6 +26,7 @@ from _00_shipping_labels_db import (
 )
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run, add, count
+from so_name import add_so_name
 from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'amz_selfship_labels'  # id en tools.automation_run_log
@@ -634,6 +635,7 @@ def process_amazon_self_ship_labels(run=None):
 
         payload_rates = {"origin": {"zip": SHIPPER_DATA["zip"], "country": "MX"}, "destination": recipient_data,
                          "items": items_to_quote}
+        add_so_name(payload_rates, so_name)  # eShip hereda el order_num de la cotización
 
         # Cotizar
         best_rates_map = get_best_rates_per_box(payload_rates)
