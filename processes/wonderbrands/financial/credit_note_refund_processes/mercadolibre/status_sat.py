@@ -1,6 +1,6 @@
 import re
 import requests
-from lxml import etree
+import xml.etree.ElementTree as etree   # librería estándar: la imagen wonderbrands-python:v1 no trae lxml
 
 SAT_WSDL = "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"
 
