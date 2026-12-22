@@ -86,6 +86,9 @@ intento. Créalo sólo si migras esos scripts al mismo criterio.
 | `ODOO_LOOKUP_ERROR` | Odoo falló al buscar la `sale.order` (timeout, 502). No se sabe si existe. Se reintenta. |
 | `ODOO_ORDER_DUPLICATED` | Hay más de una `sale.order` vigente (no cancelada) para la orden. Se reintenta; hay que cancelar las sobrantes. |
 | `ODOO_ORDER_CANCELLED` | La orden sólo tiene `sale.order` canceladas. No se genera guía. Se reintenta. |
+| `ODOO_ORDER_NOT_LOCKED` | La `sale.order` no está bloqueada (`state='sale'` y `locked=True`; en Odoo no existe el estado `done`). Se reintenta. |
+| `ODOO_PICK_MISSING` | La SO no tiene albarán `PICK` vigente (no cancelado). Se reintenta. |
+| `ODOO_PICK_NOT_READY` | Hay `PICK` pero no está en `assigned` (Listo). Se reintenta. |
 | `TIKTOK_PACKAGE_MISSING` | TikTok no tiene paquete y no se pudo crear. |
 | `TIKTOK_PROVIDER_UNRESOLVED` | TikTok no reconoce la paquetería cotizada. **No se genera guía**, para no emitirla sin poder reportarla. |
 | `ADDRESS_INCOMPLETE` / `ORDER_WITHOUT_SKUS` / `ORDER_VALUE_ZERO` | Datos insuficientes. |
@@ -135,8 +138,8 @@ Sheet de pricing, en todas las tiendas de TikTok. El mapa también cubre
 
 TikTok **no** escribe `BLOQUEADA_VALIDACION`: cualquier motivo de la tabla
 anterior deja la fila en `REINTENTO_FALLIDO` y se reintenta en la siguiente
-corrida. `ODOO_LOOKUP_ERROR` y `ODOO_ORDER_MISSING` no gastan intento (la falla
-no es de la orden); el resto sí y pasa a `AGOTADA` al llegar a
+corrida. `ODOO_LOOKUP_ERROR`, `ODOO_ORDER_MISSING`, `ODOO_ORDER_NOT_LOCKED`, `ODOO_PICK_MISSING` y
+`ODOO_PICK_NOT_READY` no gastan intento (la falla no es de la orden); el resto sí y pasa a `AGOTADA` al llegar a
 `MAX_REPROCESS_ATTEMPTS`. Las filas que ya estaban en `BLOQUEADA_VALIDACION`
 (de cuando `ODOO_ORDER_MISSING` juntaba todos los casos de Odoo) vuelven a ser
 elegibles sin tocarlas a mano.
