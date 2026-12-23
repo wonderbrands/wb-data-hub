@@ -13,7 +13,7 @@
 | `04_conciliacion_wm_nc.py` | Concilia la NC con su factura si Walmart no va a pagar la venta | Odoo y MySQL |
 | `05_retornos_wm.py` | Reclasifica el producto que regresó y cierra la 107.06.001 | Odoo |
 | `flows/…/walmart/wm_credit_notes_flow.yml` | Flujo, encadenado al término de `wm_billing_flow` | — |
-| `migrations/001_…sql` (solo en `test/`) | Agrega `WM_RETURN` a `mkp_refunds_*.source_event` | Aplicada solo en staging |
+| `migrations/001_…sql` (solo en `test/`) | Agrega `WM_RETURN` a `mkp_refunds_*.source_event` | Aplicada en staging (17-dic) y prod (23-dic) |
 
 Los estados y las causas están en los encabezados de `_wm_nc_common.py` y `03`.
 
@@ -73,7 +73,7 @@ Detalle de la corrida en seco (abril a diciembre, sin las 67 ya creadas):
 
 ## Para encenderlo
 
-1. `ALTER` de `source_event` en `mkp_refunds_prod` (segunda parte de `migrations/001_…sql`). Requiere autorización. Sin él, 01 falla al registrar la primera devolución.
+1. ~~`ALTER` de `source_event` en `mkp_refunds_prod`~~: aplicado el 23-dic-2026.
 2. Corrida en seco en producción, con CSV para Finanzas.
 3. Primera corrida real con `max_nc` bajo, solo facturas individuales de diciembre. Verificar el CFDI en el SAT.
 4. Encender el trigger del flujo (`disabled: false`) y poner `dry_run` en `false`, por PR.

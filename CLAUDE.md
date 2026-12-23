@@ -402,7 +402,7 @@ Las fases 1 y 2 no dependen de Finanzas.
   - 01 → 02 → 03 → 04 → 05, en `mkp_refunds_*` con `marketplace='WALMART'`. Una NC por pieza devuelta, `AUTONC:<pedido>:<devolución>:<línea>`, en DEV (A/B) o BON (C). WMNC es solo para NC que timbre Walmart.
   - Las NC sobre facturas FI y globales están apagadas hasta que Finanzas confirme.
   - 04 de facturación usa `facturas_existentes(..., con_devoluciones=True)` para no refacturar una venta devuelta: no quitarlo.
-  - Para encenderlas falta: `ALTER` de `mkp_refunds_prod.source_event`, corrida en seco en producción, visto bueno de Finanzas y un piloto con `max_nc` bajo (primer timbrado real).
+  - Para encenderlas falta: corrida en seco en producción, visto bueno de Finanzas y un piloto con `max_nc` bajo (primer timbrado real).
 - El 1a1 sigue excluyendo `Team_Walmart`.
 
 **Preguntas a resolver antes de empezar:**
@@ -432,7 +432,7 @@ Las fases 1 y 2 no dependen de Finanzas.
 - ⏸️ Anular automáticamente las `B2B_FACTURADA_PG`.
 - 🟡 Walmart: barrido 2026 cuando Finanzas termine la auditoría (Excel del 29-nov, producto cruzado, `PENDING_WM_UUID` de varias piezas iguales, 31 CFDI sin ligar de noviembre, SO10344034, SO10450608); cobros. Will / Demian: cancelar las 66 SO de pedidos cancelados.
 - 🟡 Walmart: revisar la primera corrida de Kestra con 07 en el flujo (correo `correo_dobles`). El 1-ene vence la regla de 2026 (`WM_DOBLES_AUTO_HASTA`).
-- 🟡 NC de Walmart (en `processes/`, apagadas): `ALTER` de `mkp_refunds_prod.source_event`, respuestas de Finanzas y corrida en seco en producción (`README_NC_WALMART.md`).
+- 🟡 NC de Walmart (en `processes/`, apagadas): respuestas de Finanzas y corrida en seco en producción (`README_NC_WALMART.md`).
 - 🟡 NC sin base de efectivo: MeLi en producción desde el 7-dic, falta que Finanzas valide una NC en Odoo; en Amazon el código ya lo hace, pero `amz_credit_notes_flow` sigue apagado.
 - 🟡 Data: carga diaria de FTM y `wm_order_line` antes de las 10:30, con aviso si falla.
 - 🟡 IVA al cobro (A1): ML y Amazon pasan al impuesto 14 (rama `fix/iva-209-ml-amazon`). Falta decidir con Finanzas el 1a1 (TikTok, Coppel, Piso…) y las NC de ML, que siguen con el 38.

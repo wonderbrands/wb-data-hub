@@ -1,6 +1,5 @@
 # APAGADO: el trigger va con disabled: true y dry_run en true. Antes de
 # encenderlo, revisar "Para encenderlo" en README_NC_WALMART.md.
-# Sin el ALTER de mkp_refunds_prod.source_event (WM_RETURN), 01 falla.
 id: wm_credit_notes_flow
 namespace: wonderbrands.financial.credit_note_refund_processes.walmart
 description: |
