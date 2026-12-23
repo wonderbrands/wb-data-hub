@@ -10,7 +10,7 @@ except ImportError:
 
 # Credenciales por variables de entorno: DB_HOST, DB_USER, DB_PASSWORD (schema fijo somos_reyes).
 # Tabla somos_reyes.sku_links_marketplace: una fila por SKU con publicación activa (de cualquiera de las tiendas
-# Shopify: somosreyes, Rumbo, ColorDreams; el título solo viene de somosreyes) y, por marketplace
+# Shopify: somosreyes, Rumbo, ColorDreams, Kingshouse; el título solo viene de somosreyes) y, por marketplace
 # (MeLi, Amazon, Walmart, Coppel, TikTok), los links de sus publicaciones activas con su precio:
 #   link_<mkp>            links, separados por ' | '
 #   precio_<mkp>          precio de venta de cada publicación (mismo orden que los links)
@@ -54,7 +54,7 @@ SELECT
     f.precio_tachado_tiktok
 FROM (
     -- Todo SKU con una publicación activa en algún marketplace, sea de la tienda Shopify que sea
-    -- (somosreyes, Rumbo, ColorDreams). El título solo existe para los SKUs de somosreyes.
+    -- (somosreyes, Rumbo, ColorDreams, Kingshouse). El título solo existe para los SKUs de somosreyes.
     SELECT s.sku, t.titulo
     FROM (
         SELECT lp.sku AS sku

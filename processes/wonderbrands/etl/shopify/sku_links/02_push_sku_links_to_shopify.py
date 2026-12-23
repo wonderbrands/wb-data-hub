@@ -15,7 +15,7 @@ except ImportError:
 
 # Sube a Shopify los links y precios de somos_reyes.sku_links_marketplace como metafields NUEVOS de la VARIANTE
 # de UNA tienda (la que indiquen SHOP_URL y su Client ID/Secret; el flujo lo corre una vez por tienda: somosreyes,
-# Rumbo, ColorDreams). Cada variante se empata con la tabla leyendo los SKUs de la propia tienda por API; los
+# Rumbo, ColorDreams, Kingshouse). Cada variante se empata con la tabla leyendo los SKUs de la propia tienda por API; los
 # SKUs de la tabla que esa tienda no tiene se omiten, y si un SKU está en varias variantes todas lo reciben.
 # El empate es por FAMILIA de SKU, no por SKU literal: Catálogo publica el mismo producto con sufijos por
 # marketplace (CLASSH1, CLASSH1-DPT...; lista en SUFIJOS). Familia = SKU base + sus SKUs con sufijo. La variante de
