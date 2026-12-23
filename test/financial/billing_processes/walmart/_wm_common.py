@@ -685,12 +685,17 @@ def buscar_so(odoo, so_name):
     return r[0] if r else None
 
 
-def facturas_existentes(odoo, so_name, so=None):
+def facturas_existentes(odoo, so_name, so=None, con_devoluciones=False):
     """Facturas vivas de la SO (de amazon/01): por invoice_origin, por la ref
     AUTOINV:<SO>... y por sale.order.invoice_ids, que es el unico camino que ve
     una factura GLOBAL. Buscar tambien por invoice_origin es lo que ve las
     facturas del proceso manual, que se creaban con ref=''. Se descartan las
-    revertidas por completo con NC."""
+    revertidas por completo con NC.
+
+    con_devoluciones=True (04, antes de emitir): una factura revertida por una
+    NC de devolucion del flujo de NC (ref AUTONC:) sigue contando. La venta se
+    devolvio: no se vuelve a facturar, aunque Odoo deje la SO en 'to invoice'
+    al bajar la cantidad facturada."""
     domain = ['&', ('move_type', '=', 'out_invoice'), ('state', '!=', 'cancel'),
               '|', ('invoice_origin', '=', so_name),
               ('ref', 'like', f'{IDEMPOTENCY_PREFIX}{so_name}%')]
@@ -705,7 +710,15 @@ def facturas_existentes(odoo, so_name, so=None):
                                  [[('id', 'in', ligadas), ('move_type', '=', 'out_invoice'),
                                    ('state', '!=', 'cancel')]],
                                  {'fields': campos, 'order': 'id asc'})
-    return [f for f in filas if f.get('payment_state') != 'reversed']
+    revertidas = [f['id'] for f in filas if f.get('payment_state') == 'reversed']
+    devueltas = set()
+    if con_devoluciones and revertidas:
+        devueltas = {n['reversed_entry_id'][0] for n in odoo.execute_kw(
+            'account.move', 'search_read',
+            [[('move_type', '=', 'out_refund'), ('state', '=', 'posted'),
+              ('reversed_entry_id', 'in', revertidas), ('ref', '=like', 'AUTONC:%')]],
+            {'fields': ['reversed_entry_id']})}
+    return [f for f in filas if f.get('payment_state') != 'reversed' or f['id'] in devueltas]
 
 
 def cfdis_cliente_cancelados(odoo, so_name, so=None):
