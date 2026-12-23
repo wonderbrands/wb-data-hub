@@ -102,7 +102,7 @@ SELECT a.transaction_id, a.transaction_type, a.description, a.transaction_status
 FROM somos_reyes.amz_transactions a
 JOIN somos_reyes.amz_transaction_items b ON b.transaction_id = a.transaction_id
 WHERE a.transaction_type IN ('Refund', 'ChargebackRefund', 'GuaranteeClaimRefund')
-  AND a.posted_date >= %s
+  AND (a.posted_date >= %s{ORDENES_NCAB})
 """
 
 
@@ -118,6 +118,23 @@ def leer_desde(db_conn):
         return DESDE_INICIAL
     desde = ultima - timedelta(hours=UTC_local) - timedelta(days=LOOKBACK_DAYS)
     return max(desde.strftime('%Y-%m-%d %H:%M:%S'), DESDE_INICIAL)
+
+
+def ordenes_con_ncab_pendiente(db_conn):
+    """Ordenes con un CFDI de egreso de Amazon (NCAB) que ninguna devolucion ha
+    tomado. Se leen de cualquier fecha: la marca de agua y DESDE_INICIAL dejaban
+    fuera las NCAB anteriores a octubre y las que cargan tarde (Jero, 22-dic-2026)."""
+    cursor = db_conn.cursor()
+    cursor.execute(f"""
+        SELECT DISTINCT e.order_id
+        FROM somos_reyes.amz_b2b_invoices e
+        LEFT JOIN {TBL_REFUNDS} r ON r.cfdi_uuid = e.uuid
+        WHERE e.receipt_type = 'E' AND e.status = 'AUTHORIZED'
+          AND (e.cancellation_date IS NULL OR e.cancellation_date = '')
+          AND r.id IS NULL""")
+    ordenes = [f[0] for f in cursor.fetchall()]
+    cursor.close()
+    return ordenes
 
 
 def extraer_refund_id(related_identifiers):
@@ -249,8 +266,12 @@ def run():
              f"{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
 
     t0 = tm.time()
+    ncab = ordenes_con_ncab_pendiente(db_conn)
+    if ncab:
+        log.info(f"{len(ncab)} orden(es) con NCAB sin devolucion registrada: se leen de cualquier fecha")
+    filtro = f" OR a.order_id IN ({', '.join(['%s'] * len(ncab))})" if ncab else ''
     cursor = db_conn.cursor(dictionary=True)
-    cursor.execute(QUERY_REFUNDS, (desde,))
+    cursor.execute(QUERY_REFUNDS.replace('{ORDENES_NCAB}', filtro), [desde] + ncab)
     rows = cursor.fetchall()
     cursor.close()
     log.info(f"{len(rows)} fila(s) leidas en {round(tm.time() - t0, 1)}s")
