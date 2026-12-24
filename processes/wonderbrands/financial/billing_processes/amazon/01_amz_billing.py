@@ -86,7 +86,7 @@ ESTADOS EN finance.mkp_billing_{staging|prod}
                          libere un envio). Se reevalua en cada corrida.
   B2B_NOMINATIVA_UNICA   Odoo no dejo publicar otro CFDI nominativo del mismo
                          pedido. El borrador se queda y se vuelve a intentar en
-                         cada corrida; se publica en cuanto Odoo exceptue AMZB.
+                         cada corrida. Respaldo: la regla se apago el 24-dic-2026.
   B2B_NO_RECEPTOR        el CFDI de Amazon no trae RFC receptor utilizable, u
                          Odoo rechazo el alta del cliente. Se reevalua.
   SO_CANCELLED           ya no se produce: la SO cancelada se factura (correo
@@ -528,10 +528,11 @@ RFC_GENERICO = 'XAXX010101000'
 #      (+-TOLERANCIA_TOTAL). Si suman mas, sobra un comprobante (un generico y
 #      su nominativo, F-122) y si suman menos, falta alguno: se espera.
 #
-# Desde el 18-dic Odoo rechaza un segundo CFDI nominativo vigente por pedido.
-# Finanzas pidio exceptuar solo el diario AMZB. Mientras no este, la factura se
-# queda en borrador y la orden en B2B_NOMINATIVA_UNICA; la corrida siguiente
-# publica ESE borrador, no crea otro.
+# Del 18 al 24-dic Odoo rechazo un segundo CFDI nominativo vigente por pedido
+# (la regla ya esta apagada). Si volviera a pasar, la factura se queda en borrador
+# y la orden en B2B_NOMINATIVA_UNICA; la corrida siguiente publica ESE borrador,
+# no crea otro. Si Finanzas lo publica a mano, la orden se da por vinculada
+# (ODOO_B2B_LINKED) en cuanto estan publicados todos sus CFDI.
 # =============================================================================
 SPLIT_ESPERA_HORAS = int(os.getenv('AMZ_SPLIT_ESPERA_HORAS', '72'))
 REGLA_NOMINATIVA = 'cfdi nominativo vigente'     # texto del rechazo de Odoo
@@ -979,6 +980,23 @@ def emparejar_cfdi_con_envios(cursor, order_id):
     return [], motivo
 
 
+def fecha_cfdi_dt(valor):
+    """Fecha de un CFDI como datetime, o None si viene vacia o ilegible."""
+    try:
+        return datetime.strptime(str(valor or '')[:19].replace('T', ' '), '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return None
+
+
+def generico_reciente(cfdis):
+    """True si entre los CFDI hay uno generico de menos de GENERICO_ESPERA_HORAS:
+    se espera su posible refactura nominativa (ver CFDI GENERICO Y NOMINATIVO)."""
+    return any((c.get('receiver_rfc') or '').strip().upper() == RFC_GENERICO
+               and fecha_cfdi_dt(c['date'])
+               and (HOY_CORRIDA - fecha_cfdi_dt(c['date'])).total_seconds() < GENERICO_ESPERA_HORAS * 3600
+               for c in cfdis)
+
+
 def desglose_sin_reparto(cursor, order_id):
     """[{'cfdi', 'envio': None}] para registrar los CFDI sin repartirlos por
     envio, o ([], motivo) si todavia hay que esperar. Que entre todos sumen la
@@ -996,22 +1014,31 @@ def desglose_sin_reparto(cursor, order_id):
         return [], f"Amazon aun retiene {retenidos} envio(s)"
     cursor.execute(QUERY_CFDIS_B2B, (order_id,))
     cfdis = cursor.fetchall()
+    if not cfdis:
+        return [], 'Amazon ya no tiene CFDI vigentes de este pedido'
     receptores = {(c['receiver_rfc'] or '').strip().upper() for c in cfdis}
     if len(receptores) > 1:
         return [], f"los CFDI tienen receptores distintos ({', '.join(sorted(receptores))})"
-    ultimo = max(str(c['date'])[:19] for c in cfdis)
-    horas = (HOY_CORRIDA - datetime.strptime(ultimo, '%Y-%m-%d %H:%M:%S')).total_seconds() / 3600
-    if horas < SPLIT_ESPERA_HORAS:
+    fechas = [fecha_cfdi_dt(c['date']) for c in cfdis]
+    if None in fechas:
+        return [], 'hay un CFDI sin fecha'
+    if (HOY_CORRIDA - max(fechas)).total_seconds() < SPLIT_ESPERA_HORAS * 3600:
         return [], f"el ultimo CFDI tiene menos de {SPLIT_ESPERA_HORAS} h"
     return [{'cfdi': c, 'envio': None} for c in cfdis], None
 
 
 def resolver_desglose(cursor, order_id):
-    """(desglose, motivo): por envio y, si no se puede, sin reparto."""
-    desglose, motivo = emparejar_cfdi_con_envios(cursor, order_id)
-    if desglose:
-        return desglose, None
-    desglose, espera = desglose_sin_reparto(cursor, order_id)
+    """(desglose, motivo): por envio y, si no se puede, sin reparto. Nunca lanza:
+    un pedido con datos raros no puede tumbar la corrida (01 cae y con el 02 y
+    03); se queda en espera con el error como motivo."""
+    try:
+        desglose, motivo = emparejar_cfdi_con_envios(cursor, order_id)
+        if desglose:
+            return desglose, None
+        desglose, espera = desglose_sin_reparto(cursor, order_id)
+    except Exception as e:
+        log.error(f"{order_id}: no se pudo evaluar el reparto de sus CFDI: {e}")
+        return [], f"No se pudo evaluar el reparto: {type(e).__name__}: {str(e)[:200]}."
     if desglose:
         log.info(f"{order_id}: {len(desglose)} CFDI de Amazon sin reparto por envio "
                  f"({motivo})")
@@ -1409,6 +1436,9 @@ def reevaluar_varios_cfdi(db_conn, leidas):
         elif r['mkp_order_id'] in leidas:
             continue                      # el miner la acaba de evaluar
         desglose, motivo = resolver_desglose(cursor, r['mkp_order_id'])
+        if desglose and generico_reciente([p['cfdi'] for p in desglose]):
+            desglose, motivo = [], (f"CFDI generico de menos de {GENERICO_ESPERA_HORAS} h: se "
+                                    f"espera su posible refactura nominativa.")
         if desglose:
             cursor.execute(f"""
                 UPDATE {TBL_BILLING}
@@ -1565,13 +1595,15 @@ def reabrir_nominativa_unica(db_conn):
     """Las ordenes con un CFDI de Amazon que Odoo no dejo publicar vuelven a
     PENDING_B2B_LINK, sin importar la ventana del miner. Incluye las que antes de
     este estado quedaron en ERROR por la misma regla (AB-864 y AB-1509), que
-    nadie volvia a tomar."""
+    nadie volvia a tomar, y las de un borrador que no cuadraba: si alguien lo
+    corrigio o lo publico a mano, la orden se vincula."""
     cursor = db_conn.cursor()
     cursor.execute(f"""
         UPDATE {TBL_BILLING} SET status = 'PENDING_B2B_LINK', retry_count_loader = 0
         WHERE marketplace = %s
           AND (status = 'B2B_NOMINATIVA_UNICA'
-               OR (status = 'ERROR' AND error_log LIKE %s
+               OR (status = 'ERROR'
+                   AND (error_log LIKE %s OR error_log LIKE 'BORRADOR_NO_CUADRA%%')
                    AND JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.log_conciliacion.tipo')) = 'B2B'))
     """, (MARKETPLACE, f'%{REGLA_NOMINATIVA}%'))
     db_conn.commit()
@@ -2068,6 +2100,24 @@ def facturas_existentes(odoo, so_name, so=None):
               ('state', '!=', 'cancel')]],
             {'fields': campos, 'order': 'id asc'})
     return [f for f in filas if f.get('payment_state') != 'reversed']
+
+
+def facturas_por_uuid(odoo, uuids):
+    """Facturas vivas que ya llevan alguno de estos UUID, aunque alguien les haya
+    cambiado la referencia o el origen. El UUID identifica al comprobante."""
+    buscar = sorted({v for u in uuids if u for v in (u, u.upper(), u.lower())})
+    if not buscar:
+        return []
+    return odoo.execute_kw(
+        'account.move', 'search_read',
+        [[('l10n_mx_edi_cfdi_uuid', 'in', buscar), ('move_type', '=', 'out_invoice'),
+          ('state', '!=', 'cancel')]],
+        {'fields': ['id', 'name', 'state', 'ref', 'amount_total', 'invoice_origin',
+                    'payment_state', 'l10n_mx_edi_cfdi_uuid'], 'order': 'id asc'})
+
+
+def uuid_de(factura):
+    return (factura.get('l10n_mx_edi_cfdi_uuid') or '').upper()
 
 
 def netear_con_nc(odoo, so, existentes):
@@ -3162,6 +3212,34 @@ def envio_b2b(record, estimado, referencia, catalogos, tiene_envio):
     return {'base': base, 'iva': iva, 'total': round(base + iva, 2)}
 
 
+def cerrar_b2b_publicada(odoo, db_conn, record, so, publicadas, borradores, de_amazon,
+                         catalogos, stats):
+    """La orden tiene publicados todos sus CFDI de Amazon: concilia la 205.06.003
+    de cada uno y la deja en ODOO_B2B_LINKED."""
+    notas = [f"PUBLICADAS_EN_ODOO {', '.join(e['name'] for e in publicadas)}"]
+    for e in publicadas:
+        conc = conciliar_salida(odoo, so, e['id'], catalogos['cuenta_merc_no_enviada'])
+        stats['conciliacion_205'][conc['estado']] = \
+            stats['conciliacion_205'].get(conc['estado'], 0) + 1
+        if conc['estado'] in ('PARCIAL', 'ERROR'):
+            log.warning(f"{so['name']} {e['name']}: 205.06.003 {conc['estado']} {conc['detalle']}")
+        dif = round(a_float(e['amount_total']) - de_amazon[uuid_de(e)], 2)
+        if abs(dif) > TOLERANCIA_TOTAL:
+            notas.append(f"REVISAR {e['name']}: difiere {dif:+,.2f} del CFDI de Amazon")
+            log.warning(f"{so['name']}: {notas[-1]}")
+    if borradores:
+        notas.append(f"SOBRA_BORRADOR id {', '.join(str(b['id']) for b in borradores)}: borrarlo a mano")
+        log.warning(f"{so['name']}: {notas[-1]}")
+    update_staging(db_conn, record['id'], 'ODOO_B2B_LINKED', cfdi_uuid=record['cfdi_uuid'],
+                   error_log=' | '.join(notas),
+                   facturas=[{'factura': e['name'], 'uuid': e.get('l10n_mx_edi_cfdi_uuid'),
+                              'timbre': 'AMAZON', 'total': a_float(e['amount_total'])}
+                             for e in publicadas])
+    stats['b2b_publicadas'].append(f"{so['name']} ({', '.join(e['name'] for e in publicadas)})")
+    log.info(f"{so['name']}: {len(publicadas)} CFDI de Amazon ya publicado(s) en Odoo; la "
+             f"orden queda vinculada.")
+
+
 def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache):
     so_name = record['odoo_so_name']
     es_b2b = record['status'] == 'PENDING_B2B_LINK'
@@ -3213,8 +3291,17 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
     # --- BLINDAJE 4: re-validacion FAIL-CLOSED ---
     # Se vuelve a preguntar a Odoo justo antes de crear. Si la consulta falla,
     # NO se crea: es la leccion del 26-jul-2026.
+    desglose = extraer_desglose_b2b(record)
+    # CFDI de Amazon que debe tener la orden: {uuid: total}. Vacio en B2C.
+    de_amazon = {}
+    if es_b2b:
+        de_amazon = ({p['cfdi']['uuid'].upper(): a_float(p['cfdi']['total']) for p in desglose}
+                     or {(record.get('cfdi_uuid') or '').upper(): a_float(record['total_amount'])})
+        de_amazon.pop('', None)
     try:
         existentes = facturas_existentes(odoo, so_name, so)
+        vistas = {e['id'] for e in existentes}
+        existentes += [f for f in facturas_por_uuid(odoo, de_amazon) if f['id'] not in vistas]
     except Exception as e:
         update_staging(db_conn, record['id'], 'ERROR',
                        error_log=f'No se pudo re-validar duplicidad: {e}',
@@ -3228,7 +3315,6 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
 
     # Cuantas facturas DEBE tener esta orden. Normalmente una; tantas como
     # CFDI emitio Amazon cuando la orden viene repartida.
-    desglose = extraer_desglose_b2b(record)
     esperadas = len(desglose) if desglose else 1
 
     # --- Factura global anterior: la orden ya tiene soporte fiscal ---
@@ -3250,9 +3336,8 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
     # el miner la reevalua en cada corrida y se vincula en cuanto la factura
     # anterior este cancelada o revertida.
     if es_b2b and existentes:
-        uuid_amz = (record.get('cfdi_uuid') or '').upper()
         ajenas = [e for e in existentes
-                  if (e.get('l10n_mx_edi_cfdi_uuid') or '').upper() != uuid_amz
+                  if uuid_de(e) not in de_amazon
                   and not (e.get('ref') or '').startswith(f"{IDEMPOTENCY_PREFIX}{so_name}:")]
         if ajenas:
             nombres = ', '.join(e['name'] for e in ajenas)
@@ -3268,13 +3353,19 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
     # filtro de 'ajenas', son del flujo). No son una factura viva: contarlos
     # cerraba la orden en ALREADY_ODOO_INVOICED con el CFDI sin registrar. Se
     # publican en vez de crear otro.
-    borradores = {}
+    borradores = []
     if es_b2b:
-        publicadas = {e.get('ref') for e in existentes if e['state'] != 'draft'}
-        for e in existentes:
-            if e['state'] == 'draft' and e.get('ref') and e['ref'] not in publicadas:
-                borradores.setdefault(e['ref'], e['id'])
+        borradores = [e for e in existentes if e['state'] == 'draft']
         existentes = [e for e in existentes if e['state'] != 'draft']
+
+        # Todos los CFDI de Amazon ya estan publicados (Finanzas publico el
+        # borrador a mano, o la corrida anterior murio despues de publicar). La
+        # orden queda vinculada: en cualquier otro estado 03 no le aplica el
+        # cobro. Publicar a mano no concilia la salida: se hace aqui.
+        if de_amazon and sorted(uuid_de(e) for e in existentes) == sorted(de_amazon):
+            cerrar_b2b_publicada(odoo, db_conn, record, so, existentes, borradores,
+                                 de_amazon, catalogos, stats)
+            return
 
     if len(existentes) >= esperadas:
         netas, neutralizadas = netear_con_nc(odoo, so, existentes)
@@ -3501,18 +3592,23 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
             stats['b2b_sin_receptor'].append(so_name)
             return
 
-    refs_ya_creadas = {e.get('ref') for e in existentes if e.get('ref')}
+    # Una parte se reconoce por el UUID de su CFDI y, si no, por su ref: la ref la
+    # puede cambiar una persona y entonces se crearia una segunda factura.
+    def de_la_parte(lista, parte):
+        uuid = ((parte['cfdi'] or {}).get('uuid') or '').upper() if es_b2b else ''
+        return (next((e for e in lista if uuid and uuid_de(e) == uuid), None)
+                or next((e for e in lista if e.get('ref') == parte['ref']), None))
 
     creadas = []
     for parte in partes:
-        if parte['ref'] in refs_ya_creadas:
+        if de_la_parte(existentes, parte):
             # Reanudacion: una corrida anterior murio a la mitad del reparto.
             log.info(f"{so_name}{parte['etiqueta']}: ya existia "
                      f"(ref={parte['ref']}). Se omite.")
             continue
         creada = crear_parte(odoo, db_conn, record, so, parte, account_cxc,
                              stats, catalogos, es_b2b, tipo, partner_b2b,
-                             borradores.get(parte['ref']))
+                             (de_la_parte(borradores, parte) or {}).get('id'))
         if creada is None:
             return   # el error ya quedo registrado en la tabla de control
         creadas.append(creada)
@@ -4154,8 +4250,7 @@ def crear_parte(odoo, db_conn, record, so, parte, account_cxc, stats,
             update_staging(db_conn, record['id'], 'B2B_NOMINATIVA_UNICA',
                            error_log=(f"{folio} queda en borrador: Odoo solo permite un CFDI "
                                       f"nominativo vigente por pedido. Se reintenta en cada "
-                                      f"corrida; falta la excepcion del diario "
-                                      f"{B2B_JOURNAL_CODE}."))
+                                      f"corrida; pedir a Will que revise la regla."))
             stats['nominativa_unica'].append(f"{so_name} ({folio})")
             log.warning(f"{so_name}: Odoo no dejo publicar {folio} (un CFDI nominativo por "
                         f"pedido). Queda en borrador y se reintenta.")
@@ -4287,7 +4382,7 @@ def nuevos_stats(reclasificadas_b2b=0):
             'confirmadas': [], 'en_global': [], 'b2b_facturada_pg': [],
             'envio_agregado': [], 'envio_sin_confirmar': [], 'envio_aparte': [],
             'kit_sin_costo': [], 'timbrado_fallido': [], 'mes_anterior_fuera_cierre': [],
-            'liberacion_parcial': [], 'nominativa_unica': [],
+            'liberacion_parcial': [], 'nominativa_unica': [], 'b2b_publicadas': [],
             'conciliacion_205': {},
             'reclasificadas_b2b': reclasificadas_b2b,
             'cuota': {'B2B': 0, 'B2C_PUBLICO_GENERAL': 0}}
@@ -4427,6 +4522,9 @@ def reportar(stats):
     log.info(f"  B2C con promocion de Amazon     : {len(stats['promo_amazon'])}")
     log.info(f"  TOTAL_DIFF (no facturadas)      : {len(stats['total_diff'])}")
     log.info(f"  Liberacion parcial (en espera)  : {len(stats['liberacion_parcial'])}")
+    log.info(f"  B2B ya publicadas en Odoo       : {len(stats['b2b_publicadas'])}")
+    for d in stats['b2b_publicadas'][:20]:
+        log.info(f"    {d}")
     log.info(f"  CFDI de Amazon que Odoo no dejo : {len(stats['nominativa_unica'])}")
     for d in stats['nominativa_unica'][:20]:
         log.info(f"    {d}")

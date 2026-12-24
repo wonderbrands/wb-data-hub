@@ -252,14 +252,16 @@ def run(mes):
     nombres = candidatas(odoo, cuenta, equipos, fin)
     ajustes, reporte, kits_cache = [], [], {}
     omitidas = {'devolucion o entrega incompleta': 0, 'factura global u otra': 0,
-                'salida fuera de la 205.06.003': 0, 'productos distintos sin kit': 0}
+                'salida fuera de la 205.06.003': 0, 'productos distintos sin kit': 0,
+                'factura en borrador': 0}
+    con_borrador = []
     for trozo in en_trozos(nombres):
         # Entregadas y facturadas completas: si no, lo abierto es de tiempos.
         for so in odoo.execute_kw('sale.order', 'search_read',
                                   [[('name', 'in', trozo), ('team_id', 'in', equipos),
                                     ('state', '=', 'sale'), ('invoice_status', '=', 'invoiced'),
                                     ('delivery_status', '=', 'full')]],
-                                  {'fields': ['id', 'name', 'picking_ids']}):
+                                  {'fields': ['id', 'name', 'picking_ids', 'invoice_ids']}):
             todas = odoo.execute_kw(
                 'account.move.line', 'search_read',
                 [[('account_id', '=', cuenta), ('parent_state', '=', 'posted'),
@@ -275,6 +277,20 @@ def run(mes):
             abiertas = [l for l in todas if not l['reconciled']]
             residuo = round(sum(a_float(l['amount_residual']) for l in abiertas), 2)
             if not abiertas or abs(residuo) < 0.005:
+                continue
+
+            # Odoo cuenta los borradores en qty_invoiced: con un CFDI de Amazon
+            # publicado y otro en borrador la SO pasa por completa y el costo de la
+            # pieza sin publicar se iria a 501.01.001. Es de tiempos: espera.
+            pendientes = odoo.execute_kw(
+                'account.move', 'search_read',
+                [[('move_type', '=', 'out_invoice'), ('state', '=', 'draft'),
+                  '|', ('invoice_origin', '=', so['name']),
+                  ('id', 'in', so.get('invoice_ids') or [])]], {'fields': ['id', 'name']})
+            if pendientes:
+                omitidas['factura en borrador'] += 1
+                con_borrador.append(f"{so['name']} ({', '.join(str(p['name']) for p in pendientes)}): "
+                                    f"{residuo:,.2f} abiertos")
                 continue
 
             facturas = odoo.execute_kw(
@@ -326,6 +342,13 @@ def run(mes):
     log.info('')
     log.info(f"SO completas con algo abierto que NO se ajustan: "
              f"{', '.join(f'{k} {v}' for k, v in omitidas.items())}")
+    if con_borrador:
+        log.warning('SO con una factura en borrador: publicarla o borrarla; no se ajustan.')
+        for c in con_borrador:
+            log.warning(f"  {c}")
+        notify_slack(f":warning: *{len(con_borrador)} SO de Amazon fuera del cierre de {mes} de "
+                     f"la {ACCOUNT_MERC_NO_ENVIADA}: tienen una factura en borrador.*\n"
+                     + '\n'.join(con_borrador[:15]))
     log.info(f"SO a ajustar: {len(ajustes)} | neto {sum(a['residuo'] for a in ajustes):,.2f}")
     for a in ajustes:
         log.info(f"  {a['residuo']:>10,.2f}  {a['etiqueta']}")

@@ -147,7 +147,8 @@ REPORTE = ['nc', 'fecha_nc', 'monto_nc', 'saldo_nc', 'dias_abierta', 'orden', 's
 # Motivo de espera -> categoria del reporte de antiguedad (correo de Jero).
 CATEGORIA = {'VENTA_SIN_LIBERAR': 'venta sin liberar', 'COBRO_SIN_REGISTRAR': 'cobro sin registrar',
              'DIFERENCIA_MAYOR_A_1': 'diferencia mayor a $1',
-             'TIMBRADO_FALLIDO': 'NC sin timbrar'}
+             'TIMBRADO_FALLIDO': 'NC sin timbrar',
+             'POR_CONCILIAR': 'se concilia en la siguiente corrida'}
 
 
 # =============================================================================
@@ -613,6 +614,13 @@ def run():
     log.info('')
     for clave, n in sorted(conteo.items()):
         log.info(f"{clave:<26}{n:>5}")
+
+    # En seco, lo que 08 conciliaria sigue abierto en Odoo: tambien va al reporte.
+    if DRY_RUN:
+        for f in filas:
+            if f['resultado'].startswith(('REVERSARIA', 'NC_APPLIED_INVOICE')):
+                f.update({'detalle': f['resultado'], 'resultado': 'ESPERA', 'motivo': 'POR_CONCILIAR',
+                          'categoria': CATEGORIA['POR_CONCILIAR']})
 
     # Reporte de antiguedad: las NC que siguen abiertas, con su motivo.
     abiertas = sorted((f for f in filas if f['resultado'] in ('ESPERA', 'ERROR')),

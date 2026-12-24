@@ -369,7 +369,7 @@ def pagos_vivos_del_cobro(odoo, journal_id, memo, settlement_id, order_id):
         'account.payment', 'search_read',
         [[('journal_id', '=', journal_id), ('state', 'not in', ['canceled', 'cancel']),
           (memo, '=', memo_del_cobro(settlement_id, order_id))]],
-        {'fields': ['name', 'amount']})
+        {'fields': ['name', 'amount', 'reconciled_invoice_ids']})
 
 
 def reabrir_cobros_cancelados(odoo, db_conn, journal_id):
@@ -1264,6 +1264,21 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
                        error_log=f'No se pudo buscar el pago en Odoo, no se aplica: {e}')
         return
     if previos:
+        # El pago existe pero no esta conciliado con ninguna factura de la SO, y
+        # esta debe: ni se aplica otro ni se da por cobrada.
+        ids = {f['id'] for f in facturas}
+        sueltos = [p for p in previos if not ids & set(p.get('reconciled_invoice_ids') or [])]
+        if sueltos and saldo_total > TOLERANCE:
+            nombres = ', '.join(str(p['name']) for p in sueltos)
+            log.error(f"{so_name}: el pago {nombres} de este cobro existe y no esta conciliado "
+                      f"con la factura, que debe {saldo_total:,.2f}. No se aplica otro.")
+            update_payment(db_conn, record['id'], 'ERROR',
+                           error_log=(f"PAGO_SIN_CONCILIAR {nombres}: existe en Odoo y no esta "
+                                      f"conciliado con {', '.join(f['name'] for f in facturas)} "
+                                      f"(saldo {saldo_total:.2f}). Conciliarlo o cancelarlo; "
+                                      f"no se aplica otro pago."))
+            stats['pago_suelto'].append(f"{so_name} / {settlement_id}: {nombres}")
+            return
         ya_aplicado = round(sum(a_float(p['amount']) for p in previos), 2)
         if saldo_total <= TOLERANCE or ya_aplicado >= importe - TOLERANCIA_REDONDEO:
             cerrar_cobro_existente(odoo, db_conn, record, previos, importe, stats)
@@ -1560,6 +1575,7 @@ def run():
              'por_settlement': {}, 'sin_envio': [],
              'promos': [], 'redondeos': [],
              'cxc_incorrecta': [], 'espera_b2b': [], 'ya_en_odoo': [],
+             'pago_suelto': [],
              'reaplicados': reaplicados}
 
     for record in records:
@@ -1598,6 +1614,7 @@ def reportar(stats):
     log.info(f"  Sin factura publicada   : {len(stats['sin_factura'])}")
     log.info(f"  Con multiples facturas  : {len(stats['multi_factura'])}")
     log.info(f"  Cobros inciertos        : {len(stats['inciertos'])}")
+    log.info(f"  Pago sin conciliar       : {len(stats['pago_suelto'])}")
     log.info(f"  Ya estaban en Odoo (memo): {len(stats['ya_en_odoo'])}")
     for y in stats['ya_en_odoo'][:20]:
         log.info(f"    {y}")
@@ -1671,6 +1688,12 @@ def reportar(stats):
             f"INCIERTOS* (`{KESTRA_EXECUTION_ID}`).\nNo se reintentaron para "
             f"no duplicar el pago. La siguiente corrida busca el pago en Odoo por "
             f"su memo: si existe cierra el cobro y si no, lo aplica.\n{', '.join(stats['inciertos'][:15])}")
+
+    if stats['pago_suelto']:
+        notify_slack(
+            f":warning: *{len(stats['pago_suelto'])} cobro(s) de Amazon con el pago en Odoo "
+            f"SIN CONCILIAR* con su factura (`{KESTRA_EXECUTION_ID}`). Conciliarlo o "
+            f"cancelarlo; el flujo no aplica otro.\n" + '\n'.join(stats['pago_suelto'][:15]))
 
     if stats['cxc_incorrecta']:
         log.info('')

@@ -59,9 +59,9 @@ agua: menos estado que mantener y no se puede desincronizar.
 La marca solo mira 15 dias atras del ultimo deposito registrado. Un settlement
 que llega a la base mas tarde que eso no se leia nunca: el 27868960051
 (depositado el 28-oct) llego el 19-nov y dejo 2,277 cobros sin registrar hasta
-el 9-dic. Por eso, ademas de la ventana, cada corrida busca los settlements en
-MXN depositados desde DEPOSITOS_DESDE que no tienen ningun cobro registrado y
-los lee completos (settlements_sin_cobros).
+el 9-dic. Por eso, ademas de la ventana, cada corrida compara los cobros que
+debe tener cada settlement en MXN depositado desde DEPOSITOS_DESDE contra los
+registrados, y lee completo el que tenga faltantes (settlements_incompletos).
 
 
 El desglose (base, IVA, comisiones, piezas) no tiene columna aqui. Vive en el
@@ -399,26 +399,64 @@ def aplicar_lookback(watermark):
     return (dt - timedelta(days=LOOKBACK_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
 
 
-def settlements_sin_cobros(db_conn):
-    """[(settlement_id, deposit_date)] de los settlements en MXN depositados
-    desde DEPOSITOS_DESDE que no tienen ni un cobro en la tabla. Se compara
-    contra lo registrado y no contra la marca de agua: asi no importa cuanto
-    tarde en llegar el settlement."""
+def settlements_incompletos(db_conn):
+    """[(settlement_id, deposit_date, faltan)] de los settlements en MXN
+    depositados desde DEPOSITOS_DESDE a los que les faltan cobros.
+
+    Se compara cobro por cobro (orden y settlement) y no "tiene alguno": un
+    settlement que se leyo a medias tambien esta incompleto. Lo esperado sale de
+    la fila autoritativa de cada pieza, la misma regla de QUERY_COBROS, con dos
+    lecturas simples y el cruce aqui (el join completo tarda minutos)."""
     cursor = db_conn.cursor()
     cursor.execute("""
         SELECT settlement_id, deposit_date FROM somos_reyes.amz_settlement_report
         WHERE currency = 'MXN' AND deposit_date >= %s AND deposit_date <= NOW()
         ORDER BY deposit_date
     """, (DEPOSITOS_DESDE,))
-    depositados = [(str(s), d) for s, d in cursor.fetchall()]
-    cursor.execute(f"""
-        SELECT DISTINCT SUBSTRING_INDEX(payment_id, ':', 1) FROM {TBL_PAYMENTS}
-        WHERE marketplace = %s
-    """, (MARKETPLACE,))
-    registrados = {str(f[0]) for f in cursor.fetchall()}
+    depositados = {str(s): d for s, d in cursor.fetchall() if str(s) not in SETTLEMENTS_A_MANO}
+
+    cursor.execute("""
+        SELECT transaction_id, order_id, settlement_id, posted_date,
+               COALESCE(shipment_id, transaction_id) AS pieza
+        FROM somos_reyes.amz_transactions
+        WHERE transaction_status <> 'DEFERRED' AND description = 'Order Payment'
+    """)
+    ventas = cursor.fetchall()
+    ultima = {}
+    for _, _, _, fecha, pieza in ventas:
+        ultima[pieza] = max(ultima.get(pieza, fecha), fecha)
+    esperados = {}
+    for trans, orden, stl, fecha, pieza in ventas:
+        if fecha == ultima[pieza] and str(stl) in depositados:
+            esperados.setdefault((str(stl), orden), []).append(trans)
+
+    cursor.execute(f"SELECT payment_id FROM {TBL_PAYMENTS} WHERE marketplace = %s", (MARKETPLACE,))
+    registrados = {f[0] for f in cursor.fetchall()}
+    faltan = {k: v for k, v in esperados.items() if build_payment_id(*k) not in registrados}
+
+    # Una venta liberada en 0.00 nunca se registra (HAVING cfdi_total > 0): no
+    # es un faltante.
+    importes, ids = {}, sorted({t for v in faltan.values() for t in v})
+    for i in range(0, len(ids), 500):
+        lote = ids[i:i + 500]
+        cursor.execute(f"""
+            SELECT transaction_id,
+                   SUM(IFNULL(product_charges,0) + IFNULL(shipping,0)
+                     + IFNULL(shipping_discount,0) + IFNULL(our_price_discount,0)
+                     + IFNULL(our_price_tax,0) + IFNULL(shipping_tax,0)
+                     + IFNULL(shipping_tax_discount,0) + IFNULL(our_price_tax_disc,0))
+            FROM somos_reyes.amz_transaction_items
+            WHERE transaction_id IN ({', '.join(['%s'] * len(lote))})
+            GROUP BY transaction_id
+        """, tuple(lote))
+        importes.update({t: a_float(v) for t, v in cursor.fetchall()})
     cursor.close()
-    return [(s, d) for s, d in depositados
-            if s not in registrados and s not in SETTLEMENTS_A_MANO]
+
+    conteo = {}
+    for (stl, _), trans in faltan.items():
+        if round(sum(importes.get(t, 0.0) for t in trans), 2) > 0:
+            conteo[stl] = conteo.get(stl, 0) + 1
+    return [(s, d, conteo[s]) for s, d in depositados.items() if s in conteo]
 
 
 def leer_cobros(db_conn, desde, settlements=None):
@@ -561,21 +599,18 @@ def run():
     # proposito y la comparacion no aplica.
     if not AMZ_SETTLEMENT_ID and not SOLO_FACTURADAS:
         leidos = {str(r['settlement_id']) for r in rows}
-        tardios = [(s, d) for s, d in settlements_sin_cobros(db_conn) if s not in leidos]
+        tardios = [t for t in settlements_incompletos(db_conn) if t[0] not in leidos]
         if tardios:
-            nuevas = leer_cobros(db_conn, str(min(d for _, d in tardios))[:19],
-                                 [s for s, _ in tardios])
-            rows += nuevas
-            por_s = {}
-            for r in nuevas:
-                por_s[str(r['settlement_id'])] = por_s.get(str(r['settlement_id']), 0) + 1
-            detalle = ', '.join(f"{s} (deposito {str(d)[:10]}): {por_s.get(s, 0)} cobro(s)"
-                                for s, d in tardios)
-            log.warning(f"{len(tardios)} settlement(s) depositados sin cobros registrados, "
+            rows += leer_cobros(db_conn, str(min(d for _, d, _ in tardios))[:19],
+                                [s for s, _, _ in tardios])
+            detalle = ', '.join(f"{s} (deposito {str(d)[:10]}): faltan {n} cobro(s)"
+                                for s, d, n in tardios)
+            log.warning(f"{len(tardios)} settlement(s) depositados con cobros sin registrar, "
                         f"fuera de la ventana. Se leen ahora: {detalle}")
             if ENTORNO == 'prod':
-                notify_slack(f":warning: Settlement(s) de Amazon que llegaron tarde a la base "
-                             f"y no tenian cobros registrados: {detalle}.")
+                notify_slack(f":warning: Settlement(s) de Amazon con cobros sin registrar "
+                             f"(llegaron tarde o incompletos a la base): {detalle}. Se leen "
+                             f"en esta corrida.")
     log.info(f"{len(rows)} fila(s) leidas en {round(tm.time() - t0, 1)}s")
 
     if not rows:
