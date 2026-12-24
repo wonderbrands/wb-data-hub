@@ -1,6 +1,6 @@
 id: ml_sustituciones_flow
 namespace: wonderbrands.financial.credit_note_refund_processes.mercadolibre
-description: "Sustituciones de CFDI de MeLi (relación 04) sin esperar NC: vuelve a consultar en MeLi las facturas a Público en General con 3, 10 y 25 días; si MeLi emitió una F2 al RFC del comprador y el SAT dice que la original está cancelada, cancela la original en Odoo y carga la F2 con la venta, el costo y el cobro. Las demás van a la alerta diaria."
+description: "Sustituciones de CFDI de MeLi (relación 04) sin esperar NC: vuelve a consultar en MeLi las facturas a Público en General con 3, 10 y 25 días; si MeLi emitió una F2 al RFC del comprador y el SAT dice que la original está cancelada, cancela la original en Odoo y carga la F2 con la venta, el costo y el cobro. Guarda hasta qué fecha revisó: si una corrida falla, la siguiente sigue desde ahí, y vuelve a evaluar las pendientes (periodo cerrado, original vigente en el SAT). Las demás van a la alerta diaria."
 # Script: sustituciones_relacion04.py (MODO=detectar). Mismo esquema de sustitución que el 06 (substitute_invoice).
 # Horario: 10:40 CDMX, fuera de las cadenas de MeLi (00/06/12/18), Amazon (02:30/15:00) y el 1a1 (04:30/19:30).
 
@@ -13,6 +13,14 @@ inputs:
     type: STRING
     defaults: "3,10,25"
     description: "Edades (días) de las facturas a Público en General que se vuelven a consultar"
+  - id: fechas_f1
+    type: STRING
+    required: false
+    description: "Repaso manual: fechas de la factura original (2026-11-15..2026-11-16,2026-11-30). Vacío = corrida normal. Parámetros del repaso del 10 al 17-dic en el encabezado del script"
+  - id: max_casos
+    type: INT
+    defaults: 1000
+    description: "Tope de consultas a MeLi por corrida y tienda; lo que no cabe sigue en la siguiente"
   - id: dry_run
     type: BOOL
     defaults: false
@@ -51,6 +59,8 @@ tasks:
         env:
           MODO: "detectar"
           EDADES: "{{ inputs.edades }}"
+          FECHAS_F1: "{{ inputs.fechas_f1 ?? '' }}"
+          MAX_CASOS: "{{ inputs.max_casos }}"
           DRY_RUN: "{{ inputs.dry_run }}"
           ODOO_TARGET: "prod"
           CONFIRMAR_PROD: "SUSTITUIR"
@@ -79,6 +89,8 @@ tasks:
         env:
           MODO: "detectar"
           EDADES: "{{ inputs.edades }}"
+          FECHAS_F1: "{{ inputs.fechas_f1 ?? '' }}"
+          MAX_CASOS: "{{ inputs.max_casos }}"
           DRY_RUN: "{{ inputs.dry_run }}"
           ODOO_TARGET: "prod"
           CONFIRMAR_PROD: "SUSTITUIR"

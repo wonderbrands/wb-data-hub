@@ -31,7 +31,11 @@ from datetime import datetime, timedelta
 #   Fecha contable = fecha fiscal de la NC. Si el mes está cerrado -> PERIOD_LOCKED (no se mueve).
 #   Sin reembolso ni disputa en MeLi -> MANUAL_REVIEW (posible refactura).
 #   Reventa (DeRemate) entra con las mismas reglas (INCLUDE_RESALE).
-#   SIN sale_line_ids: la SO no se reabre a facturar.
+#   Vínculo con la SO (F-101 de Finanzas, 24-dic): ya publicada, cada línea de la NC se liga a la línea de venta de
+#     su factura (ligar_nc_a_so), como en Amazon y Walmart. Efecto en Odoo: la SO baja su cantidad facturada y puede
+#     volver a "por facturar". No produce otra factura: el 02 no factura una SO con factura viva, el 1a1 excluye MeLi
+#     desde el 1-jun y exige cero facturas, y el envío acordado (07) busca antes la C-ENVIO en las facturas publicadas.
+#     Se apaga con LIGAR_SO=false.
 #   R Refacturación (Finanzas, 18-nov) · MLNC · 401.01.006, sin costo y sin reverso de cobro:
 #     * la NC relaciona una F1 de refactura (factura cargada con todo su ingreso en 401.01.006, ver
 #       corregir_cfdi_factura.py MODO=refactura);
@@ -39,7 +43,8 @@ from datetime import datetime, timedelta
 #   Reconsulta de la orden (fila 7, Finanzas 24-nov): si la NC relaciona una factura que no está en Odoo,
 #     se vuelve a pedir a MeLi la factura vigente (transaction_type=sale, solo lectura):
 #     * es la que relaciona la NC y trae relación 04 contra la de Odoo -> SUSTITUCIÓN: la factura de Odoo
-#       (público general, cancelada por MeLi ante el SAT) se cancela en Odoo y entra la F2 al diario MELI,
+#       (público general) se cancela en Odoo SOLO si el SAT la da por cancelada (status_sat; si no, F1_VIGENTE_SAT o
+#       SAT_SIN_RESPUESTA y se reintenta en la siguiente corrida) y entra la F2 al diario MELI,
 #       a nombre del receptor, ligada a la SO, con la venta y el costo ORIGINAL de la sustituida (sin
 #       recalcular, como el traslado) y su cobro / salida conciliados; después se registra la NC;
 #     * MeLi solo devuelve la factura que ya está en Odoo -> REFACTURA_WAIT_F1: falta el XML del SAT de la F1;
@@ -74,6 +79,8 @@ for _p in (os.path.join(_HERE, '..', '..', 'billing_processes', 'mercadolibre'),
         sys.path.insert(0, os.path.abspath(_p))
         break
 from ml_stores import get_store_config
+sys.path.insert(0, _HERE)
+from status_sat import consultar_sat
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s',
                     handlers=[logging.StreamHandler(sys.stdout)])
@@ -156,6 +163,8 @@ SIN_REEMBOLSO_ORDERS = {o.strip() for o in os.getenv("SIN_REEMBOLSO_ORDERS", ","
 # (account.lock_exception, para todos o para este usuario). Apagado por defecto: Kestra sigue con el candado general.
 CANDADO_EXCEPCION = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
 RECONSULTA        = os.getenv("RECONSULTA", "false").strip().lower() == "true"
+LIGAR_SO          = os.getenv("LIGAR_SO", "true").strip().lower() == "true"   # NC ligada a la línea de la SO (F-101)
+SIN_LIGA          = "SIN_LIGA_SO"   # marca en error_log: la NC está en Odoo pero no se pudo ligar (se reintenta)
 ML_SALE_URL       = "https://api.mercadolibre.com/invoices/io/documents/stream/order/{order_id}/xml"
 JOURNAL_CODE_INV  = os.getenv("JOURNAL_CODE_INV", STORE.get('invoice_journal_code') or "MELI")   # F2 de la sustitución
 PARTNER_ID_PUBLICO_GENERAL = int(os.getenv("PARTNER_ID_PUBLICO_GENERAL", "13436"))
@@ -205,7 +214,7 @@ MAX_ERROR_RETRIES = int(os.getenv("MAX_ERROR_RETRIES", "2"))
 
 NS = {'cfdi': 'http://www.sat.gob.mx/cfd/4', 'tfd': 'http://www.sat.gob.mx/TimbreFiscalDigital'}
 RETRY_STATUSES = ('PENDING', 'REFUND_DRAFT', 'ERROR_BG', 'WAIT_INVOICE_IN_ODOO', 'PERIOD_LOCKED') + \
-                 (('UUID_MISMATCH', 'REFACTURA_WAIT_F1', 'NC_AS_INVOICE') if RECONSULTA else ())
+                 (('UUID_MISMATCH', 'REFACTURA_WAIT_F1', 'NC_AS_INVOICE', 'F1_VIGENTE_SAT', 'SAT_SIN_RESPUESTA') if RECONSULTA else ())
 
 
 class TimeoutTransport(xmlrpc.client.SafeTransport):
@@ -299,14 +308,19 @@ def ml_headers(db):
     return {'Authorization': f"Bearer {row[0]}"} if row else None
 
 
-def fetch_sale_document(headers, order_id):
+def fetch_sale_document(headers, order_id, fallas=None):
     """Reconsulta (fila 7): la factura vigente de la orden en MeLi. Solo lectura. Devuelve los bytes del
-    XML si es un CFDI de ingreso (tipo I), o None (404, error de red o documento que no es factura)."""
+    XML si es un CFDI de ingreso (tipo I), o None (404, error de red o documento que no es factura).
+    'fallas' (lista opcional) recibe los errores de red, 429 y 5xx: ahí None no significa "sin factura"."""
     for params in ({'transaction_type': 'sale'}, None):
         try:
             r = requests.get(ML_SALE_URL.format(order_id=order_id), headers=headers, params=params, timeout=30)
-        except requests.RequestException:
+        except requests.RequestException as e:
+            if fallas is not None:
+                fallas.append(type(e).__name__)
             return None
+        if fallas is not None and (r.status_code == 429 or r.status_code >= 500):
+            fallas.append(f"HTTP {r.status_code}")
         if r.status_code == 401:
             raise RuntimeError("Token de MeLi expirado (401) en la reconsulta")
         if r.status_code == 200:
@@ -357,6 +371,7 @@ def load_config(odoo):
         'acc_cxc': acc(ACCOUNT_CODE_CXC), 'acc_mp': acc(ACCOUNT_CODE_MP), 'acc_cents': acc(ACCOUNT_CODE_CENTS),
         'acc_fp_src': acc(ACCOUNT_CODE_FP_SRC), 'acc_fp_dst': acc(ACCOUNT_CODE_FP_DST),
         'bon_product': one('product.product', [('default_code', '=', BON_PRODUCT_CODE)], f"producto {BON_PRODUCT_CODE}"),
+        'envio_product': (odoo.call('product.product', 'search', [('default_code', '=', 'C-ENVIO')], limit=1) or [False])[0],
         'usages': {k for k, _ in fields['l10n_mx_edi_usage'].get('selection', [])},
         'pay_methods': {pm['code']: pm['id'] for pm in odoo.read('l10n_mx_edi.payment.method', [], ['code'])},
     }
@@ -444,7 +459,7 @@ def load_context(odoo, db, recs):
     ctx = {'so_by_ref': {s['channel_order_reference']: s for s in sos},
            'inv_by_uuid': {(i['l10n_mx_edi_cfdi_uuid'] or '').upper(): i for i in invs},
            'by_origin': {}, 'lines': {}, 'receivable_acc': {}, 'refunds': refunds, 'nc_uuid_moves': {},
-           'returns': {}, 'evidence': refund_evidence(db, refs), 'mlrem': {}}
+           'returns': {}, 'evidence': refund_evidence(db, refs), 'mlrem': {}, 'odoo': odoo}
     for m in mlrem:
         ctx['mlrem'].setdefault(m['invoice_origin'], []).append(m['name'])
     for m in nc_uuid_moves:
@@ -506,6 +521,32 @@ def load_intermediate(uuid):
     return None
 
 
+def sat_state(odoo, inv):
+    """Estado ante el SAT de una factura de MeLi, con su XML adjunto: Vigente | Cancelado | No Encontrado |
+    SIN_XML | ERROR. Solo lectura. También lo usa sustituciones_relacion04.py."""
+    att = odoo.read('ir.attachment', [('res_model', '=', 'account.move'), ('res_id', '=', inv['id']),
+                                      ('name', '=ilike', f"{inv['l10n_mx_edi_cfdi_uuid']}.xml")], ['datas'], limit=1)
+    if not att:
+        return "SIN_XML"
+    try:
+        root = ET.fromstring(base64.b64decode(att[0]['datas']))
+        r = consultar_sat({"rfc_emisor": root.find('cfdi:Emisor', NS).get('Rfc'), "rfc_receptor": root.find('cfdi:Receptor', NS).get('Rfc'),
+                           "total": root.get('Total'), "uuid": root.find('.//tfd:TimbreFiscalDigital', NS).get('UUID'),
+                           "sello_ultimos_8": (root.get('Sello') or '')[-8:]})
+        return r.get("estado") or "ERROR"
+    except Exception as e:
+        return f"ERROR: {str(e)[:80]}"
+
+
+def sat_permite_sustituir(odoo, inv):
+    """Regla de Finanzas: la F1 se cancela en Odoo solo si el SAT la da por cancelada. FAIL-CLOSED: sin una
+    respuesta clara no se toca. Devuelve (True, None, estado) o (False, status, estado)."""
+    sat = sat_state(odoo, inv)
+    if sat == "Cancelado":
+        return True, None, sat
+    return False, "F1_VIGENTE_SAT" if sat == "Vigente" else "SAT_SIN_RESPUESTA", sat
+
+
 def plan_other_invoice(rec, base, other, ctx, cfg):
     """La NC relaciona una factura que no está en Odoo, pero la SO sí tiene factura publicada.
     Reconsulta (fila 7): se decide con la factura vigente que devuelve MeLi para la orden."""
@@ -557,8 +598,12 @@ def plan_other_invoice(rec, base, other, ctx, cfg):
     if locked:
         return {**plan, 'status': 'PERIOD_LOCKED', 'error': f"Sustitución: F2 del {f2['date']} / {pg['name']} del {pg['date']}; "
                                                            f"periodo cerrado (bloqueo {cfg['lock_date']})"}
+    ok, status, sat = sat_permite_sustituir(ctx['odoo'], pg)
+    if not ok:
+        return {**plan, 'status': status, 'error': f"Sustitución{chain}: {pg['name']} no se cancela en Odoo porque el SAT la da como "
+                                                   f"'{sat}'; {f2['serie']}-{f2['folio']} espera a que MeLi la cancele"}
     return {**plan, 'status': 'SUBSTITUTION',
-            'error': f"Sustitución (relación 04){chain}: {pg['name']} (público general, cancelada por MeLi ante el SAT) se cancela; entra "
+            'error': f"Sustitución (relación 04){chain}: {pg['name']} (público general, cancelada ante el SAT) se cancela; entra "
                      f"{f2['serie']}-{f2['folio']} a {f2['rfc']} del {f2['date']} con su venta y costo; después se registra la NC"}
 
 
@@ -684,6 +729,8 @@ def substitute_invoice(odoo, rec, plan, cfg):
             raise RuntimeError(f"Sustitución a medias: la F2 {f2_name} no tiene anotadas las contrapartidas; revisar a mano")
         raw = notes[0]['body'].split(SUB_NOTE, 1)[1]
         cps = json.loads(raw[:raw.rindex('}') + 1].replace('&quot;', '"'))
+        if pg_state == 'draft':   # se cortó entre regresarla a borrador y cancelarla
+            odoo.call('account.move', 'button_cancel', [pg['id']])
     # Publicar la F2 sin que Odoo recalcule el costo (como el traslado) y volver a conciliar cobro y salida
     if odoo.one('account.move', f2_id, ['state'])['state'] == 'draft':
         odoo.call('account.move', 'action_post', [f2_id], retry=False, context={'move_reverse_cancel': True})
@@ -1041,6 +1088,77 @@ def nombre_nc_libre(odoo, refund_id):
     return alt
 
 
+def destinos_so(nc_lines, inv_lines, envio_id):
+    """{línea de la NC: línea de venta}. Cada línea va a la línea de venta de su mismo producto en la factura.
+    Una bonificación o cancelación parcial (servicio) va a una línea de producto de la factura, cada una a una
+    distinta: cuenta 1 unidad por línea de venta, nunca más (criterio aprobado por Finanzas en Amazon). La línea de
+    envío del CFDI, que la factura no liga a la SO, tampoco se liga aquí, salvo que la NC sea solo del envío."""
+    ligadas = [ln for ln in inv_lines if ln['sale_line_ids'] and ln['product_id']]
+    propias = {ln['product_id'][0]: ln['sale_line_ids'][0] for ln in reversed(ligadas)}
+    libres = [ln['sale_line_ids'][0] for ln in ligadas if ln['product_id'][0] != envio_id]
+    de_factura = {ln['product_id'][0] for ln in inv_lines if ln['product_id']}
+    out, sin_destino = {}, []
+    usadas = {ln['sale_line_ids'][0] for ln in nc_lines if ln['sale_line_ids']}
+    for ln in nc_lines:
+        pid = ln['product_id'][0] if ln['product_id'] else None
+        if ln['sale_line_ids']:
+            continue
+        if pid in propias:
+            # Mismo producto en dos líneas de la factura: primero una línea de venta que la NC no haya usado
+            iguales = [x['sale_line_ids'][0] for x in ligadas if x['product_id'][0] == pid]
+            out[ln['id']] = next((x for x in iguales if x not in usadas), propias[pid])
+            usadas.add(out[ln['id']])
+        else:
+            sin_destino.append((ln['id'], pid == envio_id and pid in de_factura))
+    for ln_id, es_envio in sin_destino:
+        if es_envio and usadas:
+            continue
+        libre = next((x for x in libres if x not in usadas), None)
+        if libre:
+            out[ln_id] = libre
+            usadas.add(libre)
+    return out
+
+
+def ligar_nc_a_so(odoo, cfg, nc_id, inv_id):
+    """Liga la NC YA PUBLICADA a la línea de venta (F-101): el asiento, el costo y la conciliación no cambian. Antes
+    de publicar no: Odoo recalcularía el costo con la SO. Idempotente. Devuelve '' si quedó ligada, o el motivo."""
+    if not LIGAR_SO:
+        return ''
+    campos = ['id', 'product_id', 'sale_line_ids']
+    prod = [('display_type', '=', 'product')]
+    try:
+        nc_lines = odoo.read('account.move.line', [('move_id', '=', nc_id), *prod], campos)
+        inv_lines = odoo.read('account.move.line', [('move_id', '=', inv_id), *prod], campos)
+        if not any(ln['sale_line_ids'] for ln in inv_lines):
+            # F1 de una refactura: se carga sin línea de venta a propósito (la venta la lleva la F2)
+            return "La factura no está ligada a la SO: la NC queda ligada solo a su factura"
+        for ln_id, sale_line in destinos_so(nc_lines, inv_lines, cfg.get('envio_product')).items():
+            odoo.call('account.move.line', 'write', [ln_id], {'sale_line_ids': [(4, sale_line)]})
+        if not odoo.call('account.move.line', 'search_count', [('move_id', '=', nc_id), ('sale_line_ids', '!=', False), *prod]):
+            return f"{SIN_LIGA}: ninguna línea de la NC quedó ligada a la SO"
+    except Exception as e:   # la NC ya está registrada y conciliada: no se marca como error, se reintenta la liga
+        return f"{SIN_LIGA}: {str(e)[:300]}"
+    return ''
+
+
+def reintentar_ligas(odoo, db, cfg):
+    """NC ya registradas cuya liga a la SO falló en una corrida anterior."""
+    cur = db.cursor()
+    cur.execute(f"""SELECT id, odoo_refund_id, odoo_invoice_id FROM {NC_TABLE} WHERE marketplace = %s AND error_log LIKE %s
+                    AND status IN ('ODOO_CREDITED', 'ODOO_CREDITED_CHECK') ORDER BY id LIMIT 100""", (MKP_MARKETPLACE, SIN_LIGA + '%'))
+    rows = cur.fetchall()
+    ligadas = 0
+    for rec_id, nc_id, inv_id in rows:
+        nota = ligar_nc_a_so(odoo, cfg, nc_id, inv_id)
+        if not nota.startswith(SIN_LIGA):
+            cur.execute(f"UPDATE {NC_TABLE} SET error_log = %s WHERE id = %s", (nota or None, rec_id))
+            db.commit()
+            ligadas += 1
+    cur.close()
+    return f"{ligadas} de {len(rows)}"
+
+
 def execute_plan(odoo, db, rec, plan, cfg):
     """Crea (o retoma), ajusta al XML, adjunta, publica, aplica el cobro y deja log."""
     inv, uuid, xml = plan['inv'], rec['cfdi_uuid'], plan['xml']
@@ -1115,6 +1233,9 @@ def execute_plan(odoo, db, rec, plan, cfg):
         reconcile_lines(odoo, [refund_id, cobro], cxc)
         notes.append(f"reverso de cobro ${amount:,.2f} en {ACCOUNT_CODE_MP}")
     status = 'ODOO_CREDITED' if abs(residual(odoo, refund_id, cxc)) < 0.005 else 'ODOO_CREDITED_CHECK'
+    liga = ligar_nc_a_so(odoo, cfg, refund_id, inv['id'])
+    if LIGAR_SO:
+        notes.append(liga or "ligada a la línea de la SO")
     if plan['op_class'] == 'B' and plan['so']:                    # 4) retorno WH/DEV ya reclasificado -> concilia 107.06.001
         notes += link_returns_to_nc(odoo, cfg, plan['so']['id'], plan['so']['name'])   # retornos reclasificados antes
         sweep_returns(odoo, cfg, db, [rec['mkp_order_id']], out_notes=notes)                # retornos aún sin reclasificar
@@ -1129,7 +1250,7 @@ def execute_plan(odoo, db, rec, plan, cfg):
 
     return status, {'odoo_refund_id': refund_id, 'odoo_refund_name': refund['name'], 'odoo_invoice_id': inv['id'],
                     'odoo_so_name': plan['so']['name'] if plan['so'] else None, 'operation_class': plan['op_class'],
-                    'invoice_payment_state': inv['payment_state']}, refund, notes, tax_adjusted
+                    'invoice_payment_state': inv['payment_state'], 'error_log': liga or None}, refund, notes, tax_adjusted
 
 
 def set_status(db, rec_id, status, error_log=None, bump_retry=False, **fields):
@@ -1140,6 +1261,20 @@ def set_status(db, rec_id, status, error_log=None, bump_retry=False, **fields):
     cur.execute(f"UPDATE {NC_TABLE} SET {', '.join(sets)} WHERE id = %s", (status, error_log, *fields.values(), rec_id))
     db.commit()
     cur.close()
+
+
+def anotar_sustitucion(db, order_id, so_name, f2_uuid, status, note):
+    """Control de sustituciones (marketplace MERCADO_LIBRE_SUST*): lo leen la alerta diaria y el repaso de pendientes."""
+    try:
+        cur = db.cursor()
+        cur.execute("""INSERT INTO finance.mkp_billing_prod (marketplace, mkp_order_id, odoo_so_name, cfdi_uuid, status, error_log, processed_at)
+                       VALUES (%s, %s, %s, %s, %s, %s, UTC_TIMESTAMP())
+                       ON DUPLICATE KEY UPDATE status = VALUES(status), error_log = VALUES(error_log), processed_at = UTC_TIMESTAMP()""",
+                    (MKP_MARKETPLACE.replace('MERCADO_LIBRE', 'MERCADO_LIBRE_SUST', 1), order_id, so_name, f2_uuid, status, (note or '')[:2000]))
+        db.commit()
+        cur.close()
+    except MySQLdb.OperationalError as e:
+        log.warning(f"{order_id}: no se pudo anotar el control de la sustitución ({e})")
 
 
 def fetch_records(db, limit, exclude_ids):
@@ -1187,6 +1322,8 @@ STATUS_LABEL = {   # estado del proceso, en el lenguaje del listado para Finanza
     'AMOUNT_EXCEEDS_INVOICE': 'Tope (excede la factura)', 'INVOICE_CANCELLED_IN_ODOO': 'Factura cancelada en Odoo',
     'ALREADY_ODOO_CREDITED': 'UUID ya en Odoo (otra NC)', 'TOTAL_DIFF': 'Diferencia de total', 'ERROR': 'Error al planear',
     'REGISTERED': 'Ya registrada', 'MLREM_DOUBLE_EGRESS': 'Doble egreso con NC fuera de MeLi (MLREM)',
+    'F1_VIGENTE_SAT': 'Sustitución en espera: la factura original sigue vigente ante el SAT',
+    'SAT_SIN_RESPUESTA': 'Sustitución en espera: el SAT no confirmó el estado de la original',
     'SUBSTITUTION': 'Sustitución: entra la F2 y después la NC', 'REFACTURA_WAIT_F1': 'Refactura: falta el XML del SAT de la F1',
     'NC_AS_INVOICE': 'NC cargada como factura (corregir CFDI)'}
 CSV_COLUMNS = ['Orden ML', 'Tipo de orden', 'NC Mercado Libre', 'UUID NC', 'Fecha NC (fiscal)', 'Subtotal', 'IVA', 'Total',
@@ -1287,6 +1424,9 @@ def main():
                 except Exception as e:
                     status, retry = classify_error(e)
                     set_status(db, rec['id'], status, f"Sustitución: {e}"[:2000], bump_retry=retry)
+                    # Si quedó a medias (F2 en borrador o F1 ya cancelada) el 06 no la vuelve a ver: la termina
+                    # sustituciones_relacion04.py, que retoma los ERROR de su tabla de control
+                    anotar_sustitucion(db, rec['mkp_order_id'], plan['pg']['invoice_origin'], plan['f2']['uuid'], 'ERROR', str(e))
                     log.error(f"[{status}] {tag} sustitución: {str(e)[:500]}")
                     bump(status)
                     continue
@@ -1314,7 +1454,7 @@ def main():
             try:
                 set_status(db, rec['id'], 'PROCESSING')
                 status, fields, refund, notes, tax_adj = execute_plan(odoo, db, rec, plan, cfg)
-                set_status(db, rec['id'], status, None, **fields)
+                set_status(db, rec['id'], status, **fields)
                 log.info(f"[OK] {tag} -> {refund['name']} {plan['journal']} tipo {plan['op_class']} {plan['account_code']} | {status} | "
                          f"{', '.join(notes)}{' | IVA ajustado al XML' if tax_adj else ''}")
                 bump(status)
@@ -1324,6 +1464,8 @@ def main():
                 log.error(f"[{status}] {tag}: {str(e)[:500]}")
                 bump(status)
 
+    if RUN_MODE != "preflight" and LIGAR_SO:
+        counts['ligas a la SO reintentadas'] = reintentar_ligas(odoo, db, cfg)
     # retornos WH/DEV: en preflight solo se cuentan; en orders/pending se reclasifican
     counts['retornos'] = sweep_returns(odoo, cfg, db, ONLY_ORDER_IDS or None, dry=RUN_MODE == "preflight")
     if csv_file:
