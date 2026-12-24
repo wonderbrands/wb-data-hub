@@ -35,7 +35,9 @@ Una cancelacion rechazada (PAC u Odoo) se reintenta en la siguiente corrida:
 varios rechazos son pasajeros (305, 708, 302; F-147). A los MAX_RECHAZOS deja de
 pedirse y avisa por Slack. La cuenta vive en la fila CANCELACION:<factura>
 (marketplace WALMART_DOBLES). Para insistir: --pedidos o --autorizadas.
-Al vencer la regla, si hay dobles avisa por Slack que solo esta reportando.
+Al vencer la regla, si hay dobles avisa por Slack que solo esta reportando. Las
+cancelaciones que ya se habian pedido si se terminan (cerrar el asiento cuando el
+SAT la acepto e importar los CFDI); no se pide ninguna nueva.
 
 Dobles sin fila DOBLE_CFDI (Finanzas, F-140 h): si la venta ya tenia el CFDI de
 Walmart en Odoo cuando se armo la tabla, nunca paso por 03 y 07 no la veia. Se
@@ -276,6 +278,7 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=True, rechazadas=N
         {'fields': ['invoice_date', 'invoice_origin', 'partner_id', 'l10n_mx_edi_cfdi_state']})}
     for f in ajenas:
         f['invoice_date'] = str(info[f['id']]['invoice_date'] or '')
+        f['ya_pedida'] = info[f['id']]['l10n_mx_edi_cfdi_state'] in ('cancel_requested', 'cancel')
     for f in ajenas:
         x = info[f['id']]
         if f['state'] != 'posted':
@@ -291,7 +294,7 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=True, rechazadas=N
         if x['l10n_mx_edi_cfdi_state'] not in ('sent', 'cancel_requested', 'cancel'):
             return ajenas, [], f"{f['name']}: SIN_CFDI ({x['l10n_mx_edi_cfdi_state']})"
     # Las que habria que pedir al SAT ahora (las ya pedidas siguen su camino).
-    por_pedir = [f for f in ajenas if info[f['id']]['l10n_mx_edi_cfdi_state'] == 'sent']
+    por_pedir = [f for f in ajenas if not f['ya_pedida']]
     if rechazadas is not None:
         for f in por_pedir:
             if f['name'] in rechazadas:
@@ -428,9 +431,12 @@ def leer(odoo, inv_id):
                            {'fields': ['name', 'state', 'l10n_mx_edi_cfdi_state', 'payment_state']})[0]
 
 
-def cancelar(odoo, f, uuids_wm, autorizacion):
-    """Devuelve (estado, detalle)."""
+def cancelar(odoo, f, uuids_wm, autorizacion, pedir=True):
+    """Devuelve (estado, detalle). Con pedir=False solo termina una cancelacion que
+    ya se habia solicitado."""
     est = leer(odoo, f['id'])
+    if est['l10n_mx_edi_cfdi_state'] == 'sent' and not pedir:
+        return 'EN_CANCELACION', 'la solicitud ya no esta en curso y la regla vencio: no se pide otra'
     if est['l10n_mx_edi_cfdi_state'] == 'sent':
         solicitar_cancelacion(odoo, f['id'])
         est = leer(odoo, f['id'])
@@ -579,7 +585,7 @@ def main():
     db = get_db_connection()
     odoo = OdooModelProxy()
     lock = candado(odoo)
-    catalogos = cargar_catalogos(odoo) if aplicar else None
+    catalogos = cargar_catalogos(odoo) if args.aplicar else None
     por_so = filas_de_so(db, pedidos)
     log.info(f"SO con DOBLE_CFDI: {len(por_so)} | candado de periodo: {lock or 'sin candado'}")
 
@@ -588,7 +594,7 @@ def main():
         log.warning('Odoo acaba de rechazar un segundo CFDI nominativo por pedido: no se cancelan SO con varios')
     rechazadas = None if (pedidos or autorizadas is not None) else leer_rechazadas(db)
 
-    filas, hechas, stats, cache = [], 0, Counter(), {}
+    filas, hechas, stats, cache, terminadas = [], 0, Counter(), {}, 0
     for so_name in sorted(por_so):
         d = por_so[so_name]
         base = {'so': so_name, 'pedidos': ','.join(sorted(d['pedidos']))}
@@ -601,7 +607,9 @@ def main():
             continue
         if not motivo and autorizadas is not None and any(f['name'] not in autorizadas for f in ajenas):
             motivo = 'NO_ESTA_EN_LISTA_DE_FINANZAS'
-        if not motivo and ajenas and not regla_vigente and autorizadas is None:
+        # Regla vencida: solo se termina lo que ya se habia pedido al SAT.
+        terminar = args.aplicar and not aplicar and bool(ajenas) and all(f.get('ya_pedida') for f in ajenas)
+        if not motivo and ajenas and not regla_vigente and autorizadas is None and not terminar:
             motivo = f"REGLA_VENCIDA ({REGLA_HASTA})"
         info_f = [dict(base, factura=f['name'], total=a_float(f['amount_total']), fecha=f.get('invoice_date', ''))
                   for f in ajenas] \
@@ -611,7 +619,7 @@ def main():
                 filas.append(dict(x, estado='NO_SE_CANCELA', detalle=motivo))
             log.info(f"{so_name}: no se cancela: {motivo}")
             continue
-        if not aplicar:
+        if not aplicar and not terminar:
             for x in info_f:
                 filas.append(dict(x, estado='A_CANCELAR' if ajenas else 'SIN_FACTURA_QUE_CANCELAR',
                                   detalle=f"{len(por_importar)} CFDI de Walmart por importar"))
@@ -621,11 +629,12 @@ def main():
                 filas.append(dict(x, estado='TOPE', detalle=''))
             continue
         hechas += 1
+        terminadas += terminar
         uuids_wm = {normalizar_uuid(f['cfdi_uuid']) for f in d['filas']}
         estados = []
         for f in ajenas:
             try:
-                estado, detalle = cancelar(odoo, f, uuids_wm, autorizacion)
+                estado, detalle = cancelar(odoo, f, uuids_wm, autorizacion, pedir=aplicar)
                 if estado == 'ERROR':   # el PAC no acepto la solicitud
                     detalle = f"{rechazo_en_odoo(odoo, f['id'])} | {detalle}".strip(' |')
                     guardar_rechazo(db, so_name, f['name'], detalle)
@@ -665,11 +674,11 @@ def main():
     resumen = Counter(r['estado'] for r in filas)
     for k, n in sorted(resumen.items()):
         log.info(f"  {k:<28} {n:>5}")
-    correo = aplicar and escribir_correo(filas)
+    correo = (aplicar or (terminadas and resumen.get('CANCELADA'))) and escribir_correo(filas)
     # Regla vencida: no hay correo a Finanzas, pero el CSV queda en la ejecucion
     # de Kestra y Slack avisa (antes se quedaba en simulacion sin decir nada).
     vencida = args.aplicar and not aplicar
-    escribir_reporte(filas, aplicar, correo or vencida or bool(sin_fila))
+    escribir_reporte(filas, aplicar or terminadas, correo or vencida or bool(sin_fila))
     if sin_fila and args.aplicar:
         notify_slack(f"Walmart 07: {len(sin_fila)} factura(s) a publico general vivas por "
                      f"${sum(r['total'] for r in sin_fila):,.2f} en SO que ya tienen su CFDI de Walmart en WALM. "
@@ -679,7 +688,8 @@ def main():
                     if r.get('factura') and r['estado'] != 'DOBLE_SIN_FILA'}
         listas = {r['factura'] for r in filas if r.get('factura') and 'REGLA_VENCIDA' in (r.get('detalle') or '')}
         notify_slack(f"Walmart 07 (dobles): la regla de Finanzas para cancelar dobles vencio el {REGLA_HASTA}. "
-                     f"Desde entonces 07 SOLO REPORTA: no cancela ninguna factura. Hoy hay {len(por_so)} SO con "
+                     f"Desde entonces 07 SOLO REPORTA: no pide cancelaciones nuevas (termino {terminadas} que ya "
+                     f"estaban pedidas). Hoy hay {len(por_so)} SO con "
                      f"doble y {len(facturas)} factura(s) a publico general por ${sum(facturas.values()):,.2f}; "
                      f"{len(listas)} cumplian las validaciones. Falta que Finanzas defina la regla de 2027 "
                      f"(detalle en {ARCHIVO_CSV}).")
@@ -687,7 +697,7 @@ def main():
         log.info(f"Correo para Finanzas: {os.path.join(REPORTE_DIR, ARCHIVO_HTML)}")
     errores = resumen.get('ERROR', 0) + resumen.get('ERROR_AL_EVALUAR', 0) \
         + sum(1 for r in filas if r.get('importacion') not in (None, 'creada', 'adoptada'))
-    if aplicar and (resumen.get('CANCELADA') or errores):
+    if (aplicar or terminadas) and (resumen.get('CANCELADA') or errores):
         notify_slack(f"Walmart 07 (dobles): canceladas={resumen.get('CANCELADA', 0)} "
                      f"en_cancelacion={resumen.get('EN_CANCELACION', 0)} "
                      f"importadas={sum(1 for r in filas if r.get('importacion') in ('creada', 'adoptada'))} "

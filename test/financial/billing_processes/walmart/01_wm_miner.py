@@ -65,6 +65,9 @@ intentos cuenta como abierto: vuelve a su pendiente y conserva el contador.
 
 Variables:
   WM_START_DATE  AAAA-MM-DD. Vacio = dia 1 del mes anterior (CDMX).
+  WM_ABIERTAS_DESDE  AAAA-MM-DD (2026-11-01). Las ventas anteriores a la ventana
+                 y posteriores a esta fecha que sigan abiertas se reevaluan en
+                 cada corrida; las cerradas no. Lo mas viejo es del barrido.
   WM_END_DATE    AAAA-MM-DD exclusivo. Vacio = sin tope.
   WM_SOLO_PEDIDOS  lista de customer_order_id separada por comas: solo esos
                  pedidos, sin importar la fecha (reemplazos de CFDI, barrido).
@@ -87,7 +90,7 @@ from _wm_common import (configurar_log, log, banner, get_db_connection, notify_s
                         ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DESCARTADA,
                         ST_MANUAL_SERIE, SKUS_FACTURA_MANUAL, USAR_CRAWLER, PRE_RECIBIDO,
                         ST_WM_CANCELADO, ST_WM_CANCELADO_PARCIAL, PRE_CON_ERROR,
-                        ST_ERROR, MAX_REINTENTOS,
+                        ST_ERROR, MAX_REINTENTOS, ST_WM_NO_VIGENTE,
                         precfdi_por_linea, cfdis_ligados_por_linea, recibidos_por_linea,
                         peticiones_por_orden, es_linea_propia, SUFIJO_RESTO,
                         inicio_de_mes, a_float, a_json, normalizar_uuid, lotes, a_datetime,
@@ -101,6 +104,8 @@ if not WM_START_DATE:
 WM_END_DATE = os.getenv('WM_END_DATE', '').strip() or None
 SOLO_PEDIDOS = sorted({p.strip() for p in os.getenv('WM_SOLO_PEDIDOS', '').split(',') if p.strip()})
 
+ABIERTAS_DESDE = os.getenv('WM_ABIERTAS_DESDE', '2026-11-01').strip()
+
 ESTADO_VIGENTE = 'CON_XML_PDF'
 
 
@@ -108,7 +113,24 @@ ESTADO_VIGENTE = 'CON_XML_PDF'
 # LECTURAS
 # =============================================================================
 
-def leer_ftm(cur):
+def pedidos_abiertos_viejos(cur):
+    """Pedidos con una fila abierta cuya venta ya salio de la ventana (el 1-ene las
+    de noviembre). Sin esto dejan de revisarse y no se facturan nunca. Cuenta
+    tambien el CFDI cancelado en el SAT: puede llegar su reemplazo."""
+    abiertos = REFRESCABLES + (ST_WM_NO_VIGENTE,)
+    cur.execute(f"""
+        SELECT DISTINCT SUBSTRING_INDEX(mkp_order_id, ':', 1) AS pedido FROM {TBL_BILLING}
+        WHERE marketplace = %s
+          AND (status IN ({','.join(['%s'] * len(abiertos))})
+               OR (status = %s AND COALESCE(retry_count_loader, 0) < %s))
+          AND JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.order_date')) >= %s
+          AND JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.order_date')) < %s
+    """, (MARKETPLACE, *abiertos, ST_ERROR, MAX_REINTENTOS, ABIERTAS_DESDE, WM_START_DATE))
+    return sorted(r['pedido'] for r in cur.fetchall())
+
+
+def leer_ftm(cur, pedidos=None):
+    pedidos = pedidos or SOLO_PEDIDOS
     sql = """
         SELECT customer_order_id, purchase_order_id, so_prime_line_sub_line_no AS iderp,
                so, sku, quantity, price_without_tax_amount, tax_amount, price_amount,
@@ -117,11 +139,11 @@ def leer_ftm(cur):
         WHERE type = 'Order' AND order_date >= %s
     """
     params = [WM_START_DATE]
-    if SOLO_PEDIDOS:
+    if pedidos:
         # Pedidos puntuales fuera de la ventana (reemplazos de CFDI, barrido).
         sql = sql.replace('AND order_date >= %s',
-                          f"AND customer_order_id IN ({','.join(['%s'] * len(SOLO_PEDIDOS))})")
-        params = list(SOLO_PEDIDOS)
+                          f"AND customer_order_id IN ({','.join(['%s'] * len(pedidos))})")
+        params = list(pedidos)
     elif WM_END_DATE:
         sql += " AND order_date < %s"
         params.append(WM_END_DATE)
@@ -495,6 +517,11 @@ def main():
     cur = db.cursor(dictionary=True)
 
     ordenes = leer_ftm(cur)
+    if not SOLO_PEDIDOS:
+        viejos = [p for p in pedidos_abiertos_viejos(cur) if p not in ordenes]
+        for chunk in lotes(viejos, 500):
+            ordenes.update(leer_ftm(cur, chunk))
+        log.info(f"Ventas anteriores a {WM_START_DATE} que siguen abiertas y se reevaluan: {len(viejos)}")
     pedidos = list(ordenes.keys())
     log.info(f"FTM: {sum(len(v) for v in ordenes.values())} lineas en {len(pedidos)} ordenes.")
     if not pedidos:
