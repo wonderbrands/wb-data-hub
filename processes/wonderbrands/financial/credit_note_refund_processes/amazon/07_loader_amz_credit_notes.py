@@ -41,6 +41,8 @@ ESTADOS
                        registra igual y error_log lleva la alerta
                        ALERTA_FACTURA_MAL_REGISTRADA (barrido de facturas).
   NO_INVOICE / NO_SO   sin factura publicada o sin SO en Odoo. 06 la reevalua
+  NC_FINANZAS          la factura no estaba en la tabla de facturacion y
+                       Finanzas ya emitio su NC: no se emite otra (final)
   CLASSIFIED + causa   espera y se reintenta en cada corrida:
                        FACTURA_NO_PUBLICADA   la factura no esta publicada
                        FACTURA_SIN_CFDI       la factura no tiene UUID (en
@@ -56,6 +58,10 @@ ESTADOS
                        FACTURA_GLOBAL, EGRESO_NO_VIGENTE
   ERROR              fallo de Odoo. Para reintentar: regresarla a CLASSIFIED
                        (la revalidacion por ref impide duplicar)
+
+PROMOCION DE AMAZON (correos de Jero, 13-nov y 24-dic-2026)
+  Si 06 partio el reembolso (raw_json.clasificacion.promo), la NC va por la
+  parte del cliente. La de Amazon revierte el AUTOPROMO y la registra 08.
 
 COMO SE ARMA LA NC
   A  diario DEV, ingreso 402.01.003. El costo regresa a la 205.06.003 y se
@@ -223,6 +229,15 @@ def fetch_clasificadas(db_conn):
         r['envio'] = a_float(importes.get('envio'))
         r['producto'] = a_float(importes.get('producto', r['total']))
         r['ref'] = f"{NC_PREFIX}{r['mkp_order_id']}:{r['mp_refund_id']}"
+        r['sin_billing'] = bool(clasificacion.get('sin_billing'))
+        # Con promocion de Amazon la NC solo lleva la parte del cliente.
+        r['reembolso'], r['promo'] = r['total'], 0.0
+        promo = clasificacion.get('promo')
+        if promo and r['total'] > 0:
+            factor = a_float(promo['cliente']) / r['total']
+            r['total'], r['promo'] = a_float(promo['cliente']), a_float(promo['amazon'])
+            r['envio'] = round(r['envio'] * factor, 2)
+            r['producto'] = round(r['total'] - r['envio'], 2)
     if ORDER_IDS:
         rows = [r for r in rows if r['mkp_order_id'] in ORDER_IDS]
     elif QUOTA_TIPO is not None:
@@ -439,6 +454,19 @@ def elegir_factura(r, facturas, ncs, es_b2b):
     return None, ('MANUAL_REVIEW', f"DIFERENCIA_SIN_EXPLICACION: reembolso {r['total']:,.2f} "
                                    f"mayor que la factura, sin promocion de Amazon en "
                                    f"las tablas: {detalle}"), None
+
+
+def nc_de_finanzas(r, facturas, ncs, factura):
+    """Factura fuera de la tabla de facturacion: la NC que Finanzas ya emitio
+    por este reembolso (ligada a la factura, mismo importe, sin la ref del
+    flujo), o None. Evita una segunda NC y saca la orden del backlog."""
+    ids = {factura['id']} if factura else {f['id'] for f in facturas}
+    suyas = [nc for nc in ncs if nc['state'] == 'posted' and nc.get('name')
+             and nc['reversed_entry_id'] and nc['reversed_entry_id'][0] in ids
+             and not (nc.get('ref') or '').startswith(NC_PREFIX)
+             and abs(a_float(nc['amount_total']) - r['total']) <= TOLERANCIA_TOTAL]
+    # La mas nueva: la mas vieja suele ser la de la refacturacion del portal.
+    return max(suyas, key=lambda nc: nc['id']) if suyas else None
 
 
 def linea_servicio(cat, codigo, nombre, total, cuenta, impuesto):
@@ -773,8 +801,11 @@ def postear_log(odoo, nc, r, so, factura, egreso, costo, cobrada):
         f"Orden: {r['mkp_order_id']} | SO: {so['name']}",
         f"Refund ID: {r['raw'].get('refund_id') or r['mp_refund_id']}",
         f"Tipo {r['refund_type']} | {'Business' if egreso else 'regular'} | {r['ml_transaction_type']}",
-        f"Reembolso de Amazon: {r['total']:,.2f} (producto {r['producto']:,.2f}, "
-        f"envio {r['envio']:,.2f}) | NC: {a_float(nc['amount_total']):,.2f}",
+        f"Reembolso de Amazon: {r['reembolso']:,.2f}"
+        + (f" = {r['total']:,.2f} del cliente + {r['promo']:,.2f} de promocion de Amazon "
+           f"(revierte el AUTOPROMO)" if r['promo'] else '')
+        + f" (NC: producto {r['producto']:,.2f}, envio {r['envio']:,.2f}) | "
+          f"NC: {a_float(nc['amount_total']):,.2f}",
         f"Settlement: {lib.get('settlement_id') or 'aun retenido por Amazon'}",
         f"Factura de origen: {factura['name']} | UUID {factura['l10n_mx_edi_cfdi_uuid'] or 'n/d'} | "
         f"{'ya cobrada' if cobrada else 'sin cobrar'} al registrar la NC",
@@ -804,8 +835,8 @@ def procesar(odoo, db_conn, r, cat, resultados):
             'tipo': r['refund_type'], 'canal': r['canal'], 'solo_envio': int(r['solo_envio']),
             'so': r['odoo_so_name'], 'so_estado': '', 'factura': '', 'factura_estado': '',
             'factura_uuid': '', 'factura_total': '', 'factura_debe': '',
-            'factura_cobrada': '', 'reembolso_amazon': r['total'], 'producto': r['producto'],
-            'envio': r['envio'], 'nc': '', 'nc_total': '', 'diferencia': '', 'fecha': '',
+            'factura_cobrada': '', 'reembolso_amazon': r['reembolso'], 'promo_amazon': r['promo'],
+            'producto': r['producto'], 'envio': r['envio'], 'nc': '', 'nc_total': '', 'diferencia': '', 'fecha': '',
             'cuenta_ingreso': '', 'impuesto': '', 'base': '', 'iva': '',
             'cuenta_costo': '', 'costo_importe': '', 'relacion_cfdi': '',
             'uuid': '', 'timbre': '', 'costo': '', 'so_ligada': '', 'ajuste_iva': '',
@@ -840,6 +871,10 @@ def procesar(odoo, db_conn, r, cat, resultados):
     ids = {f['id'] for f in facturas}
     ncs += [nc for nc in NC_EN_SECO if nc['reversed_entry_id'][0] in ids]
     factura, problema, alerta = elegir_factura(r, facturas, ncs, es_b2b)
+    ya = nc_de_finanzas(r, facturas, ncs, factura) if r['sin_billing'] else None
+    if ya:
+        return cerrar('NC_FINANZAS', f"YA_TIENE_NC: {ya['name']} de Finanzas contra "
+                                     f"{ya['reversed_entry_id'][1]}")
     if problema:
         return cerrar(*problema)
     if alerta:
@@ -1059,10 +1094,12 @@ def proyectar_08(db_conn, resultados):
     if not filas:
         return {}
     ventas = m08.ventas_en_amazon(db_conn, {x['order_id'] for x in filas})
+    depositos = m08.depositos_de(db_conn, {x['settlement_reembolso'] for x in filas})
     debe_de, conteo = {}, {}
     for x in filas:
         debe = debe_de.setdefault(x['factura'], a_float(x['factura_debe']))
-        accion = m08.decidir(None, ventas[x['order_id']], debe)
+        accion = m08.decidir(ventas[x['order_id']], debe,
+                             depositos.get(str(x['settlement_reembolso'])))
         if accion[0] == 'ESPERAR':
             x.update({'conciliacion_08': 'ESPERA: la NC queda abierta',
                       'motivo_08': f"{accion[1]}: {accion[2]}"})
@@ -1082,8 +1119,10 @@ def proyectar_08(db_conn, resultados):
                 conteo['ESPERA_SETTLEMENT'] = conteo.get('ESPERA_SETTLEMENT', 0) + 1
                 continue
             partes.append(f"reverso {resto:,.2f} en AMAZON SETTLEMENT")
+            if x['promo_amazon']:
+                partes.append(f"AUTOPROMO {x['promo_amazon']:,.2f} en reversa")
             x.update({'reverso_settlement': x['settlement_reembolso'], 'reverso_fecha': x['fecha']})
-            clave = 'REVERSO' if len(partes) == 1 else 'FACTURA + REVERSO'
+            clave = 'REVERSO' if partes[0].startswith('reverso') else 'FACTURA + REVERSO'
         x.update({'conciliacion_08': ' + '.join(partes), 'motivo_08': accion[1]})
         conteo[clave] = conteo.get(clave, 0) + 1
     return conteo
