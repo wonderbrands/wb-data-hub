@@ -3,7 +3,7 @@
 # Este script los junta en un correo diario a Finanzas (CSV adjunto) para que nada se quede atorado sin verse.
 # Solo lee MySQL (tablas de control). Sin casos nuevos no escribe archivos y el correo no sale.
 #   Facturas : TOTAL_DIFF y ORDER_NEVER_IN_ODOO de los últimos DIAS días (la diferencia no es envío ni cupón); ERROR y
-#              PROCESSING y ERROR_BG (Odoo no respondió) con más de un día mientras sigan abiertos; NEVER_BILLED_BY_ML cuando cumple los 30 días sin CFDI.
+#              PROCESSING y ERROR_BG (Odoo no respondió o rechazó el lote completo) con más de un día mientras sigan abiertos; NEVER_BILLED_BY_ML cuando cumple los 30 días sin CFDI.
 #   Cobros   : ERROR, tope al saldo (ODOO_PAID_CAPPED) e INVOICE_MISSING de los últimos DIAS días; MULTIPLE_INVOICES
 #              mientras siga abierto.
 #   NC       : estados que esperan a alguien (UUID_MISMATCH, REFACTURA_WAIT_F1, MANUAL_REVIEW, ERROR, doble egreso, tope,
@@ -58,13 +58,13 @@ SIGNIFICADO = {
     ("Factura", "TOTAL_DIFF"): "El total del CFDI de MeLi no coincide con la orden de venta y la diferencia no es envío ni cupón. Revisar el importe.",
     ("Factura", "ERROR"): "Odoo no aceptó la factura de MeLi. La venta sigue sin factura en Odoo; el detalle dice el motivo.",
     "PROCESSING": "La factura se quedó a la mitad de una corrida desde hace más de un día. Avisar a Data.",
-    "ERROR_BG": "Odoo no ha respondido al cargar la factura desde hace más de un día; el flujo la sigue intentando. Avisar a Data.",
+    "ERROR_BG": "Odoo no responde o rechaza todas las facturas del lote desde hace más de un día; el flujo la sigue intentando. Avisar a Data.",
     "NEVER_BILLED_BY_ML": "Pasaron 30 días y MeLi no emitió la factura. Decidir si se reclama a MeLi.",
     "ORDER_NEVER_IN_ODOO": "MeLi facturó la orden, pero en 10 días no apareció su orden de venta en Odoo.",
     "ONLY_NC_IN_ML": "Orden cancelada: MeLi entrega la nota de crédito, pero no la factura.",
     ("Cobro", "ERROR"): "Odoo no aceptó el cobro. El detalle dice el motivo.",
     "ODOO_PAID_CAPPED": "El cobro es mayor que el saldo de la factura: se aplicó hasta el saldo y el resto quedó sin aplicar.",
-    "INVOICE_MISSING": "Hay un cobro liberado y la orden no tiene factura publicada en Odoo.",
+    "INVOICE_MISSING": "Hay un cobro liberado y la orden no tiene factura publicada en Odoo. Si es un envío acordado, es espera normal: se factura 6 días después del pago.",
     "MULTIPLE_INVOICES": "La orden tiene varias facturas publicadas y no se sabe a cuál va el cobro. Indicar la factura correcta.",
     "UUID_MISMATCH": "La nota de crédito corresponde a una factura distinta de la que está en Odoo.",
     "REFACTURA_WAIT_F1": "Refactura: falta el XML del SAT de la primera factura.",
