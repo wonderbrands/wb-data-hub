@@ -6,7 +6,9 @@
 #   Cobros   : ERROR y tope al saldo (ODOO_PAID_CAPPED) de los últimos DIAS días.
 #   NC       : estados que esperan a alguien (UUID_MISMATCH, REFACTURA_WAIT_F1, MANUAL_REVIEW, ERROR, ...).
 #   Envíos   : envío acordado sin SO, SO cancelada, en factura global, C-ENVIO dentro de la factura de MeLi, error.
-#   Sustituc.: relación 04 con la original vigente ante el SAT, total distinto o error.
+#   Sustituc.: relación 04 con la original vigente ante el SAT, total distinto, original fuera de Odoo o error.
+#   CFDI     : CFDI de MeLi sin orden en el flujo (listas de Finanzas, 10-dic), con la orden candidata si la hay.
+#   Facturas también trae ONLY_NC_IN_ML: orden cancelada de la que MeLi solo entrega la NC (pares_canceladas_ml).
 import os
 import csv
 import html
@@ -22,7 +24,7 @@ DIAS = int(os.getenv("DIAS", "7"))
 OUT_DIR = os.getenv("OUT_DIR", ".")
 CONSULTAS = [
     ("Factura", f"""SELECT marketplace, mkp_order_id, odoo_so_name, status, LEFT(error_log, 300), processed_at FROM finance.mkp_billing_prod
-                   WHERE marketplace IN ('MERCADO_LIBRE', 'MERCADO_LIBRE_OFICIALES') AND status IN ('TOTAL_DIFF', 'ORDER_NEVER_IN_ODOO')
+                   WHERE marketplace IN ('MERCADO_LIBRE', 'MERCADO_LIBRE_OFICIALES') AND status IN ('TOTAL_DIFF', 'ORDER_NEVER_IN_ODOO', 'ONLY_NC_IN_ML')
                      AND processed_at >= UTC_TIMESTAMP() - INTERVAL {DIAS} DAY"""),
     ("Cobro", f"""SELECT marketplace, mkp_order_id, payment_id, status, LEFT(error_log, 300), processed_at FROM finance.mkp_payments_prod
                  WHERE marketplace IN ('MERCADO_LIBRE', 'MERCADO_LIBRE_OFICIALES') AND status IN ('ERROR', 'ODOO_PAID_CAPPED', 'INVOICE_MISSING')
@@ -35,6 +37,8 @@ CONSULTAS = [
                             AND status IN ('SIN_SO', 'SO_CANCELADA', 'EN_FACTURA_GLOBAL', 'ENVIO_EN_FACTURA_MELI', 'ERROR', 'ERROR_INCIERTO')"""),
     ("Sustitución", """SELECT marketplace, mkp_order_id, odoo_so_name, status, LEFT(error_log, 300), processed_at FROM finance.mkp_billing_prod
                        WHERE marketplace LIKE 'MERCADO_LIBRE_SUST%%' AND status NOT IN ('SUSTITUIDA', 'PERIODO_CERRADO')"""),
+    ("CFDI sin orden", """SELECT marketplace, mkp_order_id, odoo_so_name, status, LEFT(error_log, 300), processed_at FROM finance.mkp_billing_prod
+                          WHERE marketplace LIKE 'MERCADO_LIBRE_CFDI%%' AND status NOT IN ('LIGADO')"""),
 ]
 
 db = MySQLdb.connect(host=os.getenv("DB_HOST"), user=os.getenv("DB_USER"), passwd=os.getenv("DB_PASSWORD"),

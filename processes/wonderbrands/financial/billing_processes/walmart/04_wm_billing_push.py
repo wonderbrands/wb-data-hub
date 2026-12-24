@@ -241,7 +241,7 @@ def procesar(odoo, db, fila, fecha, catalogos, stats):
     # --- E. REVALIDACION FAIL-CLOSED ---
     ref = f"{IDEMPOTENCY_PREFIX}{so['name']}"
     try:
-        vivas = facturas_existentes(odoo, so['name'], so)
+        vivas = facturas_existentes(odoo, so['name'], so, con_devoluciones=True)
     except Exception as e:
         update_fila(db, rid, ST_ERROR, f"Revalidacion fallida, no se crea: {e}", sumar_retry=True)
         return 'error'

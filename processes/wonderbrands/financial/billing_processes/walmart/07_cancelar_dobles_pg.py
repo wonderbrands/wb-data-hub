@@ -1,0 +1,535 @@
+﻿"""
+07_cancelar_dobles_pg.py
+------------------------
+Saneamiento de dobles de 2026 (Finanzas, 14-dic): cuando Walmart timbro una
+venta y ademas hay una factura nuestra a publico general (filas DOBLE_CFDI),
+se cancela la nuestra ante el SAT con MOTIVO 02 y en la misma corrida se
+importan los CFDI de Walmart en WALM (03.procesar). Sin pedir autorizacion
+caso por caso hasta WM_DOBLES_AUTO_HASTA (31-dic-2026); desde 2027 rige otra
+regla (mismo mes: cancelar; mes posterior: NC), todavia sin desarrollar, y
+este script solo reporta.
+
+Por SO con filas DOBLE_CFDI se cancela SOLO si se cumple todo (Finanzas a-e):
+  a) todos los CFDI de Walmart de la SO estan Vigentes en el SAT en ese
+     momento; si el SAT no responde, no se cancela;
+  b) esos CFDI cubren todas las piezas de la factura, por SKU (el envio no es
+     pieza);
+  c) el periodo del CFDI de Walmart y el de la factura estan abiertos
+     (posteriores al candado de Odoo);
+  d) la factura no tiene cobro;
+  e) primero se confirma que cada CFDI se puede importar (las mismas
+     validaciones de 03: XML, total, UPC, SO, linea con piezas, total estimado)
+     y despues se cancela y se importa.
+Ademas: la factura es a publico general, esta publicada y timbrada, y es de esa
+SO sola (una global no se toca). Una SO con un CFDI de Walmart que no esta en
+DOBLE_CFDI ni WM_LINKED (no vigente, sin ligar, sin XML) no se toca.
+
+Cancelacion: button_request_cancel -> asistente con motivo 02 -> se confirma
+leyendo -> l10n_mx_edi_cfdi_try_sat. Si el SAT ya la dio cancelada y el
+asiento sigue publicado, borrador y cancelar. Si queda en cancelacion
+(SAT/PAC lento), 03 importa los CFDI en la siguiente corrida.
+
+Uso:
+  simulacion (por defecto) | --aplicar | --limite N | --pedidos a,b
+  --autorizadas archivo: solo esas facturas (lista de Finanzas), aun fuera de
+  la vigencia de la regla.
+Reporte (solo si se cancelo o importo algo): WM_REPORTE_DIR/dobles_wm.csv y
+email_dobles_wm.html (el flujo los manda por correo a Finanzas). Copia con
+fecha en finanzas/.
+"""
+
+import os
+import sys
+import csv
+import json
+import time
+import shutil
+import argparse
+import importlib
+from collections import defaultdict, Counter
+
+_dir = os.path.dirname(os.path.abspath(__file__))
+if _dir not in sys.path:
+    sys.path.append(_dir)
+
+from _wm_common import (configurar_log, log, banner, validar_entorno, get_db_connection,
+                        OdooModelProxy, buscar_so, facturas_existentes, postear_chatter,
+                        ejecutar_sin_retorno, normalizar_uuid, a_float, ahora_cdmx, claim,
+                        leer_cfdi_b64, sku_de_producto, mismo_sku, comando_linea, total_estimado,
+                        descuento_con_iva, cargar_catalogos, notify_slack,
+                        TBL_BILLING, MARKETPLACE, ENTORNO, IDEMPOTENCY_PREFIX, RFC_EMISOR,
+                        PARTNER_ID_PUBLICO_GENERAL, TOLERANCIA_TOTAL, TOLERANCIA_CUADRE_CFDI,
+                        DESCUENTO_WALMART, MAX_FACTURAS, ST_DOBLE_CFDI, ST_WM_LINKED)
+import _sat_descarga as sat
+
+m03 = importlib.import_module('03_wm_loader_pull')
+
+MOTIVO_SAT = '02'
+REGLA_HASTA = os.getenv('WM_DOBLES_AUTO_HASTA', '2026-12-31')
+REPORTE_DIR = os.getenv('WM_REPORTE_DIR', os.path.join(_dir, 'finanzas'))
+CARPETA_COPIA = os.path.join(_dir, 'finanzas')
+ARCHIVO_CSV = 'dobles_wm.csv'
+ARCHIVO_HTML = 'email_dobles_wm.html'
+
+
+def candado(odoo):
+    co = odoo.execute_kw('res.company', 'search_read', [[]],
+                         {'fields': ['fiscalyear_lock_date', 'sale_lock_date', 'hard_lock_date'],
+                          'limit': 1})[0]
+    fechas = [str(co[k]) for k in ('fiscalyear_lock_date', 'sale_lock_date', 'hard_lock_date') if co.get(k)]
+    return max(fechas) if fechas else ''
+
+
+def filas_de_so(db, pedidos=None):
+    """{so: {'pedidos': set, 'filas': [filas con UUID de esos pedidos]}} para las SO
+    con alguna fila DOBLE_CFDI."""
+    cur = db.cursor(dictionary=True)
+    cur.execute(f"""SELECT DISTINCT odoo_so_name, SUBSTRING_INDEX(mkp_order_id, ':', 1) pedido
+                    FROM {TBL_BILLING} WHERE marketplace = %s AND status = %s""",
+                (MARKETPLACE, ST_DOBLE_CFDI))
+    por_so = defaultdict(lambda: {'pedidos': set(), 'filas': []})
+    for r in cur.fetchall():
+        if pedidos and r['pedido'] not in pedidos:
+            continue
+        por_so[r['odoo_so_name']]['pedidos'].add(r['pedido'])
+    for so, d in por_so.items():
+        for pedido in d['pedidos']:
+            cur.execute(f"""SELECT id, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json,
+                                   xml_data, status
+                            FROM {TBL_BILLING} WHERE marketplace = %s AND mkp_order_id LIKE %s
+                              AND cfdi_uuid IS NOT NULL AND odoo_so_name = %s""",
+                        (MARKETPLACE, f"{pedido}:%", so))
+            # Un pedido de Walmart puede repartirse en varias SO (600000105958903:
+            # SO10209654 y SO10209935): solo cuentan los CFDI de esta SO.
+            d['filas'] += cur.fetchall()
+    cur.close()
+    return por_so
+
+
+def raw_de(fila):
+    return json.loads(fila['raw_json']) if isinstance(fila['raw_json'], str) else (fila['raw_json'] or {})
+
+
+def revisar_cfdi(db, fila, so, lock):
+    """Validaciones a), c) y la parte de e) que no depende de la SO, de un CFDI de
+    Walmart. Devuelve (cfdi, None) o (None, motivo)."""
+    uuid = normalizar_uuid(fila['cfdi_uuid'])
+    if fila['status'] not in (ST_DOBLE_CFDI, ST_WM_LINKED):
+        return None, f"CFDI {uuid[:8]} en {fila['status']}"
+    if not fila['xml_data']:
+        return None, f"CFDI {uuid[:8]} sin XML"
+    try:
+        cfdi = leer_cfdi_b64(fila['xml_data'])
+    except Exception as e:
+        return None, f"CFDI {uuid[:8]} XML ilegible ({str(e)[:80]})"
+    if cfdi['uuid'] != uuid or cfdi['emisor_rfc'] != RFC_EMISOR or cfdi['tipo'] != 'I' \
+            or len(cfdi['conceptos']) != 1:
+        return None, f"CFDI {uuid[:8]} XML no importable (uuid/emisor/tipo/conceptos)"
+    fecha = (cfdi['fecha'] or '')[:10]
+    if lock and fecha <= lock:
+        return None, f"c) CFDI {uuid[:8]} del {fecha}: periodo cerrado (candado {lock})"
+    # a) estado en el SAT en este momento (una lectura: se reintenta una vez)
+    est, error = None, ''
+    for intento in range(2):
+        try:
+            est = sat.consultar_estado(cfdi['emisor_rfc'], cfdi['receptor_rfc'], cfdi['total'], uuid)
+            break
+        except Exception as e:
+            error = str(e)[:80]
+            if intento == 0:
+                time.sleep(5)
+    if est is None:
+        return None, f"a) el SAT no respondio por {uuid[:8]} ({error})"
+    if est['estado'] != 'Vigente':
+        return None, f"a) CFDI {uuid[:8]} {est['estado']} en el SAT"
+    if fila['status'] == ST_WM_LINKED:
+        return cfdi, None
+    # e) lo que valida 03 antes de crear
+    raw = raw_de(fila)
+    linea_wm = raw.get('linea') or {}
+    piezas = cfdi['conceptos'][0]['cantidad'] or 1
+    precio_pieza = a_float(linea_wm.get('price_amount')) / max(int(linea_wm.get('quantity') or 1), 1)
+    esperado = round(precio_pieza * piezas, 2)
+    if abs(cfdi['total'] - esperado) > TOLERANCIA_TOTAL:
+        desc = descuento_con_iva(cfdi['descuento']) if cfdi['descuento'] > TOLERANCIA_CUADRE_CFDI else 0.0
+        if not (desc and DESCUENTO_WALMART == 'replicar'
+                and abs(cfdi['total'] + desc - esperado) <= TOLERANCIA_TOTAL):
+            return None, f"e) CFDI {uuid[:8]} {cfdi['total']:,.2f} vs Walmart {esperado:,.2f}"
+    upc_cfdi = (cfdi['conceptos'][0].get('no_identificacion') or '').lstrip('0')
+    upc_wm = m03.upc_de_linea(db, linea_wm.get('iderp'))
+    if upc_cfdi and upc_wm and upc_cfdi != upc_wm:
+        return None, f"e) CFDI {uuid[:8]} del UPC {upc_cfdi}, la linea es del UPC {upc_wm}"
+    return cfdi, None
+
+
+def lineas_so_tras_cancelar(odoo, so, ids_a_cancelar):
+    """Lineas de producto de la SO con las piezas que quedarian por facturar si se
+    cancelan esas facturas (qty_invoiced menos lo que ellas facturaron)."""
+    lineas = odoo.execute_kw('sale.order.line', 'search_read', [[('id', 'in', so['order_line'])]],
+                             {'fields': ['id', 'name', 'sequence', 'display_type', 'product_id', 'product_uom',
+                                         'product_uom_qty', 'qty_invoiced', 'price_unit', 'discount']})
+    liberadas = defaultdict(float)
+    for ln in odoo.execute_kw('account.move.line', 'search_read',
+                              [[('move_id', 'in', ids_a_cancelar), ('display_type', '=', 'product')]],
+                              {'fields': ['quantity', 'sale_line_ids']}):
+        for sl in ln['sale_line_ids'] or []:
+            liberadas[sl] += ln['quantity'] or 0
+    salida = []
+    for l in lineas:
+        if l.get('display_type') in ('line_section', 'line_note') or not l.get('product_id'):
+            continue
+        l['libres'] = l['product_uom_qty'] - l['qty_invoiced'] + liberadas.get(l['id'], 0)
+        salida.append(l)
+    return salida
+
+
+def evaluar_so(odoo, db, so_name, d, lock):
+    """Devuelve (facturas_a_cancelar, filas_a_importar, motivo). motivo None = se puede."""
+    so = buscar_so(odoo, so_name)
+    if not so:
+        return [], [], 'SIN_SO'
+    if so['state'] == 'cancel':
+        return [], [], 'SO_CANCELADA'
+    uuids = {normalizar_uuid(f['cfdi_uuid']) for f in d['filas']}
+    vivas = facturas_existentes(odoo, so_name, so)
+    ajenas = [f for f in vivas if normalizar_uuid(f.get('l10n_mx_edi_cfdi_uuid')) not in uuids
+              and not (f.get('ref') or '').startswith(f"{IDEMPOTENCY_PREFIX}{so_name}:")]
+    if not ajenas:
+        return [], [f for f in d['filas'] if f['status'] == ST_DOBLE_CFDI], None
+    info = {x['id']: x for x in odoo.execute_kw(
+        'account.move', 'read', [[f['id'] for f in ajenas]],
+        {'fields': ['invoice_date', 'invoice_origin', 'partner_id', 'l10n_mx_edi_cfdi_state']})}
+    for f in ajenas:
+        f['invoice_date'] = str(info[f['id']]['invoice_date'] or '')
+    for f in ajenas:
+        x = info[f['id']]
+        if f['state'] != 'posted':
+            return ajenas, [], f"{f['name']}: NO_PUBLICADA"
+        if (x['partner_id'] or [0])[0] != PARTNER_ID_PUBLICO_GENERAL:
+            return ajenas, [], f"{f['name']}: NO_ES_PUBLICO_GENERAL"
+        if (x['invoice_origin'] or '').strip() != so_name:
+            return ajenas, [], f"{f['name']}: GLOBAL_U_OTRA_SO"
+        if f.get('payment_state') not in ('not_paid', None, False):
+            return ajenas, [], f"d) {f['name']}: CON_COBRO ({f.get('payment_state')})"
+        if lock and str(x['invoice_date']) <= lock:
+            return ajenas, [], f"c) {f['name']} del {x['invoice_date']}: periodo cerrado (candado {lock})"
+        if x['l10n_mx_edi_cfdi_state'] not in ('sent', 'cancel_requested', 'cancel'):
+            return ajenas, [], f"{f['name']}: SIN_CFDI ({x['l10n_mx_edi_cfdi_state']})"
+
+    # a), c), e) por CFDI
+    cfdis = {}
+    for fila in d['filas']:
+        cfdi, motivo = revisar_cfdi(db, fila, so, lock)
+        if motivo:
+            return ajenas, [], motivo
+        cfdis[fila['id']] = cfdi
+
+    # b) piezas por SKU: los CFDI de Walmart cubren todo lo que factura la nuestra
+    piezas_wm = Counter()
+    for fila in d['filas']:
+        sku = ((raw_de(fila).get('linea') or {}).get('sku') or '').upper()
+        piezas_wm[sku] += cfdis[fila['id']]['conceptos'][0]['cantidad'] or 1
+    piezas_pg = Counter()
+    for ln in odoo.execute_kw('account.move.line', 'search_read',
+                              [[('move_id', 'in', [f['id'] for f in ajenas]), ('display_type', '=', 'product')]],
+                              {'fields': ['product_id', 'quantity']}):
+        sku = sku_de_producto(ln['product_id']) or ''
+        if 'C-ENVIO' in sku:
+            continue
+        piezas_pg[sku] += ln['quantity'] or 0
+    for sku_pg, n in piezas_pg.items():
+        cubiertas = sum(v for s, v in piezas_wm.items() if mismo_sku(sku_pg, s))
+        if n > cubiertas + 0.001:
+            return ajenas, [], f"b) {sku_pg}: la factura tiene {n:g} pieza(s) y los CFDI de Walmart {cubiertas:g}"
+
+    # e) despues de cancelar, cada CFDI por importar tiene linea con piezas y cuadra
+    lineas = lineas_so_tras_cancelar(odoo, so, [f['id'] for f in ajenas])
+    unica_wm_skus = {((raw_de(f).get('linea') or {}).get('sku') or '').upper() for f in d['filas']}
+    por_importar = [f for f in d['filas'] if f['status'] == ST_DOBLE_CFDI]
+    for fila in por_importar:
+        cfdi = cfdis[fila['id']]
+        concepto = cfdi['conceptos'][0]
+        piezas = concepto['cantidad'] or 1
+        sku = (raw_de(fila).get('linea') or {}).get('sku')
+        del_sku = [l for l in lineas if mismo_sku(sku_de_producto(l['product_id']), sku)]
+        if not del_sku and len(unica_wm_skus) == 1 and len(lineas) == 1:
+            del_sku = lineas
+        linea = next((l for l in del_sku if l['libres'] >= piezas), None)
+        if not linea:
+            return ajenas, [], f"e) CFDI {normalizar_uuid(fila['cfdi_uuid'])[:8]}: la SO no tendria piezas del SKU {sku}"
+        linea['libres'] -= piezas
+        precio = round((concepto['importe'] - concepto['descuento']) / piezas, 6)
+        estimado = total_estimado([comando_linea(linea, piezas, price_unit=precio, discount=0)])
+        if abs(estimado - cfdi['total']) > TOLERANCIA_TOTAL:
+            return ajenas, [], f"e) CFDI {cfdi['uuid'][:8]}: Odoo estimado {estimado:,.2f} vs CFDI {cfdi['total']:,.2f}"
+    return ajenas, por_importar, None
+
+
+def solicitar_cancelacion(odoo, inv_id):
+    """De amazon/12: asistente de button_request_cancel con motivo 02."""
+    try:
+        accion = odoo.execute_kw('account.move', 'button_request_cancel', [[inv_id]])
+    except Exception as e:
+        if 'cannot marshal None' not in str(e):
+            raise
+        accion = None
+    if not isinstance(accion, dict) or not accion.get('res_model'):
+        raise Exception(f"button_request_cancel no abrio asistente ({accion!r})")
+    modelo, ctx = accion['res_model'], accion.get('context') or {}
+    campos = odoo.execute_kw(modelo, 'fields_get', [], {'attributes': ['type', 'selection']})
+    if 'cancellation_reason' not in campos:
+        raise Exception(f"{modelo} no tiene cancellation_reason")
+    claves = [s[0] for s in campos['cancellation_reason'].get('selection') or []]
+    if MOTIVO_SAT not in claves:
+        raise Exception(f"Motivo {MOTIVO_SAT} no esta en {claves}")
+    wiz = odoo.execute_kw(modelo, 'create', [{'cancellation_reason': MOTIVO_SAT}], {'context': ctx})
+    for metodo in ('action_cancel_invoice', 'action_cancel'):
+        try:
+            odoo.execute_kw(modelo, metodo, [[wiz]], {'context': ctx})
+            return
+        except Exception as e:
+            if 'cannot marshal None' in str(e):
+                return
+            if 'has no attribute' in str(e) or 'does not exist' in str(e):
+                continue
+            raise
+    raise Exception(f"{modelo}: no se encontro el metodo para confirmar la cancelacion")
+
+
+def leer(odoo, inv_id):
+    return odoo.execute_kw('account.move', 'read', [[inv_id]],
+                           {'fields': ['name', 'state', 'l10n_mx_edi_cfdi_state', 'payment_state']})[0]
+
+
+def cancelar(odoo, f, uuids_wm, autorizacion):
+    """Devuelve (estado, detalle)."""
+    est = leer(odoo, f['id'])
+    if est['l10n_mx_edi_cfdi_state'] == 'sent':
+        solicitar_cancelacion(odoo, f['id'])
+        est = leer(odoo, f['id'])
+        if est['state'] != 'cancel' and est['l10n_mx_edi_cfdi_state'] not in ('cancel_requested', 'cancel'):
+            return 'ERROR', f"la solicitud no quedo registrada (cfdi_state={est['l10n_mx_edi_cfdi_state']})"
+        postear_chatter(odoo, f['id'], [
+            f"Cancelacion ante el SAT con motivo {MOTIVO_SAT} solicitada por Data via API: Facturacion Walmart.",
+            'Doble CFDI: el cliente facturo con Walmart. CFDI de Walmart: ' + ', '.join(sorted(uuids_wm)),
+            autorizacion + ' El CFDI de Walmart se importa en el diario WALM en la misma corrida.',
+        ])
+    if est['state'] != 'cancel':
+        ejecutar_sin_retorno(odoo, 'account.move', 'l10n_mx_edi_cfdi_try_sat', [f['id']])
+        est = leer(odoo, f['id'])
+    if est['state'] != 'cancel' and est['l10n_mx_edi_cfdi_state'] == 'cancel':
+        # El SAT ya la cancelo y el asiento sigue publicado.
+        ejecutar_sin_retorno(odoo, 'account.move', 'button_draft', [f['id']])
+        ejecutar_sin_retorno(odoo, 'account.move', 'button_cancel', [f['id']])
+        est = leer(odoo, f['id'])
+    if est['state'] == 'cancel':
+        return 'CANCELADA', f"cfdi_state={est['l10n_mx_edi_cfdi_state']}"
+    return 'EN_CANCELACION', f"state={est['state']} cfdi_state={est['l10n_mx_edi_cfdi_state']}"
+
+
+def importar(odoo, db, filas, catalogos, cache, stats):
+    """03.procesar sobre las filas DOBLE_CFDI de la SO. [(uuid, factura, resultado)]"""
+    salida = []
+    for fila in filas:
+        if not claim(db, fila['id'], fila['status']):
+            salida.append((normalizar_uuid(fila['cfdi_uuid']), '', 'OCUPADA'))
+            continue
+        try:
+            r = m03.procesar(odoo, db, fila, catalogos, cache, stats)
+        except Exception as e:
+            log.exception(f"{fila['mkp_order_id']}: error al importar")
+            m03.update_fila(db, fila['id'], 'ERROR', f"Inesperado en 07: {str(e)[:400]}", sumar_retry=True)
+            r = 'error'
+        nombre = ''
+        if r in ('creada', 'adoptada'):
+            cur = db.cursor(dictionary=True)
+            cur.execute(f"SELECT JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.facturas_odoo[0].name')) n "
+                        f"FROM {TBL_BILLING} WHERE id = %s", (fila['id'],))
+            nombre = (cur.fetchone() or {}).get('n') or ''
+            cur.close()
+        salida.append((normalizar_uuid(fila['cfdi_uuid']), nombre, r))
+    return salida
+
+
+def escribir_reporte(filas, aplicar, para_correo):
+    """Copia con fecha en finanzas/ siempre; el CSV del correo solo si hay correo."""
+    campos = ['so', 'pedidos', 'factura', 'fecha', 'total', 'estado', 'detalle',
+              'cfdi_walmart_uuid', 'cfdi_walmart_factura', 'cfdi_walmart_total', 'importacion']
+    os.makedirs(CARPETA_COPIA, exist_ok=True)
+    copia = os.path.join(CARPETA_COPIA, f"dobles_wm_{ENTORNO}_{ahora_cdmx():%Y-%m-%d_%H%M}"
+                                        f"{'' if aplicar else '_simulacion'}.csv")
+    with open(copia, 'w', newline='', encoding='utf-8-sig') as fh:
+        w = csv.DictWriter(fh, fieldnames=campos, extrasaction='ignore')
+        w.writeheader()
+        w.writerows(filas)
+    log.info(f"CSV: {copia}")
+    if para_correo:
+        os.makedirs(REPORTE_DIR, exist_ok=True)
+        shutil.copyfile(copia, os.path.join(REPORTE_DIR, ARCHIVO_CSV))
+
+
+def escribir_correo(filas):
+    """HTML para Finanzas: lo cancelado y lo importado (con UUID) y lo que no se cancelo."""
+    canceladas = [r for r in filas if r['estado'] in ('CANCELADA', 'EN_CANCELACION') and r.get('factura')]
+    importadas = [r for r in filas if r.get('importacion') == 'creada' or r.get('importacion') == 'adoptada']
+    otras = [r for r in filas if r['estado'] not in ('CANCELADA', 'EN_CANCELACION', 'SIN_FACTURA_QUE_CANCELAR',
+                                                     'IMPORTACION')]
+    if not canceladas and not importadas:
+        return False
+    td = 'style="border:1px solid #d0d7de;padding:4px 6px;"'
+    th = 'style="border:1px solid #d0d7de;padding:4px 6px;background:#f3f4f6;text-align:left;"'
+
+    def tabla(encabezados, renglones):
+        h = ''.join(f"<th {th}>{e}</th>" for e in encabezados)
+        b = ''.join('<tr>' + ''.join(f"<td {td}>{c}</td>" for c in r) + '</tr>' for r in renglones)
+        return f'<table cellspacing="0" style="border-collapse:collapse;font-size:13px;margin:4px 0 12px;">' \
+               f'<tr>{h}</tr>{b}</table>'
+
+    vistas, ren_c = set(), []
+    for r in canceladas:
+        if r['factura'] in vistas:
+            continue
+        vistas.add(r['factura'])
+        ren_c.append([r['so'], r['factura'], r['fecha'], f"${a_float(r['total']):,.2f}",
+                      'Cancelada' if r['estado'] == 'CANCELADA' else 'En cancelacion (SAT)'])
+    ren_i = [[r['so'], r['cfdi_walmart_factura'], r['cfdi_walmart_uuid'], f"${a_float(r['cfdi_walmart_total']):,.2f}"]
+             for r in importadas]
+    ren_o = []
+    vistas = set()
+    for r in otras:
+        clave = (r['so'], r['estado'])
+        if clave in vistas:
+            continue
+        vistas.add(clave)
+        ren_o.append([r['so'], r.get('factura') or '', f"{r['estado']} {r.get('detalle') or ''}".strip()])
+    total_c = sum(a_float(x[3].replace('$', '').replace(',', '')) for x in ren_c)
+    html = (
+        '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#1f2328;max-width:760px;">'
+        f"<p>Saneamiento de dobles Walmart 2026 (regla del 14-dic, vigente al {REGLA_HASTA}). "
+        f"Corrida del {ahora_cdmx():%d-%m-%Y %H:%M}.</p>"
+        f"<h3 style=\"font-size:15px;margin:12px 0 4px;\">Cancelacion con motivo 02 solicitada: {len(ren_c)} "
+        f"(${total_c:,.2f})</h3>" + tabla(['SO', 'Factura', 'Fecha', 'Total', 'Estado'], ren_c) +
+        f"<h3 style=\"font-size:15px;margin:12px 0 4px;\">CFDI de Walmart importados en WALM: {len(ren_i)}</h3>"
+        + tabla(['SO', 'Factura', 'UUID', 'Total'], ren_i)
+        + ((f"<h3 style=\"font-size:15px;margin:12px 0 4px;\">Pendientes o no cancelados: {len(ren_o)}</h3>"
+            + tabla(['SO', 'Factura', 'Motivo'], ren_o)) if ren_o else '')
+        + '<p style="color:#57606a;font-size:12px;">Validaciones antes de cancelar: a) CFDI de Walmart '
+          'vigentes en el SAT; b) cubren todas las piezas; c) periodos abiertos; d) sin cobro; e) importables. '
+          'Detalle en el CSV adjunto.</p></div>')
+    with open(os.path.join(REPORTE_DIR, ARCHIVO_HTML), 'w', encoding='utf-8') as fh:
+        fh.write(html)
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--aplicar', action='store_true', help='cancela e importa (sin esto, simula)')
+    ap.add_argument('--limite', type=int, default=0, help='maximo de SO a sanear')
+    ap.add_argument('--pedidos', default='', help='solo estos customer_order_id (coma)')
+    ap.add_argument('--autorizadas', default='',
+                    help='archivo con los nombres de factura que Finanzas autorizo (uno por linea)')
+    args = ap.parse_args()
+    pedidos = {p.strip() for p in args.pedidos.split(',') if p.strip()}
+    autorizadas = None
+    if args.autorizadas:
+        with open(args.autorizadas, encoding='utf-8') as fh:
+            autorizadas = {x.strip() for x in fh if x.strip()}
+    hoy = f"{ahora_cdmx():%Y-%m-%d}"
+    regla_vigente = hoy <= REGLA_HASTA
+    aplicar = args.aplicar and (regla_vigente or autorizadas is not None)
+    limite = args.limite or MAX_FACTURAS or 0
+    if autorizadas is not None:
+        autorizacion = 'Autorizado por Finanzas (lista de facturas).'
+    else:
+        autorizacion = (f"Regla de saneamiento 2026 de Finanzas (correo del 14-dic-2026, vigente al "
+                        f"{REGLA_HASTA}): validaciones a) a e).")
+
+    banner(f"07 - DOBLES A PUBLICO GENERAL (motivo {MOTIVO_SAT}) | {ENTORNO} | "
+           f"{'APLICAR' if aplicar else 'SIMULACION'}")
+    if args.aplicar and not aplicar:
+        log.info(f"La regla de saneamiento vence el {REGLA_HASTA}: sin --autorizadas solo se reporta.")
+    validar_entorno()
+    db = get_db_connection()
+    odoo = OdooModelProxy()
+    lock = candado(odoo)
+    catalogos = cargar_catalogos(odoo) if aplicar else None
+    por_so = filas_de_so(db, pedidos)
+    log.info(f"SO con DOBLE_CFDI: {len(por_so)} | candado de periodo: {lock or 'sin candado'}")
+
+    filas, hechas, stats, cache = [], 0, Counter(), {}
+    for so_name in sorted(por_so):
+        d = por_so[so_name]
+        base = {'so': so_name, 'pedidos': ','.join(sorted(d['pedidos']))}
+        try:
+            ajenas, por_importar, motivo = evaluar_so(odoo, db, so_name, d, lock)
+        except Exception as e:
+            log.exception(f"{so_name}: error al evaluar")
+            filas.append(dict(base, estado='ERROR_AL_EVALUAR', detalle=str(e)[:300]))
+            continue
+        if not motivo and autorizadas is not None and any(f['name'] not in autorizadas for f in ajenas):
+            motivo = 'NO_ESTA_EN_LISTA_DE_FINANZAS'
+        if not motivo and ajenas and not regla_vigente and autorizadas is None:
+            motivo = f"REGLA_VENCIDA ({REGLA_HASTA})"
+        info_f = [dict(base, factura=f['name'], total=a_float(f['amount_total']), fecha=f.get('invoice_date', ''))
+                  for f in ajenas] \
+            or [dict(base, factura='', total=0, fecha='')]
+        if motivo:
+            for x in info_f:
+                filas.append(dict(x, estado='NO_SE_CANCELA', detalle=motivo))
+            log.info(f"{so_name}: no se cancela: {motivo}")
+            continue
+        if not aplicar:
+            for x in info_f:
+                filas.append(dict(x, estado='A_CANCELAR' if ajenas else 'SIN_FACTURA_QUE_CANCELAR',
+                                  detalle=f"{len(por_importar)} CFDI de Walmart por importar"))
+            continue
+        if limite and hechas >= limite:
+            for x in info_f:
+                filas.append(dict(x, estado='TOPE', detalle=''))
+            continue
+        hechas += 1
+        uuids_wm = {normalizar_uuid(f['cfdi_uuid']) for f in d['filas']}
+        estados = []
+        for f in ajenas:
+            try:
+                estado, detalle = cancelar(odoo, f, uuids_wm, autorizacion)
+            except Exception as e:
+                estado, detalle = 'ERROR', str(e)[:300]
+            log.info(f"{so_name} {f['name']}: {estado} {detalle}")
+            estados.append(estado)
+            filas.append(dict(base, factura=f['name'], total=a_float(f['amount_total']),
+                              fecha=f.get('invoice_date', ''), estado=estado, detalle=detalle))
+        if not ajenas:
+            filas.append(dict(base, factura='', total=0, estado='SIN_FACTURA_QUE_CANCELAR', detalle=''))
+        if any(e != 'CANCELADA' for e in estados):
+            continue   # en cancelacion o error: 03 importa cuando quede cancelada
+        for uuid, nombre, r in importar(odoo, db, por_importar, catalogos, cache, stats):
+            total = next((a_float(x['total_amount']) for x in por_importar
+                          if normalizar_uuid(x['cfdi_uuid']) == uuid), 0)
+            log.info(f"{so_name} CFDI {uuid}: {r} {nombre}")
+            ok = r in ('creada', 'adoptada')
+            filas.append(dict(base, factura='', estado='IMPORTACION' if ok else 'IMPORTACION_PENDIENTE',
+                              detalle='' if ok else f"CFDI {uuid[:8]}: {r}; 03 lo reintenta en la siguiente corrida",
+                              cfdi_walmart_uuid=uuid, cfdi_walmart_factura=nombre, cfdi_walmart_total=total,
+                              importacion=r))
+    db.close()
+
+    resumen = Counter(r['estado'] for r in filas)
+    for k, n in sorted(resumen.items()):
+        log.info(f"  {k:<28} {n:>5}")
+    correo = aplicar and escribir_correo(filas)
+    escribir_reporte(filas, aplicar, correo)
+    if correo:
+        log.info(f"Correo para Finanzas: {os.path.join(REPORTE_DIR, ARCHIVO_HTML)}")
+    errores = resumen.get('ERROR', 0) + resumen.get('ERROR_AL_EVALUAR', 0) \
+        + sum(1 for r in filas if r.get('importacion') not in (None, 'creada', 'adoptada'))
+    if aplicar and (resumen.get('CANCELADA') or errores):
+        notify_slack(f"Walmart 07 (dobles): canceladas={resumen.get('CANCELADA', 0)} "
+                     f"en_cancelacion={resumen.get('EN_CANCELACION', 0)} "
+                     f"importadas={sum(1 for r in filas if r.get('importacion') in ('creada', 'adoptada'))} "
+                     f"no_cumplen={resumen.get('NO_SE_CANCELA', 0)} errores={errores}")
+
+
+if __name__ == '__main__':
+    configurar_log()
+    main()

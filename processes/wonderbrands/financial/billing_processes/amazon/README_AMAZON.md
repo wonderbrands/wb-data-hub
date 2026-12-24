@@ -95,6 +95,8 @@ Luego, por orden, con candado `PROCESSING`:
   - **Hasta ±$1.00 por factura** contra lo liberado (desde el 27-nov; antes $0.15): se salda en el mismo pago contra 704.23.001. Es el mismo margen con el que 01 valida el total antes de timbrar.
   - **Cobro híbrido** (Jero, 26-nov): las facturas que creó el portal (usuario Public user) desde el 1-oct con la 105.01.001 se cobran contra esa cuenta; el débito sigue en 102.02.008. `AMZ_COBRO_HIBRIDO_HASTA` = fecha desde la que el portal ya pone 105.01.006.
   - **Excedente:** si es promoción confirmada, va a un asiento `AUTOPROMO:<settlement>:<orden>` (403.01.002 + 208.01.001). Nunca se aplica a la factura más que su saldo.
+  - **Orden liberada en varios settlements:** la promoción se asienta cuando ya están registrados todos los cobros de la orden y sus excedentes suman lo liberado menos lo que pagó el cliente (`asentar_promos_repartidas`).
+  - **Cobros asignados por Finanzas** (`COBROS_DIRIGIDOS`): SO10460028, que Amazon facturó en parte (AB-1440) y nosotros el resto (INV/2026/305747).
 - 03 busca la SO en `mkp_billing_prod`. Un cobro de una orden que 01 nunca leyó queda en `NO_INVOICE`.
 - **Business sin el CFDI de Amazon vinculado** (`PENDING_B2B_LINK`, `B2B_FACTURADA_PG`, `B2B_SIN_CFDI`, o cualquier orden con `IsBusinessOrder` que no esté en `ODOO_B2B_LINKED`): el cobro espera en `NO_INVOICE`. Así nunca se aplica a una factura nuestra que Finanzas va a cancelar. El resto de los cobros sigue aplicándose.
 - **Solo contra 105.01.006.** El asistente de pago usa la CxC de la factura; una factura del autofacturador trae 105.01.001. Si alguna factura abierta de la SO no está en 105.01.006, el cobro no se aplica: queda en `CXC_INCORRECTA` y avisa por Slack.
@@ -169,7 +171,16 @@ Lo avisa Slack o el reporte de la corrida:
 
 Impuesto 14 (IVA 16 % **al cobro**, desde el 26-nov-2026; antes el 38): la factura deja el IVA en la 209.01.001 (no cobrado) y Odoo lo pasa a la 208.01.001 al conciliar el cobro (asiento de base de flujo, diario CBMX). `validar_impuesto` (`_amz_common`) detiene 01 si el impuesto deja de ser al cobro con esa transitoria. Partner público general 13436.
 
-## Para notas de crédito (siguiente flujo)
+## Notas de crédito (en producción desde el 14-dic-2026)
+
+`amz_credit_notes_flow` (04 → 06 → 07 → 08 → 11) corre después de cada corrida de este flujo. Reglas del 24-dic-2026:
+
+- **Promoción de Amazon:** Amazon reembolsa el precio de lista. La NC lleva la parte del cliente, en la proporción de la venta, y 08 revierte la parte de Amazon con `AUTOPROMOREV:<settlement>:<orden>:<reembolso>` (403.01.002 + 208.01.001 contra 102.02.008). Necesita el `AUTOPROMO` de 03; sin él queda en `PROMO_AMAZON_EN_ESPERA`.
+- **Venta depositada antes del 8-oct-2026** (sin cobro uno a uno): si el reembolso se depositó del 8-oct en adelante, 08 registra el reverso; si es anterior, concilia la NC con su factura.
+- **Factura fuera de `mkp_billing_prod`** (refacturas del portal, facturas anteriores al flujo): 07 la busca en Odoo. Si Finanzas ya emitió la NC, la devolución cierra en `NC_FINANZAS`.
+
+### Contexto con el que se construyó
+
 
 - **Devoluciones en Amazon:**
   - `description='Refund'`, con el mismo ciclo `DEFERRED` → liberada que las ventas, así que necesita la misma deduplicación.

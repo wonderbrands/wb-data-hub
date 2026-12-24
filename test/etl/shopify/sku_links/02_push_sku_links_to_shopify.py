@@ -15,8 +15,13 @@ except ImportError:
 
 # Sube a Shopify los links y precios de somos_reyes.sku_links_marketplace como metafields NUEVOS de la VARIANTE
 # de UNA tienda (la que indiquen SHOP_URL y su Client ID/Secret; el flujo lo corre una vez por tienda: somosreyes,
-# Rumbo, ColorDreams). Cada variante se empata por SKU con la tabla leyendo los SKUs de la propia tienda por API;
-# los SKUs de la tabla que esa tienda no tiene se omiten, y si un SKU está en varias variantes todas lo reciben.
+# Rumbo, ColorDreams, Kingshouse). Cada variante se empata con la tabla leyendo los SKUs de la propia tienda por API; los
+# SKUs de la tabla que esa tienda no tiene se omiten, y si un SKU está en varias variantes todas lo reciben.
+# El empate es por FAMILIA de SKU, no por SKU literal: Catálogo publica el mismo producto con sufijos por
+# marketplace (CLASSH1, CLASSH1-DPT...; lista en SUFIJOS). Familia = SKU base + sus SKUs con sufijo. La variante de
+# Shopify recibe los links de TODA su familia, sea cual sea el SKU que use Shopify. Por marketplace se concatenan
+# las publicaciones de los miembros (base primero, luego por SKU), sin repetir URL, conservando la alineación
+# link/precio/tachado.
 # (namespace marketplace_links, lectura pública en Storefront API). Por cada marketplace (meli, amazon,
 # walmart, coppel, tiktok) son 3 metafields, todos listas con el mismo orden: la posición N de las tres
 # es la misma publicación.
@@ -53,7 +58,12 @@ for _mkp, _nombre in MARKETPLACES.items():
     CAMPOS[_mkp] = (f"link_{_mkp}", "list.url", f"Link {_nombre}")
     CAMPOS[f"precio_{_mkp}"] = (f"precio_{_mkp}", "list.number_decimal", f"Precio {_nombre}")
     CAMPOS[f"precio_tachado_{_mkp}"] = (f"precio_tachado_{_mkp}", "list.number_decimal", f"Precio tachado {_nombre}")
-LOTE = 25               # tope de metafields por llamada de metafieldsSet / metafieldsDelete
+# Sufijos de Catálogo que marcan un duplicado del mismo producto (tabla de Catálogo, dic-2026). Se quitan SOLO si
+# van tras el último '-' y es un sufijo exacto de esta lista: -BLA, -MAD, -INTEX, -2... son variantes reales.
+# Se incluyen también los que no se conservan en 2027 (existen hoy). DPM, DP, CAT, CATEGORY, SMR2 y FBM aún no
+# aparecen en la tabla, pero ya quedan cubiertos.
+SUFIJOS = {"CAT", "CATEGORY", "DP", "DPM", "SMR", "SMR1", "SMR2", "DPT", "DPT1", "AMZ", "DPA", "FBM", "PRM"}
+LOTE = 25             # tope de metafields por llamada de metafieldsSet / metafieldsDelete
 PAGINA = 50             # variantes por página al leer: con 15 metafields por variante, 100 pasaría el tope de costo (1000)
 MAX_BORRADO_PCT = 30    # si el plan borra más de este % de lo que hay en Shopify, se aborta
 
@@ -157,46 +167,81 @@ def normalizar(tipo, valores):
     return list(valores)
 
 
+def sku_base(sku):
+    # CLASSH1-DPT -> CLASSH1. Solo quita UN sufijo de la lista SUFIJOS y solo si queda algo antes del '-'.
+    sku = sku.strip()
+    cabeza, guion, cola = sku.rpartition("-")
+    if guion and cabeza and cola.upper() in SUFIJOS:
+        return cabeza
+    return sku
+
+
+def publicaciones(sku, mkp, valor, urls_invalidas, desalineados):
+    # Publicaciones [(link, precio, tachado)] de UN SKU de la tabla en un marketplace. Los links, precios y precios
+    # tachados van en el mismo orden (lo fija la tabla con un ORDER BY común): la posición N es la misma publicación.
+    # Si las tres listas no cuadran, ese marketplace se omite para ese SKU y se reporta.
+    links = partir(valor[mkp])
+    precios = partir(valor[f"precio_{mkp}"])
+    tachados = partir(valor[f"precio_tachado_{mkp}"])
+    if not links:
+        return []
+    try:
+        if not (len(links) == len(precios) == len(tachados)):
+            raise ValueError("listas de distinto largo")
+        precios = [float(p) for p in precios]
+        if any(p <= 0 for p in precios):
+            raise ValueError("precio <= 0")
+        # sin precio tachado o menor al precio: se usa el precio (no hay descuento que mostrar)
+        tachados = [max(float(t), p) if t else p for t, p in zip(tachados, precios)]
+    except ValueError as e:
+        desalineados.append((sku, mkp, str(e)))
+        return []
+    urls_invalidas += [(sku, mkp, u) for u in links if not u.startswith(("http://", "https://"))]
+    return [(u, p, t) for u, p, t in zip(links, precios, tachados) if u.startswith(("http://", "https://"))]
+
+
 def armar_deseado(filas, variantes_por_sku):
-    # {variante_gid: {key: [valores]}}. Los links, precios y precios tachados de un marketplace van en el mismo
-    # orden (lo fija la tabla con un ORDER BY común), así que NO se reordenan: la posición N es la misma
-    # publicación en las tres listas. Si las tres no cuadran, ese marketplace se omite para el SKU y se reporta.
-    deseado, sin_variante, urls_invalidas, desalineados = {}, [], [], []
-    for sku, *celdas in filas:
-        if ONLY_SKUS and sku not in ONLY_SKUS:
+    # {variante_gid: {key: [valores]}}. Se agrupa la tabla por familia (SKU base) y cada variante de Shopify recibe
+    # lo de toda su familia. Devuelve además familias con más de un SKU en la tabla y los casos en que dos miembros
+    # aportan al mismo marketplace (para revisar que sean publicaciones distintas y no un duplicado).
+    familias = {}
+    for fila in filas:
+        familias.setdefault(sku_base(fila[0]), []).append(fila)
+
+    deseado, urls_invalidas, desalineados, solapes = {}, [], [], []
+    bases_con_variante = set()
+    for sku_shopify, variantes in variantes_por_sku.items():
+        base = sku_base(sku_shopify)
+        miembros = familias.get(base)
+        if not miembros:
             continue
-        variantes = variantes_por_sku.get(sku.strip())
-        if not variantes:
-            sin_variante.append(sku)  # SKU de otra tienda: esta no lo tiene
+        if ONLY_SKUS and sku_shopify not in ONLY_SKUS:
             continue
-        valor = dict(zip(CAMPOS, celdas))
+        bases_con_variante.add(base)
         por_key = {}
         for mkp in MARKETPLACES:
-            links = partir(valor[mkp])
-            precios = partir(valor[f"precio_{mkp}"])
-            tachados = partir(valor[f"precio_tachado_{mkp}"])
-            if not links:
-                continue
-            try:
-                if not (len(links) == len(precios) == len(tachados)):
-                    raise ValueError("listas de distinto largo")
-                precios = [float(p) for p in precios]
-                if any(p <= 0 for p in precios):
-                    raise ValueError("precio <= 0")
-                # sin precio tachado o menor al precio: se usa el precio (no hay descuento que mostrar)
-                tachados = [max(float(t), p) if t else p for t, p in zip(tachados, precios)]
-            except ValueError as e:
-                desalineados.append((sku, mkp, str(e)))
-                continue
-            quedan = [i for i, u in enumerate(links) if u.startswith(("http://", "https://"))]
-            urls_invalidas += [(sku, mkp, u) for u in links if not u.startswith(("http://", "https://"))]
-            if quedan:
-                por_key[mkp] = [links[i] for i in quedan]
-                por_key[f"precio_{mkp}"] = normalizar("list.number_decimal", [precios[i] for i in quedan])
-                por_key[f"precio_tachado_{mkp}"] = normalizar("list.number_decimal", [tachados[i] for i in quedan])
+            vistas, aportan = {}, []
+            # base primero, luego por SKU: el orden es estable entre corridas (no reescribe sin motivo)
+            for sku, *celdas in sorted(miembros, key=lambda f: (f[0].strip() != base, f[0])):
+                pubs = publicaciones(sku, mkp, dict(zip(CAMPOS, celdas)), urls_invalidas, desalineados)
+                nuevas = [p for p in pubs if p[0] not in vistas]
+                for p in nuevas:
+                    vistas[p[0]] = p
+                if nuevas:
+                    aportan.append(sku)
+            if len(aportan) > 1:
+                solapes.append((base, mkp, aportan))
+            if vistas:
+                por_key[mkp] = list(vistas)
+                por_key[f"precio_{mkp}"] = normalizar("list.number_decimal", [p[1] for p in vistas.values()])
+                por_key[f"precio_tachado_{mkp}"] = normalizar("list.number_decimal", [p[2] for p in vistas.values()])
         for gid in variantes:
             deseado[gid] = por_key
-    return deseado, sin_variante, urls_invalidas, desalineados
+    solapes = sorted({(b, m, tuple(a)) for b, m, a in solapes})  # una familia puede tener varias variantes en Shopify
+    # SKUs de la tabla cuya familia esta tienda no tiene (son de otra tienda)
+    sin_variante = [f[0] for base, fs in familias.items() if base not in bases_con_variante for f in fs]
+    familias_fusionadas = {b: [f[0] for f in fs] for b, fs in familias.items() if len(fs) > 1 and b in bases_con_variante}
+    return deseado, sin_variante, urls_invalidas, desalineados, familias_fusionadas, solapes
 
 
 def leer_shopify():
@@ -261,7 +306,7 @@ def main():
 
     validar_permiso()
     variantes_por_sku, actual = leer_shopify()
-    deseado, sin_variante, urls_invalidas, desalineados = armar_deseado(filas, variantes_por_sku)
+    deseado, sin_variante, urls_invalidas, desalineados, fusionadas, solapes = armar_deseado(filas, variantes_por_sku)
 
     gids = set(deseado) if ONLY_SKUS else set(deseado) | set(actual)
     a_escribir, obsoletos, sin_cambio = [], [], 0
@@ -283,6 +328,10 @@ def main():
     print(f"Plan: escribir {len(a_escribir)} | sin cambio {sin_cambio} | "
           f"obsoletos {len(obsoletos)} ({'se borran' if ALLOW_DELETE else 'no se tocan'})")
     print(f"Omitidos: {len(sin_variante)} SKUs de la tabla que esta tienda no tiene")
+    print(f"Familias de SKU fusionadas (base + sufijos): {len(fusionadas)}, ej. {list(fusionadas.items())[:3]}")
+    if solapes:
+        print(f"AVISO: {len(solapes)} familia/marketplace donde dos SKUs aportan publicaciones (revisar que no sean "
+              f"duplicados), ej. {solapes[:3]}")
     if urls_invalidas:
         print(f"URLs descartadas por no ser http(s): {len(urls_invalidas)}, ej. {urls_invalidas[:3]}")
     if desalineados:

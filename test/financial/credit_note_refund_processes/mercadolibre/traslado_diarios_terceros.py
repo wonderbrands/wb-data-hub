@@ -31,6 +31,7 @@
 # Log por documento para Finanzas: finanzas/Traslado_<modo>_<fecha>[_parte].csv, se escribe documento por
 # documento (si la corrida se corta, lo hecho queda registrado) + un _resumen.csv al final.
 import os
+import re
 import sys
 import csv
 import time
@@ -308,6 +309,23 @@ def cogs_lines(mid):
     return out
 
 
+_RX_MENSUAL = re.compile(r'^(?P<prefix1>.*?)(?P<year>((?<=\D)|(?<=^))((19|20|21)?\d{2}))(?P<prefix2>\D*?)(?P<month>(0[1-9]|1[0-2]))(?P<prefix3>\D+?)(?P<seq>\d*)(?P<suffix>\D*?)$')
+_RX_ANUAL = re.compile(r'^(?P<prefix1>.*?)(?P<year>((?<=\D)|(?<=^))((19|20|21)\d{2}|(\d{2}(?=\D))))(?P<prefix2>\D)(?P<seq>\d*)(?P<suffix>\D*?)$')
+
+
+def nombre_fecha_ok(name, fecha):
+    """Réplica de la deducción de Odoo 18 (sequence.mixin, mensual y luego anual): True si el año/mes que Odoo leería
+    del nombre coincide con la fecha del documento (o si no lee ninguno)."""
+    for rx, con_mes in ((_RX_MENSUAL, True), (_RX_ANUAL, False)):
+        mt = rx.match(name)
+        if mt:
+            y = mt.group('year'); y = int(y) + (2000 if len(y) == 2 else 0)
+            if y != int(fecha[:4]):
+                return False
+            return not con_mes or int(mt.group('month')) == int(fecha[5:7])
+    return True
+
+
 def trasladar(mid, mv, cps, dest_id, new_name, target_tax, orig_cogs, paso):
     """Los pasos que escriben. 'paso' (lista de un elemento) dice dónde quedó si algo falla."""
     paso[0] = "regresar a borrador"
@@ -439,7 +457,12 @@ def main():
         cat, motivo = "", ""
         if (NOMBRE_OCUPADO_SUFIJO and dest_code in dest_ids and folio
                 and (dest_ids[dest_code], new_name) in taken):
-            alt = f"{new_name}-{str(m['date'])[:7].replace('-', '')}"
+            # Odoo deduce año/mes del nombre (sequence.mixin) y rechaza la fecha si no coinciden: MELI-13-202606 se lee
+            # como 2013 y MELI-1907-202606 como jul-2019. Folio de 1-2 dígitos a 3; si aun así no cuadra, serie-AAAAMM-folio.
+            ym = str(m['date'])[:7].replace('-', '')
+            alt = f"{serie}-{str(folio).zfill(3)}-{ym}"
+            if not nombre_fecha_ok(alt, str(m['date'])):
+                alt = f"{serie}-{ym}-{folio}"
             if (dest_ids[dest_code], alt) not in taken:
                 new_name = alt
                 row["Nombre nuevo"] = alt

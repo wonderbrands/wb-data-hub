@@ -26,6 +26,8 @@ from _00_shipping_labels_db import (
 )
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run, add, count
+from so_name import add_so_name
+from contrato_guia import contrato_de_labels, sufijo_chatter, escribir_contrato
 from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'amz_selfship_labels'  # id en tools.automation_run_log
@@ -258,7 +260,7 @@ def get_carrier_odoo_id(provider_name: str) -> Optional[int]:
     return None
 
 
-def insert_log_message_sale(models, uid, so_id, so_name: str):
+def insert_log_message_sale(models, uid, so_id, so_name: str, contrato: str = 'N/D'):
     """Inserta un mensaje en el chatter de la orden en Odoo."""
     current_utc_time = datetime.now()
     cdmx_time = current_utc_time - timedelta(hours=6)
@@ -270,7 +272,7 @@ def insert_log_message_sale(models, uid, so_id, so_name: str):
             'sale.order', 'message_post',
             [[so_id]],
             {
-                'body': f'{current_datetime}. Se insertó la(s) guía(s) de Amazon Self-Ship para la orden {so_name} mediante automatización.'
+                'body': f'{current_datetime}. Se insertó la(s) guía(s) de Amazon Self-Ship para la orden {so_name} mediante automatización{sufijo_chatter(contrato)}.'
             }
         )
         logger.info(f"Odoo: Mensaje en el chatter insertado para {so_name}")
@@ -406,7 +408,9 @@ def process_odoo_integration(models, uid, so_id, so_name, all_labels, latest_shi
         logger.warning(f"No se procesaron archivos válidos para adjuntar en {so_name}")
 
     # 3. Insertar mensaje en el Chatter
-    insert_log_message_sale(models, uid, so_id, so_name)
+    contrato = contrato_de_labels(all_labels)
+    escribir_contrato(models, ODOO_DB, uid, ODOO_PASSWORD, so_id, contrato)  # campo Char (si ya existe)
+    insert_log_message_sale(models, uid, so_id, so_name, contrato)
 
 
 # ==========================================
@@ -526,6 +530,7 @@ def generate_labels(best_rates_map: dict, recipient_data: dict, total_order_valu
                         'tracking_number': tracking_num,
                         'provider': rate.get('service_name', 'Desconocido').split(' - ')[0],
                         'service_level': rate.get('service_name', 'Estándar'),
+                        'service_code': rate.get('service_code'),
                         'pdf_url': pdf_url,
                         'zpl': zpl_data,
                         'pdf_bytes': pdf_bytes_data,
@@ -634,6 +639,7 @@ def process_amazon_self_ship_labels(run=None):
 
         payload_rates = {"origin": {"zip": SHIPPER_DATA["zip"], "country": "MX"}, "destination": recipient_data,
                          "items": items_to_quote}
+        add_so_name(payload_rates, so_name)  # eShip hereda el order_num de la cotización
 
         # Cotizar
         best_rates_map = get_best_rates_per_box(payload_rates)

@@ -5,8 +5,8 @@
 
 Automatizamos la **facturación (CFDI)**, la **aplicación de cobros** y las **notas de crédito** de las ventas en marketplaces, conectando MySQL, las APIs de los marketplaces y la API de Odoo 18, orquestado con **Kestra**.
 
-**Estado al 8-dic-2026:**
-- **En producción:** Mercado Libre y Amazon (facturación y cobros), y Walmart (facturación desde el 7-dic, §12).
+**Estado al 14-dic-2026:**
+- **En producción:** Mercado Libre y Amazon (facturación y cobros), y Walmart (facturación desde el 7-dic; hoja de ruta de Finanzas del 9-dic cerrada con el PR #81 y saneamiento de dobles 2026 del 14-dic, §12).
 - **Siguientes frentes:** notas de crédito de Amazon, cobros y NC de Walmart, y facturación del resto de marketplaces (TikTok, Coppel, Piso, etc.).
 
 ---
@@ -41,9 +41,10 @@ wb-data-hub/
 │   ├── financial/billing_processes/
 │   │   ├── amazon/          _amz_common, 00_precheck, 01, 02, 03, 11, README_AMAZON.md
 │   │   ├── mercadolibre/    01–04, ml_stores.py (dos tiendas)
-│   │   ├── walmart/         _wm_common, _fenix_api, _sat_descarga, 00, 00b, 01–05, README_WALMART.md
+│   │   ├── walmart/         _wm_common, _fenix_api, _sat_descarga, 00, 00b, 01–05, 07, README_WALMART.md
 │   │   └── odoo/            facturacion_automatica_1a1.py, dispatchs_alerts.py
 │   ├── financial/credit_note_refund_processes/
+│   │   ├── walmart/         _wm_nc_common, 01–05, README_NC_WALMART.md (apagado)
 │   │   └── mercadolibre/    05 (miner de NC; usa ml_stores.py de billing_processes/mercadolibre)
 │   └── shipping_labels/     guías (otro proyecto; útil por sus patrones)
 ├── test/financial/                        ← ENTORNO DE TRABAJO
@@ -51,7 +52,7 @@ wb-data-hub/
 │   └── credit_note_refund_processes/[marketplace]/ scripts de NC + .html de Finanzas (devoluciones)
 ├── flows/wonderbrands/                    ← YAML de Kestra. main = producción (ver §5)
 │   ├── financial/billing_processes/{amazon,mercadolibre,walmart,odoo}/
-│   ├── financial/credit_note_refund_processes/mercadolibre/
+│   ├── financial/credit_note_refund_processes/{mercadolibre,walmart}/
 │   ├── shipping_labels/, system/, reports/
 │   └── README.md            reglas de sincronización
 └── docker/, requirements.txt, .venv/
@@ -165,6 +166,7 @@ Los crons de ML **no tienen `timezone`**: corren en UTC. Los de Amazon y el 1a1 
 | `amz_alerta_sat_flow` (solo lectura de Odoo, correo a Finanzas) | L–V 08:30 |
 | `wm_billing_flow` (`America/Mexico_City`) | 10:30 diario |
 | `wm_carga_xml_flow` | manual (respaldo con ZIP) |
+| `wm_credit_notes_flow` | apagado; al encenderlo, al terminar `wm_billing_flow` |
 | `daily_dispatch_alerts` | 08:00 L–V |
 
 ⚠️ **Choques en Odoo:** Amazon 15:00 y el cierre de Amazon (día 2, 09:00) coinciden con ML Oficiales. ML Oficiales 03:00 cae dentro de la corrida larga de Amazon del día 1. No duplican CFDI (son otros equipos), pero cargan Odoo a la vez. Un flujo nuevo debe buscar hueco en esta tabla.
@@ -194,7 +196,7 @@ Volumen de SO en Odoo de sep–oct-2026 (`odoo_new_sale_order_live`, `state` en 
 | `Team_Amazon` | ✅ propio (01) | ✅ propio (02→03) | 📋 **siguiente frente** | — |
 | `Team_TikTok` | 1a1 genérico | ❌ | 📋 `.html` sin analizar | 5,035 / 170 |
 | `Team_Coppel` | 1a1 genérico | ❌ | 📋 `.html` sin analizar | 4,599 / 158 |
-| `Team_Walmart` | ✅ propio (`wm_billing_flow`, §12): pull de los CFDI de Walmart desde nov; push a público general desde el 1-dic | ❌ (propuesta en `README_WALMART.md`) | 📋 `.html` sin analizar | 3,898 / 232 |
+| `Team_Walmart` | ✅ propio (`wm_billing_flow`, §12): pull de los CFDI de Walmart desde nov; push a público general desde el 1-dic | ❌ (propuesta en `README_WALMART.md`) | ⏸️ listo, apagado (§12) | 3,898 / 232 |
 | `Team_Walmart_1P` | 1a1 | ❌ | — | 2 / 0 |
 | `Team_Piso` | 1a1 (verificar; hay `odoo_new_pos_order`) | ❌ | — | 88 / 3 |
 | `Team_Muestras` | 1a1 (¿debe facturarse?) | — | — | 229 / 37 |
@@ -363,8 +365,8 @@ Las fases 1 y 2 no dependen de Finanzas.
 **Referencia completa:** `processes/.../walmart/README_WALMART.md`: fuentes, scripts, estados, respuestas de Finanzas y pendientes.
 
 **Resumen:**
-- `wm_billing_flow` corre a diario a las 10:30 CDMX la cadena 00 → 00b → 01 → 02 → 01 → 03 → 04 → 05. Usa la imagen `wonderbrands-python:v2.0` y lleva `WM_ENTORNO=prod`.
-- El input `max_facturas` topa lo que crean 03 y 04.
+- `wm_billing_flow` corre a diario a las 10:30 CDMX la cadena 00 → 00b → 01 → 02 → 01 → 03 → 07 → 04 → 05, y manda a Finanzas el correo de 07 cuando cancela o importa algo. Usa la imagen `wonderbrands-python:v2.0` y lleva `WM_ENTORNO=prod`.
+- El input `max_facturas` topa lo que crean 03, 07 y 04.
 - Tablas genéricas:
   - `marketplace='WALMART'`, con filas `<pedido>`, `<pedido>:<UUID>` y `<pedido>:PO<orden>`.
   - `WALMART_FENIX`: repositorio `CFDI:<UUID>` con su XML, peticiones `PRECFDI:<cfdiid>` y la marca `ETL:ULTIMA_CORRIDA`.
@@ -375,19 +377,32 @@ Las fases 1 y 2 no dependen de Finanzas.
 - **02:** descarga masiva del SAT con la e.firma. El SAT acepta máximo 2 solicitudes con parámetros idénticos.
 - **Ligado** CFDI ↔ línea: por folio, por hora de la petición o por tramo de folios. El crawler de Data es opcional.
 - **03:** replica cada CFDI en el diario **WALM** con nombre `FI-<folio>`, el cliente del CFDI, la CxC 105.01.007 y el impuesto 14. **Nunca timbra** y solo replica si el SAT lo da `Vigente`. Los descuentos de Walmart se importan con el total del CFDI.
-- Se importa desde noviembre. Octubre se trasladó o importó a mano el 8-dic (`06_traslado_walm.py`): 199 de 257.
+- Se importa desde noviembre. Octubre se trasladó o importó a mano el 8-dic (`06_traslado_walm.py`): 199 de 257. Abril–septiembre se trasladaron el 14/15-dic: 417 facturas. **06 vuelve a publicar y Odoo regenera el costo** (cuenta y a veces importe): correr siempre `06b_corregir_cogs_traslado.py` después (ver README § 14-dic).
 
 **Push: lo demás, a público general (04).**
 - Ventas desde el 1-dic (`WM_PUSH_DESDE`), tras **7 días de gracia** desde la compra. Una venta anterior que siga sin factura (noviembre, pedidos de `WM_SOLO_PEDIDOS`) sale con fecha del día, sin gracia (Finanzas, 9-dic).
 - **Candado:** si la marca de 00b tiene más de `WM_FENIX_MAX_HORAS` horas, 04 no emite nada, porque sin Fénix no sabe si el cliente pidió factura a Walmart. Lo mismo hace el candado B2 con los CFDI sin ligar.
-- **Factura parcial:** si el cliente pidió a Walmart factura de solo algunas piezas, 01 crea las filas de sus CFDI y una fila `<pedido>:RESTO` con las demás piezas; 04 la emite a público general cuando los CFDI de Walmart ya están en Odoo.
+- **Factura parcial:** si el cliente pidió a Walmart factura de solo algunas piezas, 01 crea las filas de sus CFDI y una fila `<pedido>:RESTO` con las demás piezas; 04 la emite a público general cuando los CFDI de Walmart ya están en Odoo. Aún no hay un caso real en producción: revisar el primero.
+- **Día 1:** el 1 y 2 de cada mes lo pendiente del mes anterior sale con fecha del último día, sin gracia (`WM_DIAS_CIERRE_MES=2`). Corre por primera vez el 1-ene.
 - Línea nuestra = `seller_id` 10001041851 (`WM_SELLER_IDS`) **o** vendedor SOMOS-REYES / Bodega Tlanepantla. Solo el `seller_id` dejaría fuera las líneas WFS.
 
 **Lo que hay que saber:**
-- **`DOBLE_CFDI`:** Walmart timbró y también hay una factura viva a público general. Finanzas cancela la de público general con **motivo 02** (`test/.../walmart/07_cancelar_dobles_pg.py`, con su lista autorizada). 03 revisa los `DOBLE_CFDI` de cualquier fecha en cada corrida e importa el CFDI de Walmart solo.
+- **`DOBLE_CFDI`:** Walmart timbró y también hay una factura viva a público general. **Hasta el 31-dic-2026** (`WM_DOBLES_AUTO_HASTA`, saneamiento de Finanzas del 14-dic) **07 la cancela sola** con motivo 02, sin autorización caso por caso, si cumple:
+  - a) todos los CFDI de Walmart de la SO están `Vigente` en el SAT en ese momento (sin respuesta, no se cancela);
+  - b) cubren todas las piezas de la factura, por SKU;
+  - c) el periodo del CFDI y el de la factura están abiertos;
+  - d) la factura no tiene cobro;
+  - e) cada CFDI se puede importar (las validaciones de 03).
+
+  Importa los de Walmart en la misma corrida y manda el correo. Si la cancelación queda en `cancel_requested` o el SAT no responde al importar, 07/03 lo terminan en la siguiente corrida. **Desde 2027** (regla de Finanzas, por desarrollar tras la auditoría): mismo mes → cancelar; mes posterior → NC. 07 solo reporta. Un pedido puede repartirse en varias SO: 07 compara solo los CFDI de la misma SO.
 - **Fénix 403 en Kestra** = usuario válido sin el rol de API. 401 = credenciales malas. Se diagnostica con `test/.../walmart/kestra/diag_fenix_403.yml`. Los secrets van en el `.env` del EC2, en base64 y sin salto de línea.
 - **Data:** FTM y `wm_order_line` deben estar cargadas antes de las 10:30.
-- **Cobros (diario WMT, transitoria 102.03.008) y NC:** sin desarrollar. Finanzas los aplica a mano.
+- **Cobros (diario WMT, transitoria 102.03.008):** sin desarrollar. Finanzas los aplica a mano.
+- **Notas de crédito: en `processes/`, apagadas (23-dic-2026).** `wm_credit_notes_flow` lleva el trigger desactivado y `dry_run` en `true`. Referencia: `processes/.../credit_note_refund_processes/walmart/README_NC_WALMART.md`.
+  - 01 → 02 → 03 → 04 → 05, en `mkp_refunds_*` con `marketplace='WALMART'`. Una NC por pieza devuelta, `AUTONC:<pedido>:<devolución>:<línea>`, en DEV (A/B) o BON (C). WMNC es solo para NC que timbre Walmart.
+  - Las NC sobre facturas FI y globales están apagadas hasta que Finanzas confirme.
+  - 04 de facturación usa `facturas_existentes(..., con_devoluciones=True)` para no refacturar una venta devuelta: no quitarlo.
+  - Para encenderlas falta: corrida en seco en producción, visto bueno de Finanzas y un piloto con `max_nc` bajo (primer timbrado real).
 - El 1a1 sigue excluyendo `Team_Walmart`.
 
 **Preguntas a resolver antes de empezar:**
@@ -405,7 +420,7 @@ Las fases 1 y 2 no dependen de Finanzas.
 - 🔴 Cancelar los 240 doble CFDI de Amazon Business.
 - 🟡 Reglas A/B/C, `LabmanLabelRefund` y comisiones por devolución.
 - 🟡 Estados de cuenta del 30-jul (`27044880571`) y 06-ago (`27172333181`), para validar la deduplicación contra banco.
-- 🔴 Walmart: autorizar la cancelación (motivo 02) de 8 dobles nuevos ($23,218.65, lista en `README_WALMART.md` § 9-dic); reabrir septiembre (INV/2026/147410) y ene–sep para el traslado a WALM; barrido 2026 y cancelación automática de dobles, después de su auditoría.
+- 🟡 Walmart: barrido 2026 y regla de dobles de 2027 (mismo mes → cancelar; mes posterior → NC), después de su auditoría. Los dobles de 2026 ya los cancela 07 solo (14-dic, ver §12).
 - 🟡 Walmart: cuentas de comisión, envío, killers, WFS y retenciones para los cobros; código de la cuenta puente.
 
 **Técnicos:**
@@ -415,7 +430,10 @@ Las fases 1 y 2 no dependen de Finanzas.
 - 🟡 Acceso de lectura a Odoo 15 para el histórico.
 - ⏸️ NC de Mercado Libre (sin XML).
 - ⏸️ Anular automáticamente las `B2B_FACTURADA_PG`.
-- 🟡 Walmart: barrido 2026 cuando Finanzas termine la auditoría (Excel del 29-nov, producto cruzado, `PENDING_WM_UUID` de varias piezas iguales, 31 CFDI sin ligar de noviembre, SO10344034); cobros y NC. Will / Demian: cancelar las 66 SO de pedidos cancelados.
+- 🟡 Walmart: barrido 2026 cuando Finanzas termine la auditoría (Excel del 29-nov, producto cruzado, `PENDING_WM_UUID` de varias piezas iguales, 31 CFDI sin ligar de noviembre, SO10344034, SO10450608); cobros. Will / Demian: cancelar las 66 SO de pedidos cancelados.
+- 🟡 Walmart: revisar la primera corrida de Kestra con 07 en el flujo (correo `correo_dobles`). El 1-ene vence la regla de 2026 (`WM_DOBLES_AUTO_HASTA`).
+- 🟡 NC de Walmart (en `processes/`, apagadas): respuestas de Finanzas y corrida en seco en producción (`README_NC_WALMART.md`).
+- 🟡 NC sin base de efectivo: MeLi en producción desde el 7-dic, falta que Finanzas valide una NC en Odoo; en Amazon el código ya lo hace, pero `amz_credit_notes_flow` sigue apagado.
 - 🟡 Data: carga diaria de FTM y `wm_order_line` antes de las 10:30, con aviso si falla.
 - 🟡 IVA al cobro (A1): ML y Amazon pasan al impuesto 14 (rama `fix/iva-209-ml-amazon`). Falta decidir con Finanzas el 1a1 (TikTok, Coppel, Piso…) y las NC de ML, que siguen con el 38.
 

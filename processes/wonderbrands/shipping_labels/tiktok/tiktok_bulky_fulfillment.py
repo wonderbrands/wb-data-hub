@@ -56,6 +56,8 @@ import manual_quote
 from pricing_check import check_pricing
 from _01_vobo_reprocess import VoboSheet, EST_OK, EST_FAIL, EST_BLOCKED
 from _02_automation_run_log import track_run
+from so_name import add_so_name
+from contrato_guia import contrato_de_labels, sufijo_chatter, escribir_contrato
 from _03_odoo_shipping_guides import sync_shipping_guides
 
 AUTOMATION_ID = 'tiktok_bulky_labels'  # id en tools.automation_run_log
@@ -69,7 +71,8 @@ RUN_MANUAL_REASONS = {}      # {motivo: nº de órdenes} de las órdenes que que
 # cuando ODOO_ORDER_MISSING juntaba errores de Odoo y SO aún no creadas.
 VOBO = VoboSheet('TikTok', retry_states=(EST_BLOCKED,))
 # Motivos que no son culpa de la orden: se reintentan SIN gastar intento del VoBo.
-VOBO_FREE_RETRY_REASONS = ('ODOO_LOOKUP_ERROR', 'ODOO_ORDER_MISSING')
+VOBO_FREE_RETRY_REASONS = ('ODOO_LOOKUP_ERROR', 'ODOO_ORDER_MISSING',
+                           'ODOO_ORDER_NOT_LOCKED', 'ODOO_PICK_MISSING', 'ODOO_PICK_NOT_READY')
 
 # Detalle (columna Reason) de cada motivo que devuelve search_sale_order.
 ODOO_PROBLEM_DETAILS = {
@@ -81,6 +84,12 @@ ODOO_PROBLEM_DETAILS = {
                              "({so}). Cancela las sobrantes; se reintenta en la siguiente corrida.",
     'ODOO_ORDER_CANCELLED': "La sale.order {so} de la orden TikTok {order_id} está cancelada. "
                             "No se genera guía; se reintenta en la siguiente corrida.",
+    'ODOO_ORDER_NOT_LOCKED': "La sale.order {so} de la orden TikTok {order_id} aún no está bloqueada "
+                             "en Odoo ({detalle}). Se reintenta en la siguiente corrida.",
+    'ODOO_PICK_MISSING': "La sale.order {so} de la orden TikTok {order_id} no tiene albarán PICK. "
+                         "Se reintenta en la siguiente corrida.",
+    'ODOO_PICK_NOT_READY': "La sale.order {so} de la orden TikTok {order_id} tiene el PICK en estado "
+                           "{detalle} (se requiere Listo/assigned). Se reintenta en la siguiente corrida.",
 }
 
 
@@ -1073,6 +1082,7 @@ def generate_labels(best_rates_map: dict, recipient_data: dict,
                 'tracking_number': str(label_data['tracking_number']),
                 'provider': provider_name,
                 'service_level': rate.get('service_name', 'Estándar'),
+                'service_code': rate.get('service_code'),
                 'pdf_url': pdf_url,
                 'zpl': zpl_data,
                 'pdf_bytes': pdf_bytes,
@@ -1160,6 +1170,44 @@ def search_sale_order(models, uid, tiktok_order_id: str):
         return None, None, 'ODOO_LOOKUP_ERROR'
     logger.warning(f"Odoo: no se encontró SO para la orden TikTok {tiktok_order_id}.")
     return None, None, 'ODOO_ORDER_MISSING'
+
+
+def check_so_ready_for_label(models, uid, so_id: int, so_name: str):
+    """
+    Misma regla que Coppel Flex: la SO debe estar bloqueada y tener su PICK listo.
+
+    Devuelve (motivo, detalle); `motivo` es None si la orden puede generar guía:
+      ODOO_LOOKUP_ERROR      Odoo falló al leer la SO o sus albaranes (fail-closed).
+      ODOO_ORDER_NOT_LOCKED  La SO no está en state='sale' con locked=True.
+      ODOO_PICK_MISSING      No hay albarán PICK vigente (no cancelado) de la SO.
+      ODOO_PICK_NOT_READY    Hay PICK pero alguno no está en 'assigned' (Listo).
+    En Odoo no existe el estado 'done': "bloqueada" es state='sale' + locked=True.
+    """
+    try:
+        so = odoo_execute(models, uid, 'sale.order', 'read',
+                          [[so_id]], {'fields': ['state', 'locked']})
+        picks = odoo_execute(
+            models, uid, 'stock.picking', 'search_read',
+            [[('origin', '=', so_name), ('name', 'ilike', 'PICK'), ('state', '!=', 'cancel')]],
+            {'fields': ['id', 'name', 'state']},
+        )
+    except Exception as e:
+        logger.error(f"Odoo: error validando bloqueo/PICK de la SO {so_name}: {e}")
+        return 'ODOO_LOOKUP_ERROR', None
+
+    if not so:
+        logger.error(f"Odoo: la SO {so_name} (id={so_id}) no se pudo leer.")
+        return 'ODOO_LOOKUP_ERROR', None
+    state, locked = so[0].get('state'), so[0].get('locked')
+    if not (state == 'sale' and locked):
+        return 'ODOO_ORDER_NOT_LOCKED', f"estado {state}, bloqueada: {'sí' if locked else 'no'}"
+
+    if not picks:
+        return 'ODOO_PICK_MISSING', None
+    not_ready = [p for p in picks if p.get('state') != 'assigned']
+    if not_ready:
+        return 'ODOO_PICK_NOT_READY', ', '.join(f"{p['name']}={p['state']}" for p in not_ready)
+    return None, None
 
 
 def update_sale_order_tracking(models, uid, so_id: int, labels: list) -> bool:
@@ -1279,7 +1327,7 @@ def post_odoo_chatter(models, uid, so_id: int, so_name: str, order_id: str,
         f"{now_cdmx_str()}. Se generó automáticamente la(s) guía(s) Bulky de TikTok "
         f"para la orden {so_name} (TikTok: {order_id}). "
         f"Guía(s): {trackings} | Carrier: {labels[0]['provider']} | "
-        f"Costo de envío: ${shipping_cost:.2f}."
+        f"Costo de envío: ${shipping_cost:.2f}{sufijo_chatter(contrato_de_labels(labels))}."
     )
     if coupon_note:
         body += f" {coupon_note}."
@@ -1993,6 +2041,15 @@ def process_order(order, shop, access_token, conn, models, uid,
                         ODOO_PROBLEM_DETAILS[odoo_problem].format(order_id=order_id, so=so_name))
         return 'manual'
 
+    # Misma regla que Coppel Flex: SO bloqueada y PICK listo (assigned).
+    # Todo motivo se reintenta en la siguiente corrida, sin gastar intento del VoBo.
+    ready_problem, ready_detail = check_so_ready_for_label(models, uid, so_id, so_name)
+    if ready_problem:
+        register_manual(conn, sheet_manual, ctx, ready_problem,
+                        ODOO_PROBLEM_DETAILS[ready_problem].format(
+                            order_id=order_id, so=so_name, detalle=ready_detail))
+        return 'manual'
+
     # --- Check de pricing (ANTES de crear paquete, cotizar o generar guía) --
     # Va después de buscar la SO para que el Sheet de manuales lleve el ID Odoo.
     if order_id in VOBO:
@@ -2021,11 +2078,13 @@ def process_order(order, shop, access_token, conn, models, uid,
         return 'manual'
 
     # --- Cotización ------------------------------------------------------
-    best_rates_map = get_best_rates_per_box({
+    rates_payload = {
         "origin": {"zip": cfg.ORIGIN_ZIP, "country": "MX"},
         "destination": recipient_data,
         "items": items,
-    })
+    }
+    add_so_name(rates_payload, so_name)  # eShip hereda el order_num de la cotización
+    best_rates_map = get_best_rates_per_box(rates_payload)
 
     if best_rates_map == 'CONNECTION-ERROR':
         register_manual(conn, sheet_manual, ctx, 'RATES_CONNECTION_ERROR',
@@ -2121,6 +2180,8 @@ def process_order(order, shop, access_token, conn, models, uid,
     attach_labels_to_odoo(models, uid, so_id, so_name, labels)
     # Desglose por caja en sale.order.shipping.guide (no sustituye lo anterior)
     sync_shipping_guides(models, cfg.ODOO_DB, uid, cfg.ODOO_PASSWORD, so_id, labels)
+    escribir_contrato(models, cfg.ODOO_DB, uid, cfg.ODOO_PASSWORD, so_id,
+                      contrato_de_labels(labels))  # campo Char (si ya existe)
     post_odoo_chatter(models, uid, so_id, so_name, order_id, labels, shipping_cost,
                       ctx.get('coupon_note'))
 

@@ -167,6 +167,21 @@ def foto(odoo, inv_id):
             'productos': productos}
 
 
+def costo(odoo, inv_id):
+    """Linea puente del costo (cogs que no es 501) por producto: {producto: [cuenta, importe]}.
+    Al volver a publicar Odoo la regenera con la cuenta y el costo vigentes; 06b la
+    regresa a como estaba con esta foto."""
+    salida = {}
+    for l in odoo.execute_kw('account.move.line', 'search_read',
+                             [[('move_id', '=', inv_id), ('display_type', '=', 'cogs'), ('balance', '<', 0)]],
+                             {'fields': ['account_id', 'balance', 'product_id']}):
+        pid = str(l['product_id'][0] if l['product_id'] else 0)
+        cuenta = l['account_id'][1].split(' ')[0]
+        actual = salida.setdefault(pid, [cuenta, 0.0])
+        actual[1] = round(actual[1] - l['balance'], 2)
+    return salida
+
+
 # =============================================================================
 # ESCRITURA
 # =============================================================================
@@ -214,6 +229,7 @@ def trasladar(odoo, catalogos, f, cfdi, nombre, partner_id):
         antes = conciliaciones(odoo, f['id'])
         conciliadas = {c for c, (_, cp) in antes.items() if cp}
         fot = foto(odoo, f['id'])
+        f['costo_antes'] = costo(odoo, f['id'])
         paso = 'regresar a borrador'
         ejecutar_sin_retorno(odoo, 'account.move', 'button_draft', [f['id']])
         paso = 'cambiar diario'
@@ -253,6 +269,7 @@ def trasladar(odoo, catalogos, f, cfdi, nombre, partner_id):
         despues = conciliaciones(odoo, f['id'])
         perdidas = [c for c in conciliadas if not (despues.get(c) or (None, []))[1]]
         fot2 = foto(odoo, f['id'])
+        f['costo_despues'] = costo(odoo, f['id'])
         problemas = []
         if r['state'] != 'posted':
             problemas.append(f"estado {r['state']}")
@@ -329,7 +346,7 @@ def main():
                 'total_cfdi': cfdi['total'], 'pago': f['payment_state'], 'uuid': uuid,
                 'cliente_antes': f['partner_id'][1] if f['partner_id'] else '',
                 'receptor_rfc': cfdi['receptor_rfc'], 'receptor_nombre': cfdi.get('receptor_nombre'),
-                'nombre_nuevo': nombre, 'estado': '', 'detalle': ''}
+                'nombre_nuevo': nombre, 'estado': '', 'detalle': '', 'costo_antes': '', 'costo_despues': ''}
         otras = otras_facturas_en_so(odoo, f)
         if not (cfdi['serie'] and cfdi['folio']):
             fila['estado'], fila['detalle'] = 'SIN_FOLIO', 'el CFDI no trae serie y folio'
@@ -362,6 +379,8 @@ def main():
                         fila['estado'], fila['detalle'] = 'FALLO', f"no se pudo resolver el cliente {cfdi['receptor_rfc']}"
                     else:
                         fila['estado'], fila['detalle'] = trasladar(odoo, catalogos, f, cfdi, nombre, partner_id)
+                        fila['costo_antes'] = json.dumps(f.get('costo_antes', {}))
+                        fila['costo_despues'] = json.dumps(f.get('costo_despues', {}))
                     hechas += 1
                     existentes.add(nombre)
                     log.info(f"{f['name']} -> {nombre}: {fila['estado']} {fila['detalle']}")
