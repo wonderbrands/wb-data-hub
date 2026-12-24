@@ -90,9 +90,18 @@ def en_trozos(lista):
         yield lista[i:i + LOTE]
 
 
-def es_factura(linea):
-    """Partida de factura o NC (lo demas en la 205.06.003 son salidas)."""
-    return linea['move_id'][1].startswith(('INV/', 'RINV/'))
+def movs_de_factura(odoo, lineas):
+    """ids de los asientos de 'lineas' que son factura o NC de cliente (lo demas
+    en la 205.06.003 son salidas).
+
+    Por tipo de documento y no por nombre: las de Amazon Business llevan la
+    serie y el folio del CFDI de Amazon (AB-1245) y con el prefijo INV/ se
+    tomaban por salidas. Su diferencia de costo se omitia o, en un kit, se
+    reportaba como 'Factura sin costo'."""
+    ids = sorted({l['move_id'][0] for l in lineas})
+    return {m['id'] for m in odoo.execute_kw('account.move', 'read', [ids],
+                                             {'fields': ['move_type']})
+            if m['move_type'] in ('out_invoice', 'out_refund')}
 
 
 def candidatas(odoo, cuenta, equipos, fin):
@@ -276,8 +285,11 @@ def run(mes):
                 'stock.picking', 'search_read',
                 [[('id', 'in', so['picking_ids']), ('picking_type_code', '=', 'outgoing'),
                   ('state', '=', 'done')]], {'fields': ['name']})
-            de_factura = {l['product_id'][0] for l in todas if l['product_id'] and es_factura(l)}
-            de_salida = {l['product_id'][0] for l in todas if l['product_id'] and not es_factura(l)}
+            movs_fac = movs_de_factura(odoo, todas)
+            lin_fac = [l for l in todas if l['move_id'][0] in movs_fac]
+            lin_sal = [l for l in todas if l['move_id'][0] not in movs_fac]
+            de_factura = {l['product_id'][0] for l in lin_fac if l['product_id']}
+            de_salida = {l['product_id'][0] for l in lin_sal if l['product_id']}
             # Solo se ajusta lo que se puede explicar. Dry-run del 29-oct: sin
             # estas reglas salian 969 SO por -949,843.87, casi todas facturas
             # del 1a1 (jun-sep) cuya SALIDA no esta en la 205.06.003: no es una
@@ -304,8 +316,8 @@ def run(mes):
             })
             if caso == 'KIT':
                 tipo, kits, comp = revisar_kit(odoo, so, facturas)
-                facturado = round(-sum(a_float(l['balance']) for l in todas if es_factura(l)), 2)
-                despachado = round(sum(a_float(l['balance']) for l in todas if not es_factura(l)), 2)
+                facturado = round(-sum(a_float(l['balance']) for l in lin_fac), 2)
+                despachado = round(sum(a_float(l['balance']) for l in lin_sal), 2)
                 if not de_factura:
                     tipo = 'Factura sin costo'
                 reporte.append([mes, tipo, so['name'], nombres_fac, nombres_sal, kits, comp,

@@ -32,6 +32,9 @@ reporte de antiguedad) mientras:
                          en Amazon
   ESPERA_SETTLEMENT      el reverso necesita el settlement del reembolso y
                          Amazon aun lo retiene
+  TIMBRADO_FALLIDO       07 publico la NC pero el PAC no la timbro. Sin UUID no
+                         es una NC ante el SAT: no se concilia. El error de 07
+                         se conserva en error_log hasta que la NC tenga UUID
 
 El reverso se registra con el asistente de pago de Odoo sobre la NC
 (account.payment.register), el mismo mecanismo que 03 usa en las facturas.
@@ -71,7 +74,9 @@ SALIDA
     NC_PAYMENT_REVERSED    hubo reverso contra la 102.02.008
   CSV en esta carpeta: nc_sin_conciliar_<fecha>.csv, el reporte de
   antiguedad (punto 5 de Jero): una linea por NC que sigue abierta, con su
-  motivo.
+  motivo. Con AMZ_NC_CORREO_DIR deja ahi ademas nc_sin_conciliar.csv y
+  email_body_nc.html para el correo a Finanzas (amz_alerta_nc_sin_conciliar_flow
+  lo corre en seco: solo lee).
 
 BLINDAJES
   La revalidacion es el saldo de la NC leido de Odoo justo antes de escribir:
@@ -80,6 +85,7 @@ BLINDAJES
 
 VARIABLES
   AMZ_REFUNDS_DRY_RUN       true = dice que haria; no escribe nada
+  AMZ_NC_CORREO_DIR         carpeta donde dejar los archivos del correo
   AMZ_REFUNDS_TBL_PAYMENTS  tabla de cobros registrados (en pruebas se puede
                             leer finance.mkp_payments_prod)
 """
@@ -87,6 +93,7 @@ VARIABLES
 import os
 import sys
 import csv
+import html
 import json
 import logging
 import xmlrpc.client
@@ -113,6 +120,7 @@ from _amz_common import (
 
 TBL_REFUNDS = f'finance.mkp_refunds_{ENTORNO}'
 DRY_RUN = os.getenv('AMZ_REFUNDS_DRY_RUN', 'false').lower().strip() in ('1', 'true', 'si')
+CORREO_DIR = os.getenv('AMZ_NC_CORREO_DIR', '').strip()
 CON_NC = ('ODOO_NC_POSTED', 'ODOO_NC_B2B_LINKED')
 TOLERANCIA_CENTAVOS = 0.02
 TOLERANCIA_DIFERENCIA = 1.00
@@ -138,7 +146,8 @@ REPORTE = ['nc', 'fecha_nc', 'monto_nc', 'saldo_nc', 'dias_abierta', 'orden', 's
 
 # Motivo de espera -> categoria del reporte de antiguedad (correo de Jero).
 CATEGORIA = {'VENTA_SIN_LIBERAR': 'venta sin liberar', 'COBRO_SIN_REGISTRAR': 'cobro sin registrar',
-             'DIFERENCIA_MAYOR_A_1': 'diferencia mayor a $1'}
+             'DIFERENCIA_MAYOR_A_1': 'diferencia mayor a $1',
+             'TIMBRADO_FALLIDO': 'NC sin timbrar'}
 
 
 # =============================================================================
@@ -171,6 +180,12 @@ def guardar(db_conn, record_id, status=None, error_log=None, cobrada=None, pago_
     """, (status, error_log, cobrada, pago_id, pago_id, record_id))
     db_conn.commit()
     cursor.close()
+
+
+def error_de_timbrado(r):
+    """El 'TIMBRADO_FALLIDO: ...' que dejo 07, o None."""
+    previo = (r.get('error_log') or '').split(' | ERROR en 08')[0]
+    return previo if previo.startswith('TIMBRADO_FALLIDO') else None
 
 
 def depositos_de(db_conn, settlements):
@@ -379,7 +394,8 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, ctx, deposito_reembolso):
         return fila
 
     nc = odoo.execute_kw('account.move', 'read', [[r['odoo_refund_id']]],
-                         {'fields': ['name', 'state', 'date', 'amount_total']})
+                         {'fields': ['name', 'state', 'date', 'amount_total',
+                                     'l10n_mx_edi_cfdi_uuid']})
     if not nc or nc[0]['state'] != 'posted':
         return cerrar('ERROR', motivo='NC_NO_PUBLICADA',
                       detalle=f"la NC {r['odoo_refund_id']} no esta publicada en Odoo")
@@ -404,6 +420,12 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, ctx, deposito_reembolso):
     fila.update({'saldo_nc': saldo, 'factura_debe': debe,
                  'factura_cobrada': 'no' if debe >= a_float(factura['amount_total']) - 0.01
                  else ('si' if debe <= 0.005 else 'parcial')})
+    # Sin UUID la NC no existe ante el SAT: no se concilia (en pruebas el
+    # timbrado esta apagado). Va antes de cualquier cierre para que no se
+    # pierda el error que dejo 07.
+    if ENTORNO == 'prod' and not nc['l10n_mx_edi_cfdi_uuid']:
+        previo = (error_de_timbrado(r) or 'TIMBRADO_FALLIDO: la NC no tiene UUID').split(': ', 1)
+        return cerrar('ERROR', motivo='TIMBRADO_FALLIDO', detalle=previo[-1])
     if saldo <= 0.005:
         pago = pago_de_reverso(odoo, r['odoo_refund_id'])
         return cerrar('YA_CONCILIADA', status='NC_PAYMENT_REVERSED' if pago else 'NC_APPLIED_INVOICE',
@@ -485,6 +507,54 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, ctx, deposito_reembolso):
 
 
 # =============================================================================
+# CORREO A FINANZAS (mismo patron que 22_alerta_sat_cancelado.py)
+# =============================================================================
+
+def escribir_correo(abiertas, por_categoria):
+    """nc_sin_conciliar.csv (adjunto) y email_body_nc.html en AMZ_NC_CORREO_DIR."""
+    with open(os.path.join(CORREO_DIR, 'nc_sin_conciliar.csv'), 'w', newline='',
+              encoding='utf-8-sig') as fh:
+        writer = csv.DictWriter(fh, fieldnames=REPORTE, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(abiertas)
+
+    def celda(v):
+        return html.escape(str(v if v is not None else ''))
+    resumen = ''.join(f"<tr><td>{celda(c)}</td><td align='right'>{n}</td>"
+                      f"<td align='right'>${importe:,.2f}</td></tr>"
+                      for c, (n, importe) in sorted(por_categoria.items()))
+    renglones = ''.join(
+        f"<tr><td>{celda(f.get('nc'))}</td><td>{celda(f.get('fecha_nc'))}</td>"
+        f"<td align='right'>{celda(f.get('dias_abierta'))}</td>"
+        f"<td align='right'>${a_float(f.get('saldo_nc') or 0):,.2f}</td>"
+        f"<td>{celda(f.get('so'))}</td><td>{celda(f.get('factura'))}</td>"
+        f"<td>{celda(f.get('categoria'))}</td><td>{celda(f.get('detalle'))[:200]}</td></tr>"
+        for f in abiertas[:60])
+    total = sum(importe for _, importe in por_categoria.values())
+    tabla = ('<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;'
+             'font-family:Arial;font-size:12px">')
+    cuerpo = f"""
+<p>Notas de crédito de <b>Amazon</b> publicadas en Odoo que <b>siguen sin conciliar</b>, para la
+revisión del cierre. El flujo las concilia solo cuando se cumple lo que esperan; revisar las más
+antiguas.</p>
+<p><b>{len(abiertas)} NC por ${total:,.2f}</b> (detalle completo en el adjunto).</p>
+{tabla}
+<tr style="background:#eee"><th>Motivo</th><th>NC</th><th>Saldo</th></tr>
+{resumen}
+</table>
+<br>
+{tabla}
+<tr style="background:#eee"><th>NC</th><th>Fecha</th><th>Días</th><th>Saldo</th><th>SO</th><th>Factura</th><th>Motivo</th><th>Detalle</th></tr>
+{renglones}
+</table>
+{'<p>(Se muestran las 60 más antiguas; el resto está en el adjunto.)</p>' if len(abiertas) > 60 else ''}
+<p>Saludos,<br><b>Data team</b></p>
+"""
+    with open(os.path.join(CORREO_DIR, 'email_body_nc.html'), 'w', encoding='utf-8') as fh:
+        fh.write(cuerpo)
+
+
+# =============================================================================
 # CORRIDA
 # =============================================================================
 
@@ -493,7 +563,7 @@ def run():
     db_conn = get_db_connection()
     pendientes = leer(db_conn, f"""
         SELECT id, mkp_order_id, mp_refund_id, odoo_so_name, odoo_invoice_id, odoo_refund_id, odoo_refund_name,
-               refund_amount, raw_json
+               refund_amount, raw_json, error_log
         FROM {TBL_REFUNDS}
         WHERE marketplace = %s AND status IN {CON_NC}
           AND odoo_refund_id IS NOT NULL AND odoo_invoice_id IS NOT NULL
@@ -530,7 +600,9 @@ def run():
             # Fail-closed: cualquier lectura que falle deja la NC como estaba.
             log.error(f"{r['mkp_order_id']} {r['odoo_refund_name']}: {e}")
             if not DRY_RUN:
-                guardar(db_conn, r['id'], error_log=f"ERROR en 08: {str(e)[:900]}")
+                previo = error_de_timbrado(r)
+                guardar(db_conn, r['id'], error_log=(f"{previo} | " if previo else '')
+                        + f"ERROR en 08: {str(e)[:900]}")
             fila = {'nc': r['odoo_refund_name'], 'orden': r['mkp_order_id'], 'so': r['odoo_so_name'],
                     'resultado': 'ERROR', 'motivo': 'ERROR', 'categoria': 'otro', 'detalle': str(e)[:300]}
         filas.append(fila)
@@ -560,10 +632,12 @@ def run():
         log.info(f"NC SIN CONCILIAR ({len(abiertas)}): {salida}")
         for cat_, (n, importe) in sorted(por_categoria.items()):
             log.info(f"  {cat_:<26}{n:>5}{importe:>14,.2f}")
+        if CORREO_DIR:
+            escribir_correo(abiertas, por_categoria)
 
     atender = sum(n for clave, n in conteo.items()
-                  if clave in ('CXC_INCORRECTA', 'NC_NO_PUBLICADA', 'REVERSO_RECHAZADO',
-                               'REVERSO_SIN_CONFIRMAR', 'ERROR'))
+                  if clave in ('CXC_INCORRECTA', 'NC_NO_PUBLICADA', 'TIMBRADO_FALLIDO',
+                               'REVERSO_RECHAZADO', 'REVERSO_SIN_CONFIRMAR', 'ERROR'))
     if atender and ENTORNO == 'prod' and not DRY_RUN:
         notify_slack(f":warning: Conciliacion de NC Amazon: {atender} NC con error "
                      f"(error_log en {TBL_REFUNDS}).")

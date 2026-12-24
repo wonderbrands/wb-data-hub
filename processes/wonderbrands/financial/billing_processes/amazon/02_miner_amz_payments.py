@@ -56,6 +56,13 @@ de credito de Mercado Libre y todavia no existe. Tampoco hace falta. El
 MAX(date_released) ya registrado en la propia tabla de cobros ES la marca de
 agua: menos estado que mantener y no se puede desincronizar.
 
+La marca solo mira 15 dias atras del ultimo deposito registrado. Un settlement
+que llega a la base mas tarde que eso no se leia nunca: el 27868960051
+(depositado el 28-oct) llego el 19-nov y dejo 2,277 cobros sin registrar hasta
+el 9-dic. Por eso, ademas de la ventana, cada corrida busca los settlements en
+MXN depositados desde DEPOSITOS_DESDE que no tienen ningun cobro registrado y
+los lee completos (settlements_sin_cobros).
+
 
 El desglose (base, IVA, comisiones, piezas) no tiene columna aqui. Vive en el
 raw_json de finance.mkp_billing_*, que el loader lee para el chatter.
@@ -232,6 +239,12 @@ LOOKBACK_DAYS = 15
 # de ~15-45 dias; 90 da holgura y evita recorrer todo el historico.
 DEDUP_LOOKBACK_DAYS = 90
 
+# Settlements que no pueden faltar (F-132): depositados en MXN desde el primer
+# deposito con cobros uno a uno. Los de USD y CAD y los que Finanzas concilia a
+# mano quedan fuera.
+DEPOSITOS_DESDE = '2026-10-08 00:00:00'
+SETTLEMENTS_A_MANO = ('27640987311',)
+
 
 # =============================================================================
 # QUERY DE COBROS
@@ -315,7 +328,7 @@ ORDER BY e.deposit_date, a.settlement_id, a.order_id
 """
 
 
-def construir_query():
+def construir_query(settlements=None):
     """Arma la query final segun el alcance.
 
     El fragmento va SIN placeholders %s para no alterar el orden de los tres
@@ -325,7 +338,12 @@ def construir_query():
     # Settlement y ordenes vienen de la configuracion; se validan contra su
     # formato (digitos / 999-9999999-9999999) antes de interpolarlos.
     filtro = ''
-    if AMZ_SETTLEMENT_ID:
+    if settlements:
+        malos = [s for s in settlements if not str(s).isdigit()]
+        if malos:
+            raise Exception(f"settlement_id invalidos: {malos}")
+        filtro = f"AND a.settlement_id IN ({', '.join(repr(str(s)) for s in settlements)})"
+    elif AMZ_SETTLEMENT_ID:
         if not AMZ_SETTLEMENT_ID.isdigit():
             raise Exception(f"AMZ_SETTLEMENT_ID invalido: '{AMZ_SETTLEMENT_ID}'")
         partes = [f"a.settlement_id = '{AMZ_SETTLEMENT_ID}'"]
@@ -379,6 +397,37 @@ def aplicar_lookback(watermark):
     else:
         dt = datetime.strptime(str(watermark)[:19], '%Y-%m-%d %H:%M:%S')
     return (dt - timedelta(days=LOOKBACK_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def settlements_sin_cobros(db_conn):
+    """[(settlement_id, deposit_date)] de los settlements en MXN depositados
+    desde DEPOSITOS_DESDE que no tienen ni un cobro en la tabla. Se compara
+    contra lo registrado y no contra la marca de agua: asi no importa cuanto
+    tarde en llegar el settlement."""
+    cursor = db_conn.cursor()
+    cursor.execute("""
+        SELECT settlement_id, deposit_date FROM somos_reyes.amz_settlement_report
+        WHERE currency = 'MXN' AND deposit_date >= %s AND deposit_date <= NOW()
+        ORDER BY deposit_date
+    """, (DEPOSITOS_DESDE,))
+    depositados = [(str(s), d) for s, d in cursor.fetchall()]
+    cursor.execute(f"""
+        SELECT DISTINCT SUBSTRING_INDEX(payment_id, ':', 1) FROM {TBL_PAYMENTS}
+        WHERE marketplace = %s
+    """, (MARKETPLACE,))
+    registrados = {str(f[0]) for f in cursor.fetchall()}
+    cursor.close()
+    return [(s, d) for s, d in depositados
+            if s not in registrados and s not in SETTLEMENTS_A_MANO]
+
+
+def leer_cobros(db_conn, desde, settlements=None):
+    """Cobros depositados desde 'desde'; con settlements, solo los de esos."""
+    cursor = db_conn.cursor(dictionary=True)
+    cursor.execute(construir_query(settlements), (desde, DEDUP_LOOKBACK_DAYS, desde))
+    rows = cursor.fetchall()
+    cursor.close()
+    return rows
 
 
 # =============================================================================
@@ -505,10 +554,28 @@ def run():
         log.info("ALCANCE COMPLETO: todos los cobros liberados de la ventana.")
 
     t0 = tm.time()
-    cursor = db_conn.cursor(dictionary=True)
-    cursor.execute(construir_query(), (desde, DEDUP_LOOKBACK_DAYS, desde))
-    rows = cursor.fetchall()
-    cursor.close()
+    rows = leer_cobros(db_conn, desde)
+
+    # Settlements que llegaron a la base despues de que la ventana los paso.
+    # Con alcance o acotado a facturadas (pruebas) la tabla esta incompleta a
+    # proposito y la comparacion no aplica.
+    if not AMZ_SETTLEMENT_ID and not SOLO_FACTURADAS:
+        leidos = {str(r['settlement_id']) for r in rows}
+        tardios = [(s, d) for s, d in settlements_sin_cobros(db_conn) if s not in leidos]
+        if tardios:
+            nuevas = leer_cobros(db_conn, str(min(d for _, d in tardios))[:19],
+                                 [s for s, _ in tardios])
+            rows += nuevas
+            por_s = {}
+            for r in nuevas:
+                por_s[str(r['settlement_id'])] = por_s.get(str(r['settlement_id']), 0) + 1
+            detalle = ', '.join(f"{s} (deposito {str(d)[:10]}): {por_s.get(s, 0)} cobro(s)"
+                                for s, d in tardios)
+            log.warning(f"{len(tardios)} settlement(s) depositados sin cobros registrados, "
+                        f"fuera de la ventana. Se leen ahora: {detalle}")
+            if ENTORNO == 'prod':
+                notify_slack(f":warning: Settlement(s) de Amazon que llegaron tarde a la base "
+                             f"y no tenian cobros registrados: {detalle}.")
     log.info(f"{len(rows)} fila(s) leidas en {round(tm.time() - t0, 1)}s")
 
     if not rows:
