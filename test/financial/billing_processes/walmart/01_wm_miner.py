@@ -60,7 +60,8 @@ Clasificacion de la ORDEN:
 
 Las filas en estado final (facturadas, TOTAL_DIFF...) no se tocan. Las que
 siguen abiertas se reescriben en cada corrida; si la orden cambio de
-clasificacion, las que sobran pasan a DESCARTADA.
+clasificacion, las que sobran pasan a DESCARTADA. Un ERROR con menos de 3
+intentos cuenta como abierto: vuelve a su pendiente y conserva el contador.
 
 Variables:
   WM_START_DATE  AAAA-MM-DD. Vacio = dia 1 del mes anterior (CDMX).
@@ -86,6 +87,7 @@ from _wm_common import (configurar_log, log, banner, get_db_connection, notify_s
                         ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DESCARTADA,
                         ST_MANUAL_SERIE, SKUS_FACTURA_MANUAL, USAR_CRAWLER, PRE_RECIBIDO,
                         ST_WM_CANCELADO, ST_WM_CANCELADO_PARCIAL, PRE_CON_ERROR,
+                        ST_ERROR, MAX_REINTENTOS,
                         precfdi_por_linea, cfdis_ligados_por_linea, recibidos_por_linea,
                         peticiones_por_orden, es_linea_propia, SUFIJO_RESTO,
                         inicio_de_mes, a_float, a_json, normalizar_uuid, lotes, a_datetime,
@@ -221,12 +223,19 @@ def leer_sos(cur, pedidos, so_names, pos=()):
 
 
 def leer_filas_existentes(cur):
-    cur.execute(f"""SELECT id, mkp_order_id, status FROM {TBL_BILLING}
+    cur.execute(f"""SELECT id, mkp_order_id, status, retry_count_loader FROM {TBL_BILLING}
                     WHERE marketplace = %s""", (MARKETPLACE,))
     por_orden = defaultdict(list)
     for r in cur.fetchall():
         por_orden[r['mkp_order_id'].split(':', 1)[0]].append(r)
     return por_orden
+
+
+def es_refrescable(fila):
+    """La misma condicion que sql_upsert(): estados abiertos y ERROR con
+    reintentos disponibles. Un ERROR agotado se queda para revisarlo a mano."""
+    return fila['status'] in REFRESCABLES or (
+        fila['status'] == ST_ERROR and (fila['retry_count_loader'] or 0) < MAX_REINTENTOS)
 
 
 # =============================================================================
@@ -429,11 +438,12 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
     # sin CFDI vigente: espera todo el mes por si el cliente la corrige; con el
     # mes cerrado se factura a publico general como cualquier venta de WB (04
     # pone la fecha). Si Walmart timbra despues, 03 lo marca DOBLE_CFDI
-    # (Finanzas, 7-dic, punto 10).
+    # (Finanzas, 7-dic, punto 10). El crawler llama ERROR / NUEVO a lo mismo: si
+    # Data lo carga antes del cierre no debe volver a detener la orden.
     if tipos <= {'WB', 'REVISAR'} and 'REVISAR' in tipos:
         motivos = {m for v in clases.values() if v[0] == 'REVISAR' for m in v[1]}
-        if motivos <= {'API:CON_ERROR', 'API:NUEVO'} and \
-                a_datetime(lineas[0]['order_date']) < inicio_de_mes():
+        if motivos & {'API:CON_ERROR', 'API:NUEVO'} and mes_cerrado \
+                and motivos <= {'API:CON_ERROR', 'API:NUEVO', 'ERROR', 'NUEVO'}:
             return [fila_orden(ST_PENDING_WB, f"Peticion a Walmart sin CFDI ({', '.join(sorted(motivos))}) y "
                                               f"el mes ya cerro: se factura a publico general")]
 
@@ -456,7 +466,7 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
 
 def sql_upsert():
     r = ', '.join(f"'{s}'" for s in REFRESCABLES)
-    cond = f"status IN ({r})"
+    cond = f"(status IN ({r}) OR (status = '{ST_ERROR}' AND COALESCE(retry_count_loader, 0) < {MAX_REINTENTOS}))"
     return f"""
         INSERT INTO {TBL_BILLING}
             (marketplace, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json,
@@ -534,9 +544,9 @@ def main():
     # Filas abiertas de estas ordenes que ya no corresponden.
     claves = {f['mkp_order_id'] for f in deseadas}
     descartar = [r for p in pedidos for r in existentes.get(p, [])
-                 if r['mkp_order_id'] not in claves and r['status'] in REFRESCABLES]
+                 if r['mkp_order_id'] not in claves and es_refrescable(r)]
     cerradas_conflicto = [r for p in pedidos for r in existentes.get(p, [])
-                          if r['mkp_order_id'] not in claves and r['status'] not in REFRESCABLES
+                          if r['mkp_order_id'] not in claves and not es_refrescable(r)
                           and r['status'] != ST_DESCARTADA]
 
     resumen = Counter(f['status'] for f in deseadas)
