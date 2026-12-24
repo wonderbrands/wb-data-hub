@@ -1,6 +1,6 @@
 # Notas de crédito de Walmart
 
-**Estado (23-dic-2026): listo para producción, apagado.** Scripts en `processes/` (copia idéntica en `test/`) y flujo `wm_credit_notes_flow` con el trigger desactivado y `dry_run` en `true`. El flujo no ha emitido ninguna NC en producción. Ver "Para encenderlo".
+**Estado (24-dic-2026): en `main` (PR #97), apagado.** Scripts en `processes/` (copia idéntica en `test/`) y flujo `wm_credit_notes_flow` con el trigger desactivado y `dry_run` en `true`. El miner y el clasificador ya corrieron contra `mkp_refunds_prod` (23-dic: 977 devoluciones; 850 clasificadas, 110 sin SO y 17 en espera). No se ha emitido ninguna NC. Ver "Para encenderlo".
 
 ## Qué hace
 
