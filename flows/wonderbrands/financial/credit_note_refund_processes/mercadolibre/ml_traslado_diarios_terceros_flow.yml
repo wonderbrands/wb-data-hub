@@ -14,6 +14,9 @@ description: "Traslado de CFDI de MeLi a sus diarios de terceros (MELI / MLNC) c
 #     cada noche al terminar ml_credit_notes_flow de la cadena de medianoche (00:00 CDMX) y se corta solo a
 #     las 05:45 CDMX, antes de la cadena de las 06:00. Cada noche retoma lo que siga en INV/DEV/BON.
 #   - Al terminar oct–nov (la corrida en seco ya no da "SE TRASLADARÍA"), volver a poner `disabled: true`.
+# Recuperación (24-dic): cada corrida termina primero los documentos que una anterior dejó a medias. Para las facturas
+#   que quedaron en borrador antes de eso (F-146): ejecutar a mano con modo=recuperar, que va en seco; revisar el CSV
+#   Recuperar_*.csv y repetir con confirmar_recuperar=PUBLICAR. No toma documentos nuevos y usa una sola línea.
 # Oficiales (MELIOF/MELIOFNC, ~50 documentos) queda fuera de la nocturna: su cadena corre a las 03:00.
 
 concurrency:
@@ -21,6 +24,20 @@ concurrency:
   behavior: FAIL
 
 inputs:
+  - id: modo
+    type: SELECT
+    values:
+      - trasladar
+      - recuperar
+    defaults: trasladar
+  - id: documentos
+    type: STRING
+    defaults: "SO10286748=INV/2026/223496,SO10297941=INV/2026/228390,SO10353374=INV/2026/193380,SO10354718=INV/2026/157731,SO10368219=INV/2026/200345,SO10375597=INV/2026/163632"
+    description: "Solo modo=recuperar: SO=nombre anterior de la factura, separados por coma"
+  - id: confirmar_recuperar
+    type: STRING
+    required: false
+    description: "Solo modo=recuperar: escribir PUBLICAR para que escriba en Odoo; vacío = en seco"
   - id: lines
     type: INT
     defaults: 6
@@ -93,7 +110,10 @@ tasks:
           SERIES: "{{ inputs.series }}"
           BATCH_LIMIT: "{{ inputs.batch_limit }}"
           HASTA: "{{ inputs.hasta }}"
-          LINES: "{{ inputs.lines }}"
+          LINES: "{{ inputs.modo == 'recuperar' ? 1 : inputs.lines }}"
+          MODO: "{{ inputs.modo }}"
+          DOCUMENTOS: "{{ inputs.documentos }}"
+          CONFIRMAR_RECUPERAR: "{{ inputs.confirmar_recuperar ?? '' }}"
           # Disparado por la cadena de MeLi: solo trabaja si esa cadena es la de medianoche
           TRIGGER_FLOW: "{{ trigger.flowId ?? '' }}"
           PYTHONUNBUFFERED: "1"
@@ -141,5 +161,5 @@ errors:
     url: "{{ secret('SLACK_WEBHOOK') }}"
     payload: |
       {
-        "text": "🚨 *¡Fallo en el traslado de CFDI de MeLi a diarios de terceros!* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`\n*Fecha:* `{{ execution.startDate }}`\nRevisar el log de la línea que falló: puede haber quedado un documento en borrador (el log dice cuál)."
+        "text": "🚨 *¡Fallo en el traslado de CFDI de MeLi a diarios de terceros!* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`\n*Fecha:* `{{ execution.startDate }}`\nRevisar el log de la línea que falló: puede haber quedado un documento en borrador (el log dice cuál). La siguiente corrida lo termina."
       }
