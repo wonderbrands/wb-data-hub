@@ -17,6 +17,10 @@
 #               del día (el SAT no timbra con más de 72 h). Si la SO tiene su línea C-ENVIO sin facturar, se liga.
 # Blindajes: revalidación FAIL-CLOSED por ref justo antes del create; solo se reintentan lecturas; una corrida a
 # la vez (Kestra concurrency 1). DRY_RUN=true por defecto. Timbrado apagado en staging.
+# Factura nuestra a medias (ref AUTOINV:<SO>:ENVIO viva sin terminar): la siguiente corrida la retoma, nunca crea otra.
+#   ERROR "SIN_PUBLICAR: ..."     borrador que Odoo no publicó -> se publica y se timbra.
+#   ERROR "TIMBRADO_FALLIDO: ..." publicada sin UUID -> se vuelve a timbrar solo si sigue sin CFDI y dentro de las
+#                                 72 h del SAT; después queda en la alerta diaria para que Finanzas decida.
 # El mismo script hace el BARRIDO HISTÓRICO de 2026: DESDE=2026-01-01 y GRACE_DAYS=0, una sola vez.
 import os
 import sys
@@ -65,6 +69,7 @@ STORE = get_store_config()
 MARKETPLACE_CTRL = STORE['marketplace'].replace('MERCADO_LIBRE', 'MERCADO_LIBRE_ENVIO', 1)
 TBL = f"finance.mkp_billing_{ENTORNO}"
 ENVIO_PRODUCT_CODE = "C-ENVIO"
+DIAS_TIMBRADO = 3                                                        # el SAT no timbra con más de 72 h
 TAX_ID = int(os.getenv("TAX_ID_MARKETPLACES", "14"))
 PARTNER_PG = int(os.getenv("PARTNER_ID_PUBLICO_GENERAL", "13436"))
 EDI_PAYMENT_METHOD_ID = int(os.getenv("EDI_PAYMENT_METHOD_ID", "3"))
@@ -129,6 +134,29 @@ def xml_info(xml_b64):
     rec = root.find("cfdi:Receptor", NS)
     return {"ship": ship, "rfc": rec.get("Rfc") if rec is not None else None,
             "uso": rec.get("UsoCFDI") if rec is not None else None}
+
+
+def timbrar(inv_id):
+    """Timbra una factura publicada. Devuelve (uuid, error): decide el UUID que queda en la factura, no la llamada."""
+    error = None
+    ctx = {"active_model": "account.move", "active_ids": [inv_id]}
+    try:
+        wiz = odoo("account.move.send.wizard", "create", {"is_download_only": False}, context=ctx)
+        odoo("account.move.send.wizard", "action_send_and_print", [wiz], context=ctx)
+    except Exception as e:
+        if "cannot marshal None" not in str(e):
+            error = str(e)
+    uuid = sr("account.move", [("id", "=", inv_id)], ["l10n_mx_edi_cfdi_uuid"])[0]["l10n_mx_edi_cfdi_uuid"] or None
+    return uuid, None if uuid else (error or "el timbrado terminó sin UUID")
+
+
+def reabrir_cobro(cur, pay_ids, inv_name):
+    """Cobro del envío: si el 04 ya lo había tomado y lo dejó como "factura ya pagada" (no había factura de envío),
+    vuelve a PENDING para que el 04 lo aplique a esta factura (elige la de saldo igual al cobro)."""
+    ids = [p.strip() for p in str(pay_ids).split(",") if p.strip()]
+    cur.execute(f"""UPDATE finance.mkp_payments_prod SET status = 'PENDING', error_log = %s
+                    WHERE marketplace = %s AND status = 'INVOICE_SETTLED' AND payment_id IN ({','.join(['%s'] * len(ids))})""",
+                (f"Envío acordado: se aplica a {inv_name}", STORE['marketplace'], *ids))
 
 
 def control(cur, order_id, so, status, note, total, inv_name=None, uuid=None):
@@ -214,22 +242,47 @@ def main():
         so_ship_lines = sr("sale.order.line", [("id", "in", so["order_line"]), ("product_id", "=", env_prod[0])],
                            ["qty_invoiced", "product_uom_qty"])
         globales = [i for i in invs if "," in (i.get("invoice_origin") or "")]
-        if any(i.get("ref") == ref for i in invs):
-            status, note = "YA_FACTURADO", f"Ya existe {ref}"
+        # Factura de envío nuestra ya creada (publicada o borrador): terminada, a medias o repetida
+        propias = sr("account.move", [("ref", "=", ref), ("move_type", "=", "out_invoice"), ("state", "!=", "cancel")],
+                     ["id", "name", "state", "invoice_date", "amount_total", "l10n_mx_edi_cfdi_uuid", "l10n_mx_edi_cfdi_state"])
+        propia = propias[0] if propias else None
+        borrador = bool(propia) and propia["state"] == "draft"
+        terminada = bool(propia) and not borrador and bool(
+            propia["l10n_mx_edi_cfdi_uuid"] or propia["l10n_mx_edi_cfdi_state"] or not DO_STAMPING)
+        if len(propias) > 1:
+            status, note = "ERROR", f"Hay {len(propias)} facturas vivas con {ref} (ids {', '.join(str(i['id']) for i in propias)}): dejar una"
+        elif terminada:
+            status, note, uuid = "YA_FACTURADO", f"Ya existe {ref} ({propia['name']})", propia["l10n_mx_edi_cfdi_uuid"] or None
+            if not DRY_RUN:
+                reabrir_cobro(cur, pay_ids, propia["name"])
+        elif propia and abs(float(propia["amount_total"]) - net) > 0.05:
+            status, note = "ERROR", (f"{ref} (id {propia['id']}, {propia['state']}) es por ${float(propia['amount_total']):,.2f} y el "
+                                     f"pago neto es ${net:,.2f}: revisar antes de {'publicar' if borrador else 'timbrar'}")
+        elif propia and not borrador:
+            if (hoy_mx - datetime.strptime(str(propia["invoice_date"]), "%Y-%m-%d").date()).days > DIAS_TIMBRADO:
+                status, note = "ERROR", (f"TIMBRADO_FALLIDO: {propia['name']} del {propia['invoice_date']} sigue sin CFDI y ya pasaron "
+                                         f"las 72 h del SAT: Finanzas decide")
         elif meli and meli["ship"]:
             status, note = "YA_EN_CFDI_MELI", "El CFDI de MeLi de la orden ya trae el envío"
         elif inv_ship and all((i.get("l10n_mx_edi_cfdi_uuid") or "").upper() == meli_uuid and meli_uuid for i in inv_ship):
             status, note = "ENVIO_EN_FACTURA_MELI", f"La C-ENVIO está en {inv_ship[0]['name']} (CFDI de MeLi) sin que el CFDI la cubra"
         elif inv_ship:
             status, note = "YA_FACTURADO", f"Envío ya facturado en {', '.join(i['name'] for i in inv_ship)}"
-        elif any(ln["qty_invoiced"] >= ln["product_uom_qty"] > 0 for ln in so_ship_lines):
-            status, note = "YA_FACTURADO", "La línea de envío de la SO ya está facturada"
+        elif not propia and any(ln["qty_invoiced"] >= ln["product_uom_qty"] > 0 for ln in so_ship_lines):
+            # Odoo cuenta como facturada la línea aunque su factura siga en borrador: eso no es un envío facturado
+            sin_publicar = sr("account.move.line", [("sale_line_ids", "in", [ln["id"] for ln in so_ship_lines]),
+                                                    ("parent_state", "=", "draft")], ["move_id"])
+            if sin_publicar:
+                status, note = "ERROR", (f"SIN_PUBLICAR: la C-ENVIO de la SO está en una factura en borrador "
+                                         f"(id {sin_publicar[0]['move_id'][0]}): publicarla o cancelarla")
+            else:
+                status, note = "YA_FACTURADO", "La línea de envío de la SO ya está facturada"
         elif globales:
             status, note = "EN_FACTURA_GLOBAL", f"La SO está en la factura global {globales[0]['name']}: revisar si cubre el envío"
         if status:
             counts[status] = counts.get(status, 0) + 1
             rows.append({"Orden": order_id, "SO": so["name"], "Neto envío": net, "Estado": status, "Nota": note})
-            control(cur, order_id, so["name"], status, note, net)
+            control(cur, order_id, so["name"], status, note, net, uuid=uuid)
             continue
         # Receptor: el de la factura de MeLi del producto; si no hay RFC, Público en General
         base_inv = next((i for i in invs if meli_uuid and (i.get("l10n_mx_edi_cfdi_uuid") or "").upper() == meli_uuid), None)
@@ -241,50 +294,50 @@ def main():
         line = {"product_id": env_prod[0], "quantity": 1, "price_unit": round(net / 1.16, 6), "tax_ids": [(6, 0, [TAX_ID])]}
         if so_line:
             line["sale_line_ids"] = [(4, so_line[0]["id"])]
-        msg = (f"{'factura' if not DRY_RUN else '[SECO] facturaría'} envío ${net:,.2f} a "
+        msg = (f"{'factura' if not DRY_RUN else '[SECO] retomaría la factura del' if propia else '[SECO] facturaría'} envío ${net:,.2f} a "
                f"{'RFC ' + meli['rfc'] if rfc_ok else 'Público en General'}{' (ligada a la línea de la SO)' if so_line else ''}")
         if DRY_RUN:
             counts["POR_FACTURAR"] = counts.get("POR_FACTURAR", 0) + 1
             rows.append({"Orden": order_id, "SO": so["name"], "Neto envío": net, "Estado": "POR_FACTURAR", "Nota": msg})
             log.info(f"{order_id} {so['name']}: {msg}")
             continue
+        sin_publicar = False
         try:
-            if sr("account.move", [("ref", "=", ref), ("state", "!=", "cancel")], ["id"]):   # FAIL-CLOSED: si falla, no se crea
-                raise RuntimeError(f"Ya existe {ref} (revalidación)")
-            inv_id = odoo("account.move", "create", {
-                "move_type": "out_invoice", "ref": ref, "partner_id": partner, "invoice_origin": so["name"],
-                "team_id": so["team_id"][0] if so["team_id"] else False, "invoice_date": str(hoy_mx), "date": str(hoy_mx),
-                "l10n_mx_edi_usage": uso, "l10n_mx_edi_payment_method_id": EDI_PAYMENT_METHOD_ID,
-                "l10n_mx_edi_payment_policy": "PUE", "invoice_payment_term_id": False,
-                "narration": ODOO15_MARK if so.get("odoo15") else False,
-                "invoice_line_ids": [(0, 0, line)]})
-            cxc = sr("account.move.line", [("move_id", "=", inv_id), ("account_type", "=", "asset_receivable")], ["id"])
-            odoo("account.move", "write", [inv_id], {"line_ids": [(1, c["id"], {"account_id": acc_cxc[0]}) for c in cxc]})
-            odoo("account.move", "action_post", [inv_id])
-            if DO_STAMPING:
-                ctx = {"active_model": "account.move", "active_ids": [inv_id]}
-                try:
-                    wiz = odoo("account.move.send.wizard", "create", {"is_download_only": False}, context=ctx)
-                    odoo("account.move.send.wizard", "action_send_and_print", [wiz], context=ctx)
-                except Exception as e:
-                    if "cannot marshal None" not in str(e):
-                        note = f"TIMBRADO_FALLIDO: {str(e)[:200]} | "
-            inv = sr("account.move", [("id", "=", inv_id)], ["name", "l10n_mx_edi_cfdi_uuid", "amount_total"])[0]
-            inv_name, uuid = inv["name"], inv["l10n_mx_edi_cfdi_uuid"] or None
-            odoo("account.move", "message_post", [inv_id], body=(
-                f"FACTURA DE ENVÍO ACORDADO (MeLi). Orden {order_id}, SO {so['name']}. Pago(s) MP 'Costo de envío': {pay_ids} "
-                f"(cobrado ${float(paid):,.2f}, devuelto ${float(refunded):,.2f}). MeLi no factura este envío."))
-            status, note = "ENVIO_FACTURADO", f"{note}{inv_name} ${inv['amount_total']:,.2f}; pagos MP {pay_ids}"
-            # Cobro del envío: si el 04 ya lo había tomado y lo dejó como "factura ya pagada" (no había factura de envío),
-            # vuelve a PENDING para que el 04 lo aplique a esta factura (elige la de saldo igual al cobro).
-            ids = [p.strip() for p in str(pay_ids).split(",") if p.strip()]
-            cur.execute(f"""UPDATE finance.mkp_payments_prod SET status = 'PENDING', error_log = %s
-                            WHERE marketplace = %s AND status = 'INVOICE_SETTLED' AND payment_id IN ({','.join(['%s'] * len(ids))})""",
-                        (f"Envío acordado: se aplica a {inv_name}", STORE['marketplace'], *ids))
+            if propia:   # se retoma la que quedó a medias
+                inv_id = propia["id"]
+            else:
+                if sr("account.move", [("ref", "=", ref), ("state", "!=", "cancel")], ["id"]):   # FAIL-CLOSED: si falla, no se crea
+                    raise RuntimeError(f"Ya existe {ref} (revalidación)")
+                inv_id = odoo("account.move", "create", {
+                    "move_type": "out_invoice", "ref": ref, "partner_id": partner, "invoice_origin": so["name"],
+                    "team_id": so["team_id"][0] if so["team_id"] else False, "invoice_date": str(hoy_mx), "date": str(hoy_mx),
+                    "l10n_mx_edi_usage": uso, "l10n_mx_edi_payment_method_id": EDI_PAYMENT_METHOD_ID,
+                    "l10n_mx_edi_payment_policy": "PUE", "invoice_payment_term_id": False,
+                    "narration": ODOO15_MARK if so.get("odoo15") else False,
+                    "invoice_line_ids": [(0, 0, line)]})
+            if not propia or borrador:
+                sin_publicar = True
+                if borrador:   # se publica hoy: fecha de hoy, como una nueva
+                    odoo("account.move", "write", [inv_id], {"invoice_date": str(hoy_mx), "date": str(hoy_mx)})
+                cxc = sr("account.move.line", [("move_id", "=", inv_id), ("account_type", "=", "asset_receivable")], ["id"])
+                odoo("account.move", "write", [inv_id], {"line_ids": [(1, c["id"], {"account_id": acc_cxc[0]}) for c in cxc]})
+                odoo("account.move", "action_post", [inv_id])
+                sin_publicar = False
+            uuid, error_timbre = timbrar(inv_id) if DO_STAMPING else (None, None)
+            inv = sr("account.move", [("id", "=", inv_id)], ["name", "amount_total"])[0]
+            inv_name = inv["name"]
+            if error_timbre:
+                status, note = "ERROR", f"TIMBRADO_FALLIDO: {inv_name} publicada sin CFDI, se reintenta en la siguiente corrida: {error_timbre[:300]}"
+            else:
+                odoo("account.move", "message_post", [inv_id], body=(
+                    f"FACTURA DE ENVÍO ACORDADO (MeLi). Orden {order_id}, SO {so['name']}. Pago(s) MP 'Costo de envío': {pay_ids} "
+                    f"(cobrado ${float(paid):,.2f}, devuelto ${float(refunded):,.2f}). MeLi no factura este envío."))
+                status, note = "ENVIO_FACTURADO", f"{inv_name} ${inv['amount_total']:,.2f}; pagos MP {pay_ids}"
+                reabrir_cobro(cur, pay_ids, inv_name)
         except OdooWriteUncertain as e:
             status, note = "ERROR_INCIERTO", f"Escritura incierta ({e}); se reconcilia leyendo ref {ref} en la siguiente corrida"
         except Exception as e:
-            status, note = "ERROR", str(e)[:500]
+            status, note = "ERROR", ("SIN_PUBLICAR: borrador, se retoma en la siguiente corrida: " if sin_publicar else "") + str(e)[:500]
         counts[status] = counts.get(status, 0) + 1
         rows.append({"Orden": order_id, "SO": so["name"], "Neto envío": net, "Estado": status, "Nota": note, "Factura": inv_name, "UUID": uuid})
         control(cur, order_id, so["name"], status, note, net, inv_name, uuid)
