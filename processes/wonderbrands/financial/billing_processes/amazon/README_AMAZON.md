@@ -28,10 +28,13 @@ Las copias de trabajo y los scripts de un solo uso (saneamientos, centavos, barr
 | `amz_billing_payments_flow` | 00 → 01 → 02 → 03 | 02:30 y 15:00 diario |
 | `amz_credit_notes_flow` (en `credit_note_refund_processes/amazon/`) | 04 → 06 → 07 → 08 → 11 | al terminar cada `amz_billing_payments_flow` |
 | `amz_cierre_mercFacNoEnv_flow` | 11 + correo de kits | día 2, 09:00 |
+| `amz_alerta_nc_sin_conciliar_flow` (en `credit_note_refund_processes/amazon/`) | 08 en seco (solo lee): correo a Finanzas con las NC publicadas sin conciliar | día 2, 08:00 |
 | `amz_alerta_sin_so_flow` | 19: correo con las órdenes cobradas sin SO (2+ días) para darle seguimiento con Yuju | L–V 09:00 |
 | `amz_alerta_sat_flow` | 22: correo a Finanzas con los documentos (toda la compañía) con CFDI cancelado ante el SAT y asiento publicado | L–V 08:30 |
 
 `concurrency: FAIL` y sin retry: nunca dos corridas a la vez (incidente del 26-jul-2026, 549 dobles CFDI). Los horarios esquivan ML (00/06/12/18 h), el 1a1 (04:30 y 19:30) y el housekeeping (03:15). Una corrida manual larga que se traslape hace fallar la del cron.
+
+⚠️ **No usar `seco = true` en `amz_cierre_mercFacNoEnv_flow`** hasta corregirlo: no asienta nada, pero si hay kits con diferencia manda igual a Finanzas el correo que dice que el ajuste "ya quedó asentado y conciliado".
 
 El flujo clona la rama de `vars.branch` (`main`): lo que no esté en `main` no corre en producción.
 
@@ -52,10 +55,12 @@ El flujo clona la rama de `vars.branch` (`main`): lo que no esté en `main` no c
 **Miner.** Lee desde el día 1 del mes anterior (`start_date` vacío) y siembra una fila por orden:
 - **B2B (Amazon Business):** una orden es Business si tiene `IsBusinessOrder` o si Amazon ya emitió su CFDI. **Las Business las factura solo Amazon.**
   - Con CFDI: se replica en Odoo con su UUID, receptor, uso, forma de pago y fecha. **No se timbra**, porque Amazon no da el XML. Desde el 27-nov Amazon factura todas las Business: si el cliente no pidió factura, su CFDI viene a RFC genérico (XAXX010101000) y se registra al cliente Público en General (13436), igual en AMZB.
-  - Varios CFDI por orden: uno por envío, emparejados por importe. Si Amazon pagó una promoción proporcional (CFDI = 85 % del envío, AB-1275/1277), se emparejan con el envío escalado por la proporción total.
+  - Varios CFDI por orden: **se registran todos**, una factura por comprobante (PR #107). Lo normal es uno por envío, emparejados por importe. Si Amazon pagó una promoción proporcional (CFDI = 85 % del envío, AB-1275/1277), se emparejan con el envío escalado por la proporción total.
+    - Si no se pueden repartir por envío, cada uno se registra en proporción a su importe (`SIN_REPARTO` en `error_log`), solo si entre todos suman la SO. Antes espera a que Amazon libere todos los envíos, a que los CFDI tengan el mismo receptor y a que el último tenga 72 h (`AMZ_SPLIT_ESPERA_HORAS`).
+    - Un `B2B_SPLIT_MISMATCH`, o un `TOTAL_DIFF` de Business al que le llegó otro CFDI, se reevalúa en cada corrida aunque la venta esté fuera de la ventana.
   - Sin CFDI: `B2B_SIN_CFDI`. No se factura; en cuanto Amazon emita el CFDI, se vincula.
   - **Genérico y nominativo (8-dic):** si el cliente pide su factura después, Amazon timbra otro CFDI a su RFC por el mismo importe y cancela el genérico. Se importa siempre el nominativo. Un genérico que está solo espera 72 h (`AMZ_GENERICO_ESPERA_HORAS`) en `B2B_GENERICO_ESPERA` antes de vincularse. Si uno ya vinculado queda reemplazado, 01 avisa por Slack para revincular a mano.
-  - **Dos CFDI nominativos en la misma SO** (un AB por envío): del ~17 al 24-dic-2026 Odoo solo dejó publicar el primero. La regla ya está apagada (aviso de Finanzas, 24-dic). Dejó en `ERROR` y en borrador a AB-864 y AB-1509; los publicará 01 cuando se fusione el PR #107; no se publican a mano. Si Odoo vuelve a rechazar una segunda nominativa, no se evade.
+  - **Dos CFDI nominativos en la misma SO** (un AB por envío): del ~17 al 24-dic-2026 Odoo solo dejó publicar el primero. La regla ya está apagada (aviso de Finanzas, 24-dic). Si Odoo vuelve a rechazar una segunda nominativa, no se evade: la orden queda en `B2B_NOMINATIVA_UNICA`, con su borrador, y 01 publica ese mismo borrador en cuanto Odoo lo permita. Si alguien ya lo publicó a mano, 01 adopta esa factura (`PUBLICADAS_EN_ODOO`).
 - **B2C:** lo timbramos nosotros a público general (partner 13436). Antes espera **6 días de gracia desde la compra** (`PurchaseDate`) por si el cliente autofactura, y la orden tiene que estar cobrada.
 
 **Cierre de mes (días ≤ `dias_cierre_mes`, default 1).** La venta de un mes anterior (por `date_order` de la SO en CDMX) sale con **fecha del último día de ese mes, a las 23:59:59**:
@@ -98,6 +103,8 @@ Luego, por orden, con candado `PROCESSING`:
 ## Cobros (02 → 03)
 
 - `payment_id = <settlement_id>:<order_id>`. Un cobro es una orden en un settlement. Amazon libera **por pieza**, así que una factura puede quedar pagada parcialmente hasta el siguiente settlement.
+- **Settlements que llegan tarde o incompletos** (PR #107): además de la ventana de 15 días, 02 compara cobro por cobro los settlements en MXN depositados desde el 8-oct y lee completo el que tenga faltantes; avisa por Slack. Fuera: USD, CAD y 27640987311, que Finanzas concilia a mano.
+- **Un cobro no se aplica dos veces** (PR #107): antes de aplicar, 03 busca en Odoo un pago vivo con el mismo memo. Si existe, cierra el cobro con ese (`PAGO_YA_EN_ODOO`); si existe pero no está conciliado y la factura debe, queda en `ERROR` (`PAGO_SIN_CONCILIAR`) con aviso; si la búsqueda falla, no aplica nada.
 - 03 registra el pago por lo liberado en el diario AMZ (102.02.008 LIBERACIONES AMAZON PENDIENTES DE PROCESAR).
   - **Hasta ±$1.00 por factura** contra lo liberado (desde el 27-nov; antes $0.15): se salda en el mismo pago contra 704.23.001. Es el mismo margen con el que 01 valida el total antes de timbrar.
   - **Cobro híbrido** (Jero, 26-nov): las facturas que creó el portal (usuario Public user) desde el 1-oct con la 105.01.001 se cobran contra esa cuenta; el débito sigue en 102.02.008. `AMZ_COBRO_HIBRIDO_HASTA` = fecha desde la que el portal ya pone 105.01.006.
@@ -126,10 +133,11 @@ Luego, por orden, con candado `PROCESSING`:
 | `B2B_FACTURADA_PG` | Amazon emitió el CFDI B2B pero la orden tiene una factura viva a público general. Finanzas la cancela (SAT motivo 02) y se vincula sola | sí, cada corrida, de cualquier mes |
 | `B2B_NO_RECEPTOR` / `SO_DRAFT` / `ENVIO_SIN_CONFIRMAR` | Excepción temporal | sí |
 | `B2B_SPLIT_MISMATCH` | Varios CFDI de Amazon que no se pudieron repartir contra los envíos. Suele ser un envío que Amazon aún no libera; el motivo queda en `error_log` | sí, cada corrida; si persiste, a mano |
+| `B2B_NOMINATIVA_UNICA` | Respaldo: Odoo no dejó publicar otro CFDI nominativo del pedido. El borrador se conserva | sí: cada corrida intenta publicar ese borrador |
 | `LIBERACION_PARCIAL` | B2C: la SO = lo que pagó el cliente, pero Amazon solo liberó parte. No se factura todavía | sí, cada corrida; en el cierre se factura por lo pagado |
-| `TOTAL_DIFF` | Odoo ≠ Amazon por más de $1; no se facturó | a mano |
+| `TOTAL_DIFF` | Odoo ≠ Amazon por más de $1; no se facturó | a mano; una Business se reevalúa sola si le llega otro CFDI |
 | `NO_SO_IN_ODOO` | Amazon cobró y no hay SO en Odoo (la crea Yuju). Alerta por Slack | sí: se factura cuando aparece la SO |
-| `ERROR` | Fallo de Odoo (`FECHA_INCORRECTA`, create rechazado, segunda nominativa en la SO…). La factura puede haber quedado en borrador. El miner actualiza sus datos pero no la reabre | a mano: regresarla a `PENDING_*` |
+| `ERROR` | Fallo de Odoo (`FECHA_INCORRECTA`, create rechazado…). La factura puede haber quedado en borrador. El miner actualiza sus datos pero no la reabre | a mano: regresarla a `PENDING_*` |
 | `SANEO_CANCELACION` | Solo el saneamiento de oct-2026: cancelación pedida al SAT | script 12 |
 
 En `raw_json`:
@@ -147,7 +155,7 @@ En `raw_json`:
 | `ALREADY_PAID` | La factura ya estaba pagada | final |
 | `NO_INVOICE` | Sin factura todavía, o Business esperando su CFDI | cada 6 h durante 60 días |
 | `CXC_INCORRECTA` | La factura no está en 105.01.006 ni es del portal (cobro híbrido); no se aplicó | a mano: Contabilidad corrige la cuenta y TI la regresa a `PENDING` |
-| `ERROR` | Fallo de Odoo | a mano |
+| `ERROR` | Fallo de Odoo, o `PAGO_SIN_CONCILIAR`. 03 lo reintenta, siempre buscando antes el pago en Odoo | sí; `PAGO_SIN_CONCILIAR`, a mano |
 | `HISTORICO_CONTABILIDAD` | Depósito del 23-sep-2026 (settlement 27581522881, 1,586 cobros de septiembre) que cierra Contabilidad | 03 no lo toca |
 
 ## Qué atender a mano
@@ -190,7 +198,7 @@ Impuesto 14 (IVA 16 % **al cobro**, desde el 26-nov-2026; antes el 38): la factu
 | `04_miner_amz_refunds.py` | Una fila por `REFUND_ID` en `mkp_refunds_prod`: `Refund`, `ChargebackRefund`, `GuaranteeClaimRefund` y `DisbursementOnlyRefund`. `LabmanLabelRefund` no entra: es el reembolso de una guía a nuestro favor |
 | `06_classifier_amz_refunds.py` | Tipo A/B/C, canal, y si ya se puede emitir |
 | `07_loader_amz_credit_notes.py` | Crea y publica la NC **sin conciliar**, `ref = AUTONC:<orden>:<refund_id>` |
-| `08_loader_amz_refund_payments.py` | Concilia la NC. Deja `nc_sin_conciliar_<fecha>.csv` con las que esperan y su motivo |
+| `08_loader_amz_refund_payments.py` | Concilia la NC. Una NC sin UUID no se concilia y conserva su `TIMBRADO_FALLIDO`. Deja `nc_sin_conciliar_<fecha>.csv` con las que esperan y su motivo |
 | `11_loader_amz_retornos.py` | Retorno al almacén: 205.06.003 → 107.06.001 (`AUTORET:<retorno>`), y lo concilia con la NC tipo B |
 
 | Tipo | Cuándo | Diario e ingreso | Costo |
@@ -208,7 +216,7 @@ Impuesto 14 (IVA 16 % **al cobro**, desde el 26-nov-2026; antes el 38): la factu
 
 Reglas del 24-dic-2026 (PR #100):
 
-- **Promoción de Amazon:** Amazon reembolsa el precio de lista. La NC lleva la parte del cliente, en la proporción de la venta, y 08 revierte la parte de Amazon con `AUTOPROMOREV:<settlement>:<orden>:<reembolso>` (403.01.002 + 208.01.001 contra 102.02.008). Necesita el `AUTOPROMO` de 03; sin él queda en `PROMO_AMAZON_EN_ESPERA`.
+- **Promoción de Amazon:** Amazon reembolsa el precio de lista. La NC lleva la parte del cliente, en la proporción de la venta, y 08 revierte la parte de Amazon con `AUTOPROMOREV:<settlement>:<orden>:<reembolso>` (403.01.002 + 208.01.001 contra 102.02.008). Necesita el `AUTOPROMO` de 03; sin él queda en `PROMO_AMAZON_EN_ESPERA`. El 24-dic liberó 86 de las 93 devoluciones retenidas ($245,328.05); 5 esperan su `AUTOPROMO` ($11,412.00) y 2 están en `MANUAL_REVIEW` (SO10409955 y SO10459085).
 - **Venta depositada antes del 8-oct-2026** (sin cobro uno a uno): si el reembolso se depositó del 8-oct en adelante, 08 registra el reverso; si es anterior, concilia la NC con su factura.
 - **Factura fuera de `mkp_billing_prod`** (refacturas del portal, facturas anteriores al flujo): 07 la busca en Odoo. Si Finanzas ya emitió la NC, la devolución cierra en `NC_FINANZAS`.
 

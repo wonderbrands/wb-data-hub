@@ -1,8 +1,10 @@
 # Facturación de TikTok, Coppel y muestras de $0
 
+**Estado (24-dic-2026):** en producción, con los horarios encendidos (PR #106 y #109).
+
 Un solo script, `01_mkp_billing.py`, para las fuentes en las que **nosotros** emitimos el CFDI a público general. Kestra (`mkp_billing_flow`) lo corre tres veces: `MKP=TIKTOK`, `MKP=COPPEL` y `MKP=MUESTRAS`. Lo que cambia entre fuentes vive en `mkp_sources.py`.
 
-Reemplaza al 1a1 para `Team_TikTok`, `Team_Coppel` y `Team_Muestras`. El 1a1 los excluye en el mismo release y ya no factura SO de $0 de ningún equipo.
+Reemplaza al 1a1 para `Team_TikTok`, `Team_Coppel` y `Team_Muestras`. El 1a1 los excluye desde el 24-dic y ya no factura SO de $0 de ningún equipo.
 
 ## Archivos
 
@@ -69,7 +71,7 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 
 ## Operación
 
-- **Horario:** diario a las 07:30 CDMX; los días 1 a 3, también a las 13:30. **Apagado hasta el pase a producción** (abajo).
+- **Horario:** diario a las 07:30 CDMX; los días 1 a 3, también a las 13:30.
 - **Ventana:** desde el día 1 del mes anterior, más las órdenes abiertas de cualquier fecha.
 - **Exclusión mutua:** `concurrency: limit 1, behavior: FAIL`, sin retry.
 - **Corrida manual:** inputs `start_date`, `end_date`, `max_facturas` (tope de CFDI **por fuente**: con 3, hasta 9 en total; cuenta también los reintentos de timbrado), `barrido` y `reintentar_errores`.
@@ -87,18 +89,24 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
   - Faltan los de Somos Reyes y Rumbo Maletas (~1 de cada 3 órdenes). No detienen nada: sin ellos esas tiendas usan la regla de la lectura posterior al plazo. No están puestos en el YAML porque un secret inexistente haría fallar el flujo completo.
 - **Pruebas:** `MKP_ENTORNO=staging` (Odoo `ODOO_TEST_URL`, tabla `_staging`, sin timbrar), con `MKP_ORDER_IDS` y `MKP_HOY` para simular el día.
 
-## Pase a producción
+## Puesta en producción (24-dic-2026)
 
-Al fusionar el PR, el 1a1 deja de facturar estos equipos y el flujo nuevo llega a Kestra **apagado**. Todo esto va el mismo día:
+Antes hubo una ronda en la base de pruebas (20 facturas, sin timbrar). En producción, una corrida controlada con `max_facturas` = `3` y luego la completa:
 
-0. **Antes:** ronda en la base de pruebas con este código, hecha el 24-dic-2026 (20 facturas, INV/2026/305055 a 305074, sin timbrar). El timbrado con el impuesto 39 se estrena en la corrida controlada.
-1. **Fusionar** entre las 11:00 y las 13:00, con el 1a1 sin correr (04:30 y 19:30). Esperar ≤ 15 min a que Kestra tome el flujo.
-2. **Corrida controlada:** ejecutar a mano con `max_facturas` = `3` (hasta 3 CFDI por fuente, 9 en total). La primera corrida descarta antes, en bloque, ~13,300 órdenes de noviembre y diciembre que ya facturó el 1a1.
-3. **Revisar** en Odoo: total igual a lo pagado, impuesto 39 (IVA en la 209.01.001), CxC, UUID y los CSV de la ejecución.
-4. **Corrida completa:** a mano, sin tope (~200 facturas al 24-dic, ~30 min; otras 55 ventas de TikTok del 31-oct quedan en `LISTA_PREVIA`). Terminar antes de las 15:00 (Amazon y ML Oficiales).
-5. **Encender:** PR que quita los dos `disabled: true` del YAML. Fusionarlo el mismo día.
+| Fuente | CFDI timbrados | Total |
+|---|---|---|
+| TikTok | 94 | $219,212.57 |
+| Coppel | 95 | $282,288.00 |
+| Muestras | 3 | $0.03 |
+| **Total** | **192** | **$501,500.60** |
 
-**Si algo sale mal:** revertir el PR antes de las 19:30. El 1a1 retoma los equipos esa noche y salta lo ya facturado (comparten la ref `AUTOINV:<SO>`). El 1a1 solo ve el mes en curso.
+El total es igual a lo pagado y los 192 UUID son distintos. Verificado en el registro de Kestra y en `mkp_billing_prod`; los asientos no se revisaron en Odoo de producción.
+
+**Quedó abierto:**
+- **55 ventas de TikTok del 31-oct** ($47,803.91) en `LISTA_PREVIA`: se facturan con `aprobar_lista` cuando Finanzas dé el OK.
+- **`FACTURA_SIN_TIMBRE`:** 19 facturas de TikTok, 1 de Coppel y 378 muestras en $0 que el 1a1 publicó sin CFDI. Finanzas las cancela y el flujo las reemite.
+- **SO10390187** (Coppel, INV/2026/316336, $100) en `TIMBRADO_PENDIENTE`: el PAC la rechaza con CFDI40165 porque la unidad de medida del producto no tiene clave del SAT. Hay que corregirla en Odoo.
+- **SO10491747** (TikTok) en `TOTAL_DIFF`: la SO trae $254.86 más de lo pagado y no coincide con el cupón ($276.51).
 
 ## Pendiente (fuera de este script)
 
