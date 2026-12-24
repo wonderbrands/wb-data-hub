@@ -9,7 +9,8 @@ description: |
   Amazon, sin timbrar) y la publica SIN conciliar; 08 la concilia según lo que
   Amazon hizo con la venta (reverso del cobro, o contra la factura sin CBMX si
   la orden se canceló sin cobro) y deja nc_sin_conciliar_<fecha>.csv con las
-  que siguen abiertas y su motivo; 11 reclasifica los retornos de la
+  que siguen abiertas y su motivo (a Finanzas le llega por correo en cada
+  cierre con amz_alerta_nc_sin_conciliar_flow); 11 reclasifica los retornos de la
   205.06.003 a la 107.06.001 y los concilia con la NC tipo B.
 
   Arranca al terminar amz_billing_payments_flow, así 07 ve las facturas y 08
