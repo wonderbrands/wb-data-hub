@@ -77,8 +77,9 @@ PARTNER_ID_PUBLICO_GENERAL = 13436       # XAXX010101000
 # 6,199.00 no sale con ninguna base de 2 decimales (5,343.97 -> 6,199.01;
 # 5,343.96 -> 6,198.99). Por eso las lineas llevan el precio con IVA y un
 # impuesto que es copia del 14 con "precio incluido": mismo IVA al cobro, misma
-# 209.01.001. Se localiza por su configuracion, no por id (cambia entre bases),
-# y si no existe NO se factura (FAIL-CLOSED). MKP_TAX_ID_INCLUIDO lo fija a mano.
+# 209.01.001. En produccion el flujo lo fija por id (MKP_TAX_ID_INCLUIDO=39,
+# "IVA(16% incluido) VENTAS"); en pruebas se localiza por su configuracion. En
+# los dos casos se validan sus propiedades y si no cuadran NO se factura.
 TAX_ID_AL_COBRO = int(os.getenv('MKP_TAX_ID', '14'))
 TAX_ID_INCLUIDO_ENV = os.getenv('MKP_TAX_ID_INCLUIDO', '').strip()
 ACCOUNT_IVA_NO_COBRADO = '209.01.001'
@@ -279,7 +280,7 @@ def resolver_impuesto(odoo):
     VENTAS"; Finanzas, 15-dic) y aqui se validan sus propiedades: venta, 16%, al
     cobro con la 209.01.001, precio incluido y sin afectar la base de otros impuestos."""
     campos = ['id', 'name', 'amount', 'type_tax_use', 'tax_exigibility',
-              'cash_basis_transition_account_id', 'price_include', 'include_base_amount']
+              'cash_basis_transition_account_id', 'price_include', 'include_base_amount', 'active']
     base = odoo.execute_kw('account.tax', 'read', [[TAX_ID_AL_COBRO]], {'fields': campos})
     if not base or not _es_iva_al_cobro(base[0]):
         raise Exception(f"El impuesto {TAX_ID_AL_COBRO} no es IVA 16% de venta al cobro con "
@@ -290,7 +291,7 @@ def resolver_impuesto(odoo):
         cand = odoo.execute_kw('account.tax', 'search_read', [[
             ('type_tax_use', '=', 'sale'), ('amount', '=', 16),
             ('tax_exigibility', '=', 'on_payment')]], {'fields': campos})
-    cand = [t for t in cand if t['price_include'] and not t.get('include_base_amount')
+    cand = [t for t in cand if t['active'] and t['price_include'] and not t.get('include_base_amount')
             and _es_iva_al_cobro(t)]
     if len(cand) != 1:
         raise Exception(

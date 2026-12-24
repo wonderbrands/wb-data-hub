@@ -6,7 +6,12 @@ description: |
   processes/wonderbrands/financial/billing_processes/marketplaces/README_MARKETPLACES.md
 
   Reemplaza al 1a1 para Team_TikTok, Team_Coppel y Team_Muestras: el mismo PR
-  los saca de facturacion_automatica_1a1.py. Entre los dos no hay hueco.
+  los saca de facturacion_automatica_1a1.py.
+
+  APAGADO al fusionarse: los dos triggers van con disabled: true. Desde ese
+  momento NADIE factura a estos equipos, así que la corrida manual controlada y
+  el encendido van el MISMO día, antes de las 19:30. Pasos en el README
+  (sección "Pase a producción").
 
 # =====================================================================
 # EXCLUSION MUTUA (incidente del 26-jul-2026: 549 dobles CFDI).
@@ -45,6 +50,10 @@ inputs:
     type: BOOL
     defaults: false
     displayName: "Aprobar lista: factura lo que quedó en LISTA_PREVIA (solo con OK de Finanzas)"
+  - id: reintentar_errores
+    type: BOOL
+    defaults: false
+    displayName: "Reabrir lo que agotó sus 3 intentos (después de corregir la causa)"
 
 variables:
   repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
@@ -99,6 +108,7 @@ tasks:
           MKP_BARRIDO: "{{ inputs.barrido ? '1' : '0' }}"
           MKP_SOLO_LISTA: "{{ inputs.solo_lista ? '1' : '0' }}"
           MKP_APROBAR_LISTA: "{{ inputs.aprobar_lista ? '1' : '0' }}"
+          MKP_REINTENTAR_ERRORES: "{{ inputs.reintentar_errores ? '1' : '0' }}"
           # Impuesto de las facturas: id 39 "IVA(16% incluido) VENTAS" (Finanzas,
           # 15-dic). El script valida sus propiedades y no factura si no cuadran.
           MKP_TAX_ID_INCLUIDO: "39"
@@ -144,17 +154,21 @@ tasks:
 triggers:
   # HORARIO (CDMX). Las tablas crudas de TikTok y Coppel (estado de cada orden)
   # se cargan ~01:50 y la financiera de Coppel ~23:30: a las 07:30 el estado es
-  # el de la madrugada. Hueco en Odoo: ML 06:00, Walmart 10:30, ML 12:00,
-  # Amazon 02:30 y 15:00, 1a1 04:30 y 19:30.
+  # el de la madrugada. Una corrida normal (~170 facturas) toma ~25 min y acaba
+  # antes de ML Oficiales y el cierre de Amazon (09:00) y de Walmart (10:30).
+  # Pueden seguir corriendo ML 06:00 (07:30) y ML 12:00 (13:30): son otros
+  # equipos, solo comparten la carga de Odoo. El 1a1 corre 04:30 y 19:30.
   # Días 1 a 3 (cierre): una corrida más a las 13:30. El día 3 es el barrido
   # del remanente del mes anterior (lo decide el script por la fecha).
   - id: corrida_diaria
     type: io.kestra.plugin.core.trigger.Schedule
+    disabled: true          # se quita el mismo día de la corrida controlada
     cron: "30 7 * * *"
     timezone: America/Mexico_City
     recoverMissedSchedules: LAST
   - id: corrida_cierre
     type: io.kestra.plugin.core.trigger.Schedule
+    disabled: true          # se quita el mismo día de la corrida controlada
     cron: "30 13 1-3 * *"
     timezone: America/Mexico_City
     recoverMissedSchedules: LAST

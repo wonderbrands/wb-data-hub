@@ -54,7 +54,10 @@ def _ahora_cdmx():
 
 def lectura_tabla(cur, tabla):
     """Cuando se cargo por ultima vez la tabla, en hora de CDMX. Se mide como
-    antiguedad contra el reloj del servidor para no depender de su zona."""
+    antiguedad contra el reloj del servidor para no depender de su zona.
+    MySQL 8 guarda UPDATE_TIME hasta 24 h en cache: se apaga en la sesion, si no
+    la carga de la madrugada se veria como la de ayer."""
+    cur.execute("SET SESSION information_schema_stats_expiry = 0")
     cur.execute("SELECT TIMESTAMPDIFF(SECOND, UPDATE_TIME, NOW()) AS s FROM information_schema.tables "
                 "WHERE table_schema = 'somos_reyes' AND table_name = %s", (tabla,))
     fila = cur.fetchone()
@@ -126,7 +129,8 @@ def leer_tiktok(cur, desde, hasta, order_ids=None):
                             "WHERE order_id IN ({})", ids):
         if r['return_status'] in RETURN_DECIDIDO:
             devs[str(r['order_id'])] = devs.get(str(r['order_id']), 0.0) + _num(r['refund_subtotal'])
-    lectura = lectura_tabla(cur, 'tiktok_orders')
+    lecturas = [lectura_tabla(cur, 'tiktok_orders'), lectura_tabla(cur, 'tiktok_returns')]
+    lectura = min(l for l in lecturas if l) if any(lecturas) else None
 
     ordenes = {}
     for oid in ids:
@@ -287,6 +291,12 @@ def leer_muestras(cur, desde, hasta, order_ids=None):
     else:
         cur.execute(sql + "date_order >= %s AND date_order < %s", EQUIPOS_MUESTRAS + (desde, hasta))
         filas = cur.fetchall()
+    # Una venta que TikTok cobro con la SO en $0 no es muestra: le falta el
+    # precio a la SO. La reporta MKP=TIKTOK como TOTAL_DIFF; aqui no va a $0.01.
+    refs = {str(s['channel_order_reference']) for s in filas if s['channel_order_reference']}
+    cobradas = {str(o['id']) for o in _en_lotes(
+        cur, "SELECT id FROM somos_reyes.tiktok_orders WHERE sub_total > 0 AND id IN ({})", refs)}
+    filas = [s for s in filas if str(s['channel_order_reference']) not in cobradas]
     ahora = _ahora_cdmx()
     ordenes = {}
     for s in filas:
