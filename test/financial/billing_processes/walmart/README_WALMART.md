@@ -1,6 +1,6 @@
 # Walmart 3P — Facturación automática (primera versión)
 
-**En producción desde el 7-dic-2026** (PR #63): `processes/wonderbrands/financial/billing_processes/walmart/` y `wm_billing_flow` en `flows/`, diario a las 10:30 CDMX. Los cambios de la hoja de ruta del 9-dic (PR #81) están en `main` desde el 10-dic, antes de la corrida de las 10:30.
+**En producción desde el 7-dic-2026** (PR #63): `processes/wonderbrands/financial/billing_processes/walmart/` y `wm_billing_flow` en `flows/`, diario a las 10:30 CDMX. Los cambios de la hoja de ruta del 9-dic (PR #81) están en `main` desde el 10-dic, antes de la corrida de las 10:30. Los arreglos previos al cierre del 1-ene (PR #103 y #105), desde el 24-dic.
 - **Pull:** los CFDI de Walmart se importan desde noviembre.
 - **Push a público general:** ventas desde el 1-dic (`WM_PUSH_DESDE`) tras 7 días de gracia; una venta anterior sin factura sale con fecha del día (desde el 9-dic). Las primeras 5 se timbraron el 8-dic.
 - **Dobles CFDI de 2026:** los cancela 07 solo hasta el 31-dic (ver § 14-dic).
@@ -52,7 +52,7 @@ Con los 232 CFDI de octubre: **203 ligados (87 %), los 203 iguales al crawler, 0
 
 Uso único, solo en `test/`: `06_traslado_walm.py` (traslado de un mes al diario WALM, ver abajo) y `06b_corregir_cogs_traslado.py` (regresa la cuenta y el importe del costo que Odoo regenera al volver a publicar; correr siempre después de 06, ver § 14-dic). `kestra/diag_fenix_403.yml` (diagnóstico de los secrets de Fénix: se pega en la UI de Kestra y se borra de ahí; el 9-dic ya se borró).
 
-Kestra (`flows/wonderbrands/financial/billing_processes/walmart/`, producción; `WM_ENTORNO=prod`, `concurrency: limit 1`): `wm_billing_flow` (00→00b→01→02→01→03→07→04→05, diario 10:30 CDMX; input `max_facturas` para topar 03, 07 y 04; tarea `correo_dobles` con lo que cancela e importa 07) y `wm_carga_xml_flow` (02 con el ZIP, manual, solo de respaldo).
+Kestra (`flows/wonderbrands/financial/billing_processes/walmart/`, producción; `WM_ENTORNO=prod`, `concurrency: limit 1`): `wm_billing_flow` (00→00b→01→02→01→03→07→04→05, diario 10:30 CDMX; input `max_facturas` para topar 03, 07 y 04; tarea `correo_dobles` con lo que cancela e importa 07; el detalle de 05 queda en Outputs como `control_walmart_*.csv`) y `wm_carga_xml_flow` (02 con el ZIP, manual, solo de respaldo).
 
 ## Descarga masiva del SAT (02)
 
@@ -136,17 +136,20 @@ Los tres secrets tienen que existir antes de activar el flujo: `secret()` falla 
 | `SO_INCOMPLETA` | A la SO le falta un producto que Walmart vendió | 01 la reevalúa cuando se corrige la SO |
 | `WM_LINEA_REVISAR`, `WM_ADOPTADA_REVISAR` | El CFDI no corresponde a la línea de la SO, o la factura que ya existía no coincide con él | Finanzas; 01 la reevalúa |
 | `WM_BACKLOG_CFDI_CANCELADO` | La SO tuvo un CFDI nominativo que se canceló sin reemplazo | Finanzas (cierre anual) |
-| `ERROR` | Falló Odoo o el `create`. **No se reintenta solo**: 03 y 04 solo leen filas pendientes y 01 no reabre esta | A mano: ver abajo |
+| `WM_NOMINATIVA_UNICA` | Odoo rechazó un segundo CFDI nominativo en la misma SO | 03 la reintenta en cada corrida, sin gastar reintentos |
+| `ERROR` | Falló Odoo o el `create` | 03 y 04 la reintentan hasta 3 veces; agotada, a mano: ver abajo |
 
-**Qué hacer con un `ERROR`.** El motivo está en `error_log`. Corregida la causa, la fila se regresa a mano a `PENDING_WM_LINK` (CFDI de Walmart) o `PENDING_WB_INVOICE` (público general), con `retry_count_loader` menor a 3.
-- Si el fallo dejó la factura en borrador (`AUTOINV:<SO>…`), ese borrador se queda así hasta entonces. Al volver a pendiente, 03 y 04 lo encuentran por su `ref` y lo retoman, sin crear otro.
-- Las filas que quedan en `PROCESSING` por una corrida muerta sí se liberan solas.
+**Qué pasa con un `ERROR`** (desde el 24-dic, PR #103).
+- El motivo está en `error_log`. La siguiente corrida lo vuelve a tomar mientras `retry_count_loader` sea menor a 3. Antes de crear busca la factura del intento anterior: si está en borrador la retoma, y si ya está publicada la da por hecha.
+- Con 3 intentos se queda en `ERROR` y sale en el control de 05. Corregida la causa, se regresa a mano a `PENDING_WM_LINK` (CFDI de Walmart) o `PENDING_WB_INVOICE` (público general) con `retry_count_loader` en 0.
+- **Timbrado fallido de 04:** la factura queda publicada y la fila en `WB_INVOICED` con `TIMBRADO_FALLIDO`. 04 vuelve a timbrarla, hasta 3 veces y dentro de las 72 h del SAT, después de repetir los candados (PR #105).
 
-**Pedidos con varios CFDI de Walmart (del ~17 al 24-dic-2026).** En esos días Odoo rechazó publicar una segunda factura nominativa vigente en la misma SO. La regla ya está apagada (aviso de Finanzas, 24-dic). Como Walmart timbra un CFDI por pieza, se publicaba el primero y los demás se detenían. Dejó:
-- **74 filas en `ERROR`** (41 SO, $111,979.06), con su factura en borrador en WALM (ej. SO10436277: FI-5314 publicada, las otras cuatro en borrador).
-- **121 filas en `WM_NOMINATIVA_UNICA`** (57 SO, $194,581.91), CFDI sin importar. Ningún script de `main` pone ni lee ese estado.
-
-Las publicará 03 cuando se fusione el PR #103. Mientras tanto no se regresan a pendiente ni se publican a mano en Odoo. Si Odoo vuelve a rechazar, no se evade quitando la SO ni cambiando el receptor.
+**Pedidos con varios CFDI de Walmart.** Walmart timbra un CFDI por pieza. Del ~17 al 24-dic-2026 Odoo rechazó publicar una segunda factura nominativa en la misma SO; esa regla ya está apagada. Dejó 74 filas con borrador y 121 sin él.
+- **24-dic, primera corrida con el PR #103:** 74 facturas publicadas en WALM ($111,649.06), todas con diferencia $0.00 contra el CFDI: 73 de los 74 borradores y 1 de los 121. De ellas, 24 no tienen salida de almacén registrada, así que su 205.06.003 sigue abierta.
+- **Queda un borrador:** SO10490087 ($1,999.00), en `ERROR` porque ya existe otro asiento con ese nombre. Le queda un intento.
+- **Quedan 120 en `WM_NOMINATIVA_UNICA`** (56 SO, $192,912.91): las toma la corrida del 25-dic a las 10:30.
+- Entran con la fecha de su CFDI. No se publican a mano. Si Odoo vuelve a rechazar, no se evade quitando la SO ni cambiando el receptor.
+- `WM_SO_PRIMERO` (SO10098173 y SO10146639 van primero en la cola) ya se puede vaciar en el YAML: FI-3075, 3076, 3078 y 3281 están en `WM_LINKED`.
 
 **Fuente propia de Fénix** (`marketplace='WALMART_FENIX'`, misma tabla):
 
@@ -164,6 +167,9 @@ Las publicará 03 cuando se fusione el PR #103. Mientras tanto no se regresan a 
 - Idempotencia: `AUTOINV:<SO>` (WB) y `AUTOINV:<SO>:<UUID>` (Walmart).
 - Escritura con red caída → `OdooWriteUncertain` → se busca por `ref`, nunca se reintenta.
 - 04 no emite si la última corrida buena del ETL de la API de Fénix (00b) tiene más de `WM_FENIX_MAX_HORAS` (6 en el flujo), y justo antes de emitir vuelve a buscar peticiones de la API y filas del crawler para las órdenes del lote.
+- Con el mes de la venta ya cerrado, una petición a Fénix `CON_ERROR`, o `NUEVO` con más de `WM_FENIX_NUEVO_HORAS` (24), ya no detiene la venta. `RECIBIDO`, `BLOQUEADO` u otro estado sí. En un pedido partido solo cuentan las peticiones de las líneas de esa orden de compra.
+- 07 no cancela la factura a público general de una SO que quedaría con varios CFDI si Odoo acaba de rechazar un segundo nominativo. Una cancelación que rechaza el PAC se pide hasta en 3 corridas; después avisa por Slack.
+- 01 reevalúa las ventas abiertas desde `WM_ABIERTAS_DESDE` (2026-11-01), aunque ya no estén en su ventana.
 - 03 solo replica un CFDI que el SAT reporta `Vigente` (consulta pública); si el servicio no responde, no crea.
 - Un CFDI de Walmart solo se liga a una línea cuando no hay duda (crawler, folio con el pedido, camino rápido o un tramo de folios con una sola forma de emparejar); nunca por aproximación. Una petición recibe un solo CFDI y una línea no recibe más CFDI que piezas vendidas.
 
@@ -244,7 +250,7 @@ Remove-Item Env:WM_DRY_RUN
 | 1. Pedidos de varias unidades (29 borradores, 166 pedidos incompletos) | El CSV de Finanzas traía **una fila (un Folio) por pedido** (`Julio/autofacturacion.csv`: `600000104852023,3482`), así que solo entraba un CFDI. El script recorría las piezas de la línea y creaba la factura de la segunda sin XML. En Odoo pruebas: SO10187391 tiene 339171 publicada y 339172 en borrador, creada 4 s después por el mismo script ("Autofacturación (Odoo 18)"), sin adjunto | El universo de CFDI sale de Fénix (una fila por CFDI). Una factura por UUID (`AUTOINV:<SO>:<UUID>`). 03 solo crea facturas con XML y valida el total antes del `create` |
 | UUID en Odoo | Las facturas del proceso manual guardaron el UUID con el sufijo del archivo (`78EB8339-…F15C@3000000000XX0`). Un cruce por UUID exacto no las reconoce | `normalizar_uuid` quita el sufijo: esas facturas se adoptan, no se duplican. **Para el cruce de Finanzas:** comparar sin el sufijo |
 | 2. SO10022462 y SO10016216 (1 unidad) | Su única factura es un borrador de DataBot sin chatter ni adjunto (3-may 19:47 y 31-may 20:50). El del 3-may coincide con la corrida de la factura global (INV/2026/00458, 3-may 19:27) | Estado `BORRADOR_AJENO`: no se crea nada encima. Cuando Finanzas cancela el borrador, la orden se reevalúa y se replica el CFDI de Walmart |
-| 3. SO10292125 (cierre a público en general) | Bitácora `Septiembre/resultado_walmart_1a1_20261002_160526.csv`: `ERROR_CONFIRMACION`, *Posting indeterminado: message_post: 502 BAD GATEWAY*. El 502 llegó en el chatter, antes de publicar; quedó el borrador `AUTOINV:SO10292125` (CxC 105.01.007) y nadie lo retomó | 04 escribe el chatter después de publicar. Su propio borrador (`AUTOINV:<SO>`) solo lo retoma si la fila vuelve a `PENDING_WB_INVOICE`, lo que hoy se hace a mano (ver "Tabla de control") |
+| 3. SO10292125 (cierre a público en general) | Bitácora `Septiembre/resultado_walmart_1a1_20261002_160526.csv`: `ERROR_CONFIRMACION`, *Posting indeterminado: message_post: 502 BAD GATEWAY*. El 502 llegó en el chatter, antes de publicar; quedó el borrador `AUTOINV:SO10292125` (CxC 105.01.007) y nadie lo retomó | 04 escribe el chatter después de publicar. Su propio borrador (`AUTOINV:<SO>`) lo retoma en la corrida siguiente, desde el 24-dic (ver "Tabla de control") |
 | Correo 2, 1.1: carga mensual de facturas de Walmart en 105.01.001 | Confirmado en Odoo pruebas (339171, 25577: CxC 105.01.001, cliente "Walmart") | 03 fuerza la 105.01.007. El cliente de la factura es el receptor del CFDI (RFC del comprador), no "Walmart": **confirmar con Finanzas** |
 | Correo 2, 1.1: equipo de la factura | — | 03 y 04 ponen `Team_Walmart` |
 | Correo 2, 2.1: asientos | La factura original lleva el costo contra 205.06.003 | 03 y 04 son la "factura original": Dr CxC / Cr 401 y 208, Dr 501 / Cr 205.06.003 |
@@ -646,12 +652,12 @@ Este flujo **solo factura**. Walmart no tiene cobros automáticos (CLAUDE.md §7
 Respuestas a Finanzas en `test/.../walmart/finanzas/` (carpeta ignorada por git): `correo_finanzas_2026-12-09.html` y `correo_finanzas_2026-12-14.html`.
 
 **Nosotros:**
-- **1-ene:** vence la regla de dobles (`WM_DOBLES_AUTO_HASTA`) y corre por primera vez el cierre de mes de 04. Revisar esa corrida y desarrollar la regla de 2027 tras la auditoría.
-- **`ERROR` sin reintento** y borradores que nadie retoma (ver "Tabla de control").
-- **07 y los pedidos de varios CFDI:** el 23-dic, 07 canceló la factura a público general de SO10098173 y SO10146639 y la regla de Odoo, hoy apagada, solo dejó publicar el primer CFDI de Walmart. Los demás están entre las 74 filas en `ERROR`.
-- **195 CFDI (98 SO) que detuvo esa regla:** los publica el flujo al fusionarse el PR #103; Finanzas no interviene. Revisar esa primera corrida. Ver "Tabla de control".
+- **25-dic, 10:30:** revisar que entren los 120 CFDI en `WM_NOMINATIVA_UNICA` y el borrador de SO10490087.
+- **Vaciar `WM_SO_PRIMERO`** en `wm_billing_flow.yml`, por PR.
+- **1-ene:** vence la regla de dobles (`WM_DOBLES_AUTO_HASTA`). 07 termina las cancelaciones ya pedidas, no pide nuevas, y avisa por Slack que solo reporta. También corre por primera vez el cierre de mes de 04. Revisar esa corrida y desarrollar la regla de 2027 tras la auditoría.
 
 **Finanzas:**
+- **Dobles que 07 solo reporta** (`DOBLE_SIN_FILA`): SO con factura en WALM y otra viva a público general que juntas suman más que la SO. Decidir si se cancelan.
 - **Barrido 2026:** después de su auditoría. Entran: SO10450608 (CFDI de Walmart "Cancelado sin aceptación", sin factura viva), el Excel del 29-nov (INV/2026/123079, producto cruzado de SO10209935, SO10339388 e INV/2026/171511), las 6 líneas de producto distinto, SO10344034 (`WM_CFDI_NO_VIGENTE`), los `PENDING_WM_UUID` de varias piezas iguales (incluye el pedido de julio de SO10208434), los 31 CFDI sin ligar de noviembre y las facturas de pedidos cancelados.
 
 **Will / Demian:** cancelar las 66 SO de pedidos cancelados.
