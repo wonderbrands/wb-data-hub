@@ -21,7 +21,9 @@ anterior: el borrador se retoma y la publicada se da por hecha. Candados, en ord
      cerrado no estorba una peticion CON_ERROR, ni una NUEVO publicada hace mas
      de WM_FENIX_NUEVO_HORAS (sin atender; una mas reciente esta viva: Fenix
      timbra en tandas). Una RECIBIDO, BLOQUEADO o de otro estado siempre
-     detiene la orden. Si la consulta falla, se aborta.
+     detiene la orden. En un pedido partido (<pedido>:PO<orden de compra>) solo
+     cuentan las peticiones de las lineas de esa orden de compra. Si la consulta
+     falla, se aborta.
   B2. CFDI DE WALMART SIN LIGAR. La API de Fenix no lista todas las peticiones
      (el pedido 600000121084541 tiene CFDI vigente y no sale en la API). Si en
      el repositorio hay un CFDI de Walmart SIN_LIGAR timbrado entre la venta y
@@ -80,7 +82,7 @@ import os
 import sys
 import json
 import xmlrpc.client
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import timedelta
 
 _dir = os.path.dirname(os.path.abspath(__file__))
@@ -169,31 +171,51 @@ def peticion_detiene(estado, publicada, mes_cerrado):
 
 
 def ordenes_con_fenix(db, filas):
-    """Ultima mirada a Fenix: {pedido: estado} de las ordenes con una peticion de
+    """Ultima mirada a Fenix: {id de fila: estado} de las filas con una peticion de
     factura que detiene la emision, en la API (00b) o en el crawler. Lanza si
     falla (fail-closed)."""
-    cerrado = {}   # pedido -> True si todas sus ventas son de un mes ya cerrado
+    por_pedido = defaultdict(list)
     for f in filas:
-        pedido = f['mkp_order_id'].split(':', 1)[0]
-        cerrado[pedido] = cerrado.get(pedido, True) and a_datetime(f['raw']['order_date']) < inicio_de_mes()
-    detienen = {}
+        por_pedido[f['mkp_order_id'].split(':', 1)[0]].append(f)
+    pedidos, detienen = sorted(por_pedido), {}
     cur = db.cursor()
-    cur.execute(f"""SELECT JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.orderno')), status,
+    # Pedidos partidos: a que orden de compra pertenece cada linea.
+    partidos = [p for p in pedidos if any(':PO' in f['mkp_order_id'] for f in por_pedido[p])]
+    po_de_linea = {}
+    for chunk in lotes(partidos, 500):
+        cur.execute(f"""SELECT so_prime_line_sub_line_no, purchase_order_id
+                        FROM somos_reyes.wm_financial_transactions_master
+                        WHERE type = 'Order' AND customer_order_id IN ({','.join(['%s'] * len(chunk))})""",
+                    tuple(chunk))
+        po_de_linea.update(cur.fetchall())
+
+    def revisar(pedido, iderp, estado, publicada=None, del_crawler=False):
+        for f in por_pedido.get(pedido, []):
+            _, partido, po = f['mkp_order_id'].partition(':PO')
+            # Una linea que no se conoce detiene todas las ordenes de compra.
+            if partido and po_de_linea.get(iderp) and po_de_linea[iderp] != po.split(':', 1)[0]:
+                continue
+            cerrado = a_datetime(f['raw']['order_date']) < inicio_de_mes()
+            if del_crawler:   # ERROR y NUEVO del crawler son la misma peticion que ya se vio en la API
+                if not (cerrado and estado in ('ERROR', 'NUEVO')):
+                    detienen[f['id']] = f"crawler {estado}"
+            elif peticion_detiene(estado, publicada, cerrado):
+                detienen[f['id']] = estado
+
+    cur.execute(f"""SELECT JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.orderno')),
+                           JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.iderp')), status,
                            JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.fechapublicacion')) FROM {TBL_BILLING}
                     WHERE marketplace = %s AND (mkp_order_id LIKE 'PRECFDI:%%' OR mkp_order_id LIKE 'BLOQUEADO:%%')""",
                 (MKP_FENIX,))
-    for pedido, estado, publicada in cur.fetchall():
-        publicada = None if publicada in (None, '', 'null') else str(publicada).replace('T', ' ')
-        if pedido in cerrado and peticion_detiene(estado, publicada, cerrado[pedido]):
-            detienen[pedido] = estado
-    for chunk in lotes(sorted(cerrado), 500):
-        cur.execute(f"""SELECT DISTINCT pedido, estado_cfdi FROM somos_reyes.wm_fenix_invoices_report
+    for pedido, iderp, estado, publicada in cur.fetchall():
+        revisar(pedido, iderp, estado,
+                None if publicada in (None, '', 'null') else str(publicada).replace('T', ' '))
+    for chunk in lotes(pedidos, 500):
+        cur.execute(f"""SELECT DISTINCT pedido, iderp, estado_cfdi FROM somos_reyes.wm_fenix_invoices_report
                         WHERE tipo_documento = 'I' AND pedido IN ({','.join(['%s'] * len(chunk))})""",
                     tuple(chunk))
-        for pedido, estado in cur.fetchall():
-            # ERROR y NUEVO del crawler son la misma peticion que ya se vio en la API.
-            if not (cerrado.get(pedido) and estado in ('ERROR', 'NUEVO')):
-                detienen[pedido] = f"crawler {estado}"
+        for pedido, iderp, estado in cur.fetchall():
+            revisar(pedido, iderp, estado, del_crawler=True)
     cur.close()
     return detienen
 
@@ -254,7 +276,7 @@ def reintentar_timbrado(odoo, db, stats):
     con_fenix = ordenes_con_fenix(db, [f for f in filas if not f['mkp_order_id'].endswith(SUFIJO_RESTO)])
     for f in filas:
         so_name, facturas = f['odoo_so_name'], f['raw'].get('facturas_odoo') or []
-        if f['mkp_order_id'].split(':', 1)[0] in con_fenix and not f['mkp_order_id'].endswith(SUFIJO_RESTO):
+        if f['id'] in con_fenix:
             stats['timbrado_detenido_por_fenix'] += 1
             continue
         if len(facturas) != 1:
@@ -574,12 +596,12 @@ def main():
     restos = [(f, fecha) for f, fecha in turno if es_resto(f)]
     con_fenix = ordenes_con_fenix(db, [f for f, _ in normales]) if normales else {}
     for f, _ in normales:
-        if pedido_de(f) in con_fenix:
+        if f['id'] in con_fenix:
             update_fila(db, f['id'], ST_RECLASIFICAR,
-                        f"Fenix tiene fila para la orden ({con_fenix[pedido_de(f)]}): el cliente pidio "
+                        f"Fenix tiene fila para la orden ({con_fenix[f['id']]}): el cliente pidio "
                         f"factura a Walmart.")
             stats['reclasificadas'] += 1
-    turno = [(f, fecha) for f, fecha in normales if pedido_de(f) not in con_fenix]
+    turno = [(f, fecha) for f, fecha in normales if f['id'] not in con_fenix]
     # Fila RESTO: la orden ya tiene peticiones (las de sus CFDI de Walmart); solo
     # estorba una peticion nueva. Y espera a que sus CFDI de Walmart esten en Odoo.
     if restos:

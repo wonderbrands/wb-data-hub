@@ -33,12 +33,10 @@ Por cada fila:
        - cualquier otra (AUTOINV:<SO> a publico general, global, manual
          con otro UUID)                                        -> DOBLE_CFDI
      Si la consulta falla, no se crea.
-  5a. UN SOLO CFDI NOMINATIVO POR PEDIDO (control de Odoo desde ~18-dic): si la
-     SO ya tiene una factura nominativa vigente, no se crea nada y la fila queda
-     en WM_NOMINATIVA_UNICA (sin gastar reintentos) hasta que Finanzas de la
-     excepcion para WALM. Con ella, WM_EXCEPCION_NOMINATIVA=1 las retoma: adopta
-     el borrador si existe. Si Odoo aun rechaza una, se deja de intentar en esa
-     corrida (no se llena Odoo de borradores).
+  5a. CFDI NOMINATIVO RECHAZADO: si Odoo rechaza un segundo CFDI nominativo por
+     pedido (regla apagada el 24-dic, puede volver), la fila queda en
+     WM_NOMINATIVA_UNICA y en esa corrida no se crean mas facturas para SO que
+     ya tienen una nominativa. La siguiente corrida lo vuelve a intentar.
   5b. ESTADO EN EL SAT (servicio publico de consulta): solo se replica un CFDI
      Vigente. Cancelado -> WM_CFDI_NO_VIGENTE. No Encontrado o el servicio no
      responde -> se queda PENDING_WM_LINK para la siguiente corrida.
@@ -47,7 +45,7 @@ Por cada fila:
      centavo del CFDI (impuesto al cobro: 209.01.001) -> XML adjunto -> action_post.
   7. 205.06.003 contra la salida y chatter.
 
-Variables: WM_ENTORNO, WM_MAX_FACTURAS, WM_EXCEPCION_NOMINATIVA.
+Variables: WM_ENTORNO, WM_MAX_FACTURAS.
 """
 
 import os
@@ -77,7 +75,7 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, notify_sla
                         ST_XML_INVALIDO, ST_ERROR, ST_BORRADOR_AJENO, ST_WM_NO_VIGENTE,
                         ST_LINEA_REVISAR, ST_ADOPTADA_REVISAR, upc_por_linea,
                         ST_DESCUENTO_RETENIDO, DESCUENTO_WALMART, TOLERANCIA_CUADRE_CFDI,
-                        descuento_con_iva, ST_NOMINATIVA_UNICA, EXCEPCION_NOMINATIVA,
+                        descuento_con_iva, ST_NOMINATIVA_UNICA,
                         RFC_GENERICOS, MAX_REINTENTOS, es_rechazo_nominativa, nominativas_vivas)
 import _sat_descarga as sat
 
@@ -88,7 +86,7 @@ def fetch_pendientes(db):
     solo. 01 solo reabre los de su ventana (dia 1 del mes anterior); antes del
     9-dic los dobles mas viejos se importaban a mano.
     Tambien los ERROR con reintentos disponibles (01 solo reabre los de su
-    ventana) y, con la excepcion de Finanzas, los WM_NOMINATIVA_UNICA."""
+    ventana) y los WM_NOMINATIVA_UNICA, que no gastan reintentos."""
     cur = db.cursor(dictionary=True)
     cur.execute(f"""
         SELECT id, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json, xml_data, status
@@ -96,18 +94,13 @@ def fetch_pendientes(db):
         WHERE marketplace = %s
           AND ((COALESCE(retry_count_loader, 0) < %s
                 AND (status = %s OR (status IN (%s, %s) AND xml_data IS NOT NULL)))
-               OR (%s AND status = %s AND xml_data IS NOT NULL))
+               OR (status = %s AND xml_data IS NOT NULL))
         ORDER BY id ASC
     """, (MARKETPLACE, MAX_REINTENTOS, ST_PENDING_WM_LINK, ST_DOBLE_CFDI, ST_ERROR,
-          EXCEPCION_NOMINATIVA, ST_NOMINATIVA_UNICA))
+          ST_NOMINATIVA_UNICA))
     filas = cur.fetchall()
     cur.close()
     return filas
-
-
-def permite_varias_nominativas(stats):
-    """La excepcion esta declarada y Odoo no la ha desmentido en esta corrida."""
-    return EXCEPCION_NOMINATIVA and not stats['rechazo_nominativa']
 
 
 def es_factura_del_resto(f, so_name, raw):
@@ -210,8 +203,12 @@ def revisar_adoptada(odoo, inv_id, cfdi, catalogos):
     coincide con el CFDI. Lo que no coincide (C1 y C2 del correo de Finanzas) se
     reporta; lo corrige el traslado de 2026 al diario WALM."""
     inv = odoo.execute_kw('account.move', 'read', [[inv_id]],
-                          {'fields': ['name', 'amount_total', 'partner_id', 'journal_id']})[0]
+                          {'fields': ['name', 'amount_total', 'partner_id', 'journal_id',
+                                      'l10n_mx_edi_cfdi_uuid']})[0]
     problemas = []
+    uuid_odoo = normalizar_uuid(inv['l10n_mx_edi_cfdi_uuid'])
+    if uuid_odoo != cfdi['uuid']:   # p. ej. alguien timbro el borrador en lugar de solo confirmarlo
+        problemas.append(f"UUID {uuid_odoo} vs CFDI {cfdi['uuid']}")
     if abs(a_float(inv['amount_total']) - cfdi['total']) > TOLERANCIA_TOTAL:
         problemas.append(f"total {a_float(inv['amount_total']):,.2f} vs CFDI {cfdi['total']:,.2f}")
     if inv['partner_id']:
@@ -341,8 +338,12 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
                         f"Ya existia {inv_adoptada['name']} con este UUID, pero no coincide con el CFDI: "
                         + '; '.join(problemas), facturas=[resumen_factura(mias[0])])
             return 'adoptada_revisar'
+        # Publicada a mano (borradores del 18 al 24-dic): falta cerrar la 205.06.003.
+        conc = conciliar_salida(odoo, so, mias[0]['id'], catalogos['cuenta_merc_no_enviada'])
+        stats[f"205_{conc['estado']}"] += 1
         update_fila(db, rid, ST_WM_LINKED, 'Ya existia en Odoo (proceso manual o corrida previa)',
-                    facturas=[resumen_factura(mias[0])])
+                    facturas=[resumen_factura(mias[0])],
+                    extra_json={'adoptada': True, 'conciliacion_205': conc['estado']})
         return 'adoptada'
     if len(mias) > 1:
         update_fila(db, rid, ST_DOBLE_CFDI, f"{len(mias)} facturas vivas con el UUID {uuid}",
@@ -363,8 +364,8 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
                     facturas=[resumen_factura(f) for f in ajenas])
         return 'doble_cfdi'
 
-    # --- 5a. Un solo CFDI nominativo vigente por pedido (control de Odoo) ---
-    if cfdi['receptor_rfc'] not in RFC_GENERICOS and not permite_varias_nominativas(stats):
+    # --- 5a. Odoo ya rechazo un segundo CFDI nominativo en esta corrida ---
+    if stats['rechazo_nominativa'] and cfdi['receptor_rfc'] not in RFC_GENERICOS:
         try:
             nominativas = nominativas_vivas(odoo, [f for f in vivas if f not in mias])
         except Exception as e:
@@ -375,7 +376,7 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
                         f"La SO ya tiene la factura nominativa {nominativas[0]['name']} y Odoo solo permite un "
                         f"CFDI nominativo vigente por pedido. "
                         + (f"El borrador {mias[0]['id']} se conserva. " if mias else 'No se creo factura. ')
-                        + 'Espera la excepcion de Finanzas para WALM (WM_EXCEPCION_NOMINATIVA)',
+                        + 'Se intenta de nuevo en la siguiente corrida',
                         facturas=[resumen_factura(f) for f in mias])
             return 'nominativa_unica'
 
@@ -505,7 +506,7 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
         if es_rechazo_nominativa(e.faultString):
             stats['rechazo_nominativa'] += 1
             update_fila(db, rid, ST_NOMINATIVA_UNICA,
-                        f"Factura {inv_id} en borrador; espera la excepcion de Finanzas para WALM. "
+                        f"Factura {inv_id} en borrador; se intenta de nuevo en la siguiente corrida. "
                         f"Odoo: {e.faultString[:500]}",
                         facturas=[{'id': inv_id, 'name': serie_folio, 'ref': ref, 'state': 'draft',
                                    'uuid': uuid, 'total': cfdi['total']}])
@@ -593,10 +594,10 @@ def main():
                      f"linea_a_revisar={stats['linea_revisar']} adoptadas_a_corregir={stats['adoptada_revisar']} "
                      f"con_descuento_walmart={stats['con_descuento_walmart']} "
                      f"descuento_retenido={stats['descuento_retenido']} "
-                     f"esperan_excepcion_nominativa={stats['nominativa_unica']}")
-    if EXCEPCION_NOMINATIVA and stats['rechazo_nominativa']:
-        notify_slack('Walmart 03: WM_EXCEPCION_NOMINATIVA esta encendida pero Odoo sigue rechazando el segundo '
-                     'CFDI nominativo por pedido: la excepcion para WALM no esta activa en Odoo.')
+                     f"rechazadas_por_nominativa_unica={stats['nominativa_unica']}")
+    if stats['rechazo_nominativa']:
+        notify_slack('Walmart 03: Odoo volvio a rechazar un segundo CFDI nominativo por pedido. La regla se '
+                     'habia apagado el 24-dic: revisar con Tech y Finanzas si se encendio de nuevo.')
 
 
 if __name__ == '__main__':

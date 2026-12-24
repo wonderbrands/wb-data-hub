@@ -224,15 +224,12 @@ def es_linea_propia(seller_id, seller_name):
 # la orden ya estan en Odoo.
 SUFIJO_RESTO = ':RESTO'
 
-# Odoo (desde ~18-dic-2026) no deja publicar un segundo CFDI nominativo vigente
-# en la misma SO, y Walmart timbra un CFDI por pieza: solo entra el primero. Los
-# demas esperan en este estado, sin gastar reintentos y sin crear borradores,
-# hasta que Finanzas de la excepcion para el diario WALM en Odoo. Con la
-# excepcion dada, WM_EXCEPCION_NOMINATIVA=1 hace que 03 los retome (adopta el
-# borrador si ya existe). La variable NO salta el control: si Odoo vuelve a
-# rechazar uno, 03 deja de intentar en esa corrida.
+# Entre el ~18 y el 24-dic-2026 Odoo no dejo publicar un segundo CFDI nominativo
+# vigente en la misma SO, y Walmart timbra un CFDI por pieza. Finanzas y Tech
+# apagaron esa regla el 24-dic. 03 siempre intenta publicar; una fila solo llega
+# a este estado si Odoo la rechaza de verdad, y se vuelve a intentar en la
+# siguiente corrida sin gastar reintentos.
 ST_NOMINATIVA_UNICA = 'WM_NOMINATIVA_UNICA'
-EXCEPCION_NOMINATIVA = os.getenv('WM_EXCEPCION_NOMINATIVA', '0').strip() in ('1', 'true', 'TRUE')
 TEXTO_NOMINATIVA_UNICA = 'solo se permite un cfdi nominativo vigente'   # mensaje de Odoo
 RFC_GENERICOS = ('XAXX010101000', 'XEXX010101000')
 

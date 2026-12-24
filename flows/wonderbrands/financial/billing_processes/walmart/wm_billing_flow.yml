@@ -133,11 +133,6 @@ tasks:
           # 07: regla de saneamiento de dobles de Finanzas (14-dic), vigente
           # hasta el cierre de 2026. Despues 07 solo reporta (2027: otra regla).
           WM_DOBLES_AUTO_HASTA: "2026-12-31"
-          # Odoo no admite un segundo CFDI nominativo vigente por pedido y Walmart
-          # timbra uno por pieza: los demas esperan en WM_NOMINATIVA_UNICA. Poner
-          # "1" SOLO cuando Finanzas confirme la excepcion para el diario WALM en
-          # Odoo: 03 los importa solo, sin SQL.
-          WM_EXCEPCION_NOMINATIVA: "0"
           # 04: una peticion a Fenix sin atender (NUEVO) deja de detener la venta de
           # un mes ya cerrado cuando tiene mas de estas horas.
           WM_FENIX_NUEVO_HORAS: "24"
