@@ -146,7 +146,7 @@ Los tres secrets tienen que existir antes de activar el flujo: `secret()` falla 
 - **74 filas en `ERROR`** (41 SO, $111,979.06), con su factura en borrador en WALM (ej. SO10436277: FI-5314 publicada, las otras cuatro en borrador).
 - **121 filas en `WM_NOMINATIVA_UNICA`** (57 SO, $194,581.91), CFDI sin importar. Ningún script de `main` pone ni lee ese estado.
 
-Falta decidir si las publica Finanzas o el flujo; hasta entonces no se regresan a pendiente. Si Odoo vuelve a rechazar, no se evade quitando la SO ni cambiando el receptor.
+Las publicará 03 cuando se fusione el PR #103. Mientras tanto no se regresan a pendiente ni se publican a mano en Odoo. Si Odoo vuelve a rechazar, no se evade quitando la SO ni cambiando el receptor.
 
 **Fuente propia de Fénix** (`marketplace='WALMART_FENIX'`, misma tabla):
 
@@ -649,9 +649,9 @@ Respuestas a Finanzas en `test/.../walmart/finanzas/` (carpeta ignorada por git)
 - **1-ene:** vence la regla de dobles (`WM_DOBLES_AUTO_HASTA`) y corre por primera vez el cierre de mes de 04. Revisar esa corrida y desarrollar la regla de 2027 tras la auditoría.
 - **`ERROR` sin reintento** y borradores que nadie retoma (ver "Tabla de control").
 - **07 y los pedidos de varios CFDI:** el 23-dic, 07 canceló la factura a público general de SO10098173 y SO10146639 y la regla de Odoo, hoy apagada, solo dejó publicar el primer CFDI de Walmart. Los demás están entre las 74 filas en `ERROR`.
+- **195 CFDI (98 SO) que detuvo esa regla:** los publica el flujo al fusionarse el PR #103; Finanzas no interviene. Revisar esa primera corrida. Ver "Tabla de control".
 
 **Finanzas:**
-- **CFDI que detuvo la regla de Odoo** (apagada el 24-dic): decidir si los 195 (98 SO) los publica Finanzas o el flujo. Ver "Tabla de control".
 - **Barrido 2026:** después de su auditoría. Entran: SO10450608 (CFDI de Walmart "Cancelado sin aceptación", sin factura viva), el Excel del 29-nov (INV/2026/123079, producto cruzado de SO10209935, SO10339388 e INV/2026/171511), las 6 líneas de producto distinto, SO10344034 (`WM_CFDI_NO_VIGENTE`), los `PENDING_WM_UUID` de varias piezas iguales (incluye el pedido de julio de SO10208434), los 31 CFDI sin ligar de noviembre y las facturas de pedidos cancelados.
 
 **Will / Demian:** cancelar las 66 SO de pedidos cancelados.
