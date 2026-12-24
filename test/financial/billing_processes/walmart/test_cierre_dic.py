@@ -33,7 +33,7 @@ from datetime import datetime
 os.environ.update({'WM_ENTORNO': 'staging', 'ODOO_TEST_URL': 'https://simulado.dev.odoo.com',
                    'ODOO_TEST_DB': 'simulado', 'ODOO_TEST_USER': 'x', 'ODOO_TEST_PASSWORD': 'x',
                    'DB_HOST': '127.0.0.1', 'DB_USER': 'x', 'DB_PASSWORD': 'x', 'SLACK_WEBHOOK': '',
-                   'WM_PUSH_DESDE': '2026-12-01', 'WM_MAX_FACTURAS': '1000', 'WM_EXCEPCION_NOMINATIVA': '0',
+                   'WM_PUSH_DESDE': '2026-12-01', 'WM_MAX_FACTURAS': '1000',
                    'WM_DOBLES_AUTO_HASTA': '2026-12-31', 'WM_DIAS_CIERRE_MES': '2', 'WM_GRACE_DAYS': '7',
                    'WM_REPORTE_DIR': tempfile.mkdtemp(), 'LOG_LEVEL': 'CRITICAL', 'WM_START_DATE': '2026-11-01',
                    'WM_END_DATE': '', 'WM_SOLO_PEDIDOS': '', 'WM_DRY_RUN': '0', 'WM_USAR_CRAWLER': '1'})
@@ -72,6 +72,12 @@ def traducir(sql):
     sql = sql.replace('ON DUPLICATE KEY UPDATE', 'ON CONFLICT(marketplace, mkp_order_id) DO UPDATE SET')
     sql = re.sub(r'VALUES\((\w+)\)', r'excluded.\1', sql)
     sql = re.sub(r'\bIF\(', 'iif(', sql)
+    # update_fila asigna raw_json dos veces; MySQL las aplica en orden y SQLite solo
+    # la ultima: se anida la primera dentro de la segunda.
+    doble = re.search(r"raw_json = (JSON_SET\(.*?json\(%s\)\)), raw_json = ", sql)
+    if doble:
+        sql = sql[:doble.start()] + 'raw_json = ' + sql[doble.end():].replace(
+            'COALESCE(raw_json,', f'COALESCE({doble.group(1)},', 1)
     return sql.replace('%s', '?').replace('%%', '%')
 
 
@@ -154,8 +160,8 @@ class Db:
 # =============================================================================
 
 class Odoo:
-    """Lo minimo de Odoo que usan 03, 04 y 07, con el control de un solo CFDI
-    nominativo vigente por pedido."""
+    """Lo minimo de Odoo que usan 03, 04 y 07, con la regla de un solo CFDI
+    nominativo vigente por pedido (apagada el 24-dic; regla_unica la enciende)."""
 
     def __init__(self):
         self.t = {'sale.order': {}, 'sale.order.line': {}, 'account.move': {}, 'account.move.line': {},
@@ -166,7 +172,7 @@ class Odoo:
                   'res.company': {1: {'id': 1, 'fiscalyear_lock_date': '2026-03-31', 'sale_lock_date': False,
                                       'hard_lock_date': False}}}
         self.n = 1000
-        self.excepcion_walm = False   # Finanzas dio la excepcion en Odoo
+        self.regla_unica = False
         self.pac = 'cancela'          # 'cancela' | 'rechaza'
         self.falla_post = []          # mensajes de Fault por consumir en action_post
         self.falla_lectura = None     # modelo cuya lectura truena
@@ -230,7 +236,7 @@ class Odoo:
         generico = self.t['res.partner'][m['partner_id'][0]]['vat'] in wm_genericos
         otras = [x for x in self.vivas(m['invoice_origin']) if x['id'] != i and x['state'] == 'posted'
                  and self.t['res.partner'][x['partner_id'][0]]['vat'] not in wm_genericos]
-        if otras and not generico and not self.excepcion_walm:
+        if otras and not generico and self.regla_unica:
             raise xmlrpc.client.Fault(2, f"El pedido {m['invoice_origin']} ya tiene la factura nominativa "
                                          f"{otras[0]['name']} vigente (RFC {RFC_CLIENTE}).\n\nSolo se permite un CFDI "
                                          f"nominativo vigente por pedido. Para facturar de nuevo, primero emite la "
@@ -336,7 +342,7 @@ class Base(unittest.TestCase):
     PRECIO = 1160.0
 
     def setUp(self):
-        self.db, self.odoo, self.slack = Db(), Odoo(), []
+        self.db, self.odoo, self.slack, self.conciliadas = Db(), Odoo(), [], []
         catalogos = {'formas_pago': {}, 'mx_country_id': 1, 'cuenta_cxc': 107, 'cuenta_merc_no_enviada': 205,
                      'team_walmart': 7, 'diario_walmart': 235}
         self.sat_estado = 'Vigente'
@@ -346,15 +352,18 @@ class Base(unittest.TestCase):
             m.notify_slack = self.slack.append
             for nombre, f in (('OdooModelProxy', lambda: self.odoo), ('validar_entorno', lambda: None),
                               ('cargar_catalogos', lambda o: catalogos),
-                              ('conciliar_salida', lambda *a: {'estado': 'SIN_SALIDA', 'detalle': ''}),
+                              ('conciliar_salida', self.conciliar),
                               ('ejecutar_sin_retorno', lambda *a: True)):
                 if hasattr(m, nombre):
                     setattr(m, nombre, f)
         m01.llenar_xml_desde_repositorio = lambda db: 0
         m07.m03 = m03
         m07.CARPETA_COPIA = tempfile.mkdtemp()
-        self.excepcion(False)
         self.hoy('2026-12-26 10:30:00')
+
+    def conciliar(self, odoo, so, inv_id, cuenta):
+        self.conciliadas.append(inv_id)
+        return {'estado': 'CONCILIADA', 'detalle': ''}
 
     def tearDown(self):
         self.db.con.close()
@@ -366,10 +375,6 @@ class Base(unittest.TestCase):
                 m.HOY_CORRIDA = d
             if hasattr(m, 'ahora_cdmx'):
                 m.ahora_cdmx = lambda: d
-
-    def excepcion(self, valor):
-        for m in (wm, m03, m07):
-            m.EXCEPCION_NOMINATIVA = valor
 
     # ---- escenarios
     def pedido_wm(self, so='SO1', pedido='6001', piezas=3, status='PENDING_WM_LINK'):
@@ -415,55 +420,109 @@ class Base(unittest.TestCase):
         return [self.db.fila(k)['status'] for k in claves]
 
 
-class SegundaNominativa(Base):
-    def test_entra_el_primero_y_los_demas_esperan_sin_borrador(self):
-        _, k = self.pedido_wm()
-        m03.main()
-        self.assertEqual(self.estados(k), ['WM_LINKED', 'WM_NOMINATIVA_UNICA', 'WM_NOMINATIVA_UNICA'])
-        self.assertEqual([m['state'] for m in self.odoo.vivas('SO1')], ['posted'])
-        self.assertEqual([self.db.fila(x)['retry_count_loader'] for x in k], [0, 0, 0])
-        self.assertIn('esperan_excepcion_nominativa=2', self.slack[-1])
-        creadas = self.odoo.llamadas['account.move.create']
-        m03.main()   # al dia siguiente no se vuelven a tocar
-        self.assertEqual(self.odoo.llamadas['account.move.create'], creadas)
+class VariosCfdiPorPedido(Base):
+    """La regla de Odoo se apago el 24-dic: 74 filas en ERROR con borrador y 121
+    en WM_NOMINATIVA_UNICA sin el."""
 
-    def test_error_historico_con_borrador_pasa_a_espera(self):
-        """Las 74 filas en ERROR de hoy: borrador en Odoo y retry=1."""
-        lin, k = self.pedido_wm(piezas=2, status='ERROR')
-        self.db.con.execute('UPDATE control SET retry_count_loader = 1')
+    def con_primero_publicado(self, piezas, status):
+        lin, k = self.pedido_wm(piezas=piezas, status=status)
         self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, ref='AUTOINV:SO1:6001-1', uuid='6001-1', nombre='FI-60011')
         self.db.con.execute("UPDATE control SET status = 'WM_LINKED' WHERE mkp_order_id = ?", (k[0],))
-        b = self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, estado='draft', ref='AUTOINV:SO1:6001-2', uuid='6001-2')
-        m03.main()
-        f = self.db.fila(k[1])
-        self.assertEqual((f['status'], f['retry_count_loader']), ('WM_NOMINATIVA_UNICA', 1))
-        self.assertEqual(json.loads(f['raw_json'])['facturas_odoo'][0]['id'], b)
-        self.assertEqual(len(self.odoo.vivas('SO1')), 2)
+        return lin, k
 
-    def test_con_excepcion_adopta_el_borrador_y_no_duplica(self):
-        lin, k = self.pedido_wm(piezas=3, status='WM_NOMINATIVA_UNICA')
-        self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, ref='AUTOINV:SO1:6001-1', uuid='6001-1', nombre='FI-60011')
-        self.db.con.execute("UPDATE control SET status = 'WM_LINKED' WHERE mkp_order_id = ?", (k[0],))
-        b = self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, estado='draft', ref='AUTOINV:SO1:6001-2', uuid='6001-2')
-        self.excepcion(True)
-        self.odoo.excepcion_walm = True
+    def borrador(self, lin, n):
+        i = self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, estado='draft', ref=f'AUTOINV:SO1:6001-{n}',
+                              uuid=f'6001-{n}', nombre=f'FI-6001{n}')
+        self.odoo.t['account.move'][i].update(journal_id=[235, 'WALM'])
+        for l in self.odoo.t['account.move.line'].values():
+            if l['move_id'] == i and l['display_type'] == 'payment_term':
+                l['account_id'] = [107, 'CXC WALMART']
+        return i
+
+    def refs(self):
+        return sorted(m['ref'] for m in self.odoo.vivas('SO1'))
+
+    def test_pedido_nuevo_entran_todos(self):
+        _, k = self.pedido_wm(piezas=3)
         m03.main()
         self.assertEqual(self.estados(k), ['WM_LINKED'] * 3)
-        vivas = self.odoo.vivas('SO1')
-        self.assertEqual(sorted(m['ref'] for m in vivas), [f'AUTOINV:SO1:6001-{n}' for n in (1, 2, 3)])
-        self.assertEqual(self.odoo.t['account.move'][b]['state'], 'posted')
-        self.assertEqual({m['state'] for m in vivas}, {'posted'})
+        self.assertEqual(self.slack, [])
 
-    def test_variable_encendida_sin_excepcion_en_odoo(self):
-        """Como mucho UN borrador nuevo en toda la corrida, no uno por fila."""
-        _, k = self.pedido_wm(piezas=5)
-        self.excepcion(True)
+    def test_sin_borrador_lo_crea(self):
+        """Las 121."""
+        _, k = self.con_primero_publicado(3, 'WM_NOMINATIVA_UNICA')
         m03.main()
-        self.assertEqual(self.estados(k), ['WM_LINKED'] + ['WM_NOMINATIVA_UNICA'] * 4)
-        self.assertEqual(Counter(m['state'] for m in self.odoo.vivas('SO1')), {'posted': 1, 'draft': 1})
-        self.assertIn('no esta activa en Odoo', self.slack[-1])
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 3)
+        self.assertEqual(self.refs(), [f'AUTOINV:SO1:6001-{n}' for n in (1, 2, 3)])
+        self.assertEqual({m['state'] for m in self.odoo.vivas('SO1')}, {'posted'})
 
-    def test_01_no_toca_las_que_esperan(self):
+    def test_borrador_sin_publicar_lo_publica(self):
+        """Las 74, si Finanzas se las deja al flujo."""
+        lin, k = self.con_primero_publicado(2, 'ERROR')
+        self.db.con.execute('UPDATE control SET retry_count_loader = 1')
+        b = self.borrador(lin, 2)
+        m03.main()
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 2)
+        self.assertEqual(self.odoo.t['account.move'][b]['state'], 'posted')
+        self.assertEqual(self.odoo.llamadas['account.move.create'], 0)
+        self.assertEqual(self.conciliadas, [b])
+
+    def test_publicado_a_mano_se_adopta_y_concilia(self):
+        """Las 74, si Finanzas las publica antes."""
+        lin, k = self.con_primero_publicado(2, 'ERROR')
+        self.db.con.execute('UPDATE control SET retry_count_loader = 1')
+        b = self.borrador(lin, 2)
+        self.odoo.t['account.move'][b]['state'] = 'posted'
+        m03.main()
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 2)
+        self.assertEqual(self.conciliadas, [b])
+        self.assertEqual(len(self.odoo.vivas('SO1')), 2)
+        self.assertEqual(self.odoo.llamadas['account.move.create'], 0)
+
+    def test_si_lo_timbraron_en_vez_de_confirmarlo_se_reporta(self):
+        lin, k = self.con_primero_publicado(2, 'ERROR')
+        b = self.borrador(lin, 2)
+        self.odoo.t['account.move'][b].update(state='posted', l10n_mx_edi_cfdi_uuid='OTRO')
+        m03.main()
+        self.assertEqual(self.db.fila(k[1])['status'], 'WM_ADOPTADA_REVISAR')
+        self.assertIn('UUID OTRO', self.db.fila(k[1])['error_log'])
+
+    def test_si_la_regla_vuelve_un_solo_borrador_y_sin_reintentos(self):
+        self.odoo.regla_unica = True
+        _, k = self.pedido_wm(piezas=5)
+        for _ in range(4):   # cuatro corridas: el mismo borrador, no uno por dia
+            self.slack.clear()
+            m03.main()
+            self.assertEqual(self.estados(k), ['WM_LINKED'] + ['WM_NOMINATIVA_UNICA'] * 4)
+            self.assertEqual(Counter(m['state'] for m in self.odoo.vivas('SO1')), {'posted': 1, 'draft': 1})
+            self.assertIn('volvio a rechazar', self.slack[-1])
+        self.assertEqual({self.db.fila(x)['retry_count_loader'] for x in k}, {0})
+        self.odoo.regla_unica = False
+        m03.main()
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 5)
+        self.assertEqual(len(self.odoo.vivas('SO1')), 5)
+
+    def test_nominativa_cancelada_libera_a_la_otra(self):
+        self.odoo.regla_unica = True
+        _, k = self.pedido_wm(piezas=2)
+        m03.main()
+        self.odoo._cancelar(next(m['id'] for m in self.odoo.vivas('SO1') if m['state'] == 'posted'))
+        m03.main()
+        self.assertEqual(self.db.fila(k[1])['status'], 'WM_LINKED')
+
+    def test_el_resto_sale_cuando_entran_los_cfdi(self):
+        lin, k = self.pedido_wm(piezas=2, status='WM_NOMINATIVA_UNICA')
+        self.odoo.t['sale.order.line'][lin]['product_uom_qty'] = 3
+        self.db.poner('ETL:ULTIMA_CORRIDA', 'OK', mkp='WALMART_FENIX', hace_dias=0)
+        self.db.poner('6001:RESTO', 'PENDING_WB_INVOICE', odoo_so_name='SO1', total_amount=self.PRECIO, raw_json={
+            'tipo': 'WB', 'parcial': True, 'order_date': '2026-12-10 10:00:00', 'uuids_walmart': ['6001-1', '6001-2'],
+            'lineas': [{'iderp': '6001-1', 'sku': 'SKU1', 'quantity': 1, 'price_amount': self.PRECIO}],
+            'n_peticiones': 2, 'total_resto': self.PRECIO})
+        m03.main()
+        m04.main()
+        self.assertEqual(self.db.fila('6001:RESTO')['status'], 'WB_INVOICED')
+
+    def test_01_no_toca_las_rechazadas(self):
         self.pedido_wb(pedido='6001', so='SO9')
         self.db.poner('6001:X', 'WM_NOMINATIVA_UNICA', cfdi_uuid='X', raw_json={})
         m01.main()
@@ -538,6 +597,33 @@ class Reintentos(Base):
         self.assertEqual(self.odoo.vivas('SO2'), [])
 
 
+class PedidoPartido(Base):
+    def partido(self, *peticiones):
+        """Pedido 8001 en dos ordenes de compra; peticiones = [(iderp, estado)]."""
+        c = self.db.con
+        for so, po, linea in (('SOA', '609A', '8001-1'), ('SOB', '609B', '8001-2')):
+            self.odoo.so(so, 'SKU1', 1, self.PRECIO)
+            c.execute("INSERT INTO wm_financial_transactions_master VALUES ('Order','8001',?,?,?,'SKU1',1,1000,160,?,"
+                      "'WFS','','2026-12-10 12:00:00')", (po, linea, so, self.PRECIO))
+            c.execute("INSERT INTO wm_order_line VALUES ('8001',?,'Delivered','10001041851','SOMOS-REYES','111')", (linea,))
+            c.execute("INSERT INTO odoo_new_sale_order_live VALUES (?,'sale','Team_Walmart','to invoice','8001',?)", (so, po))
+        for n, (iderp, estado) in enumerate(peticiones):
+            self.db.poner(f'PRECFDI:{n}', estado, mkp='WALMART_FENIX',
+                          raw_json={'cfdiid': n, 'iderp': iderp, 'orderno': '8001'})
+        self.corre_01_y_04()
+        return [self.db.fila(f'8001:PO609{x}')['status'] for x in 'AB']
+
+    def test_la_peticion_de_una_orden_de_compra_no_detiene_a_la_otra(self):
+        self.assertEqual(self.partido(('8001-1', 'RECIBIDO')), ['PENDING_WM_UUID', 'WB_INVOICED'])
+        self.assertEqual((len(self.odoo.vivas('SOA')), len(self.odoo.vivas('SOB'))), (0, 1))
+
+    def test_la_propia_si_detiene(self):
+        self.assertEqual(self.partido(('8001-1', 'RECIBIDO'), ('8001-2', 'RECIBIDO')), ['PENDING_WM_UUID'] * 2)
+
+    def test_una_linea_desconocida_detiene_las_dos(self):
+        self.assertEqual(self.partido(('8001-9', 'RECIBIDO')), ['RECLASIFICAR'] * 2)
+
+
 class PeticionesConError(Base):
     def cierre(self, **k):
         self.pedido_wb(**k)
@@ -602,13 +688,30 @@ class Dobles(Base):
         inv = self.odoo.factura('SO1', PG, lin, piezas, self.PRECIO * piezas, ref='AUTOINV:SO1', uuid='PG-1', nombre='INV/1')
         return inv, k
 
-    def test_varios_cfdi_sin_excepcion_no_cancela(self):
-        """El caso de SO10098173 y SO10146639."""
+    def test_varios_cfdi_cancela_e_importa_todos(self):
         inv, k = self.doble(3)
         self.corre_07()
-        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 3)
+
+    def rechazo_reciente(self):
+        self.odoo.regla_unica = True
+        self.db.poner('9:Z', 'WM_NOMINATIVA_UNICA', hace_dias=0, cfdi_uuid='Z', odoo_so_name='SO8', raw_json={})
+
+    def test_con_rechazo_reciente_no_cancela_una_so_con_varios(self):
+        """El caso de SO10098173 y SO10146639."""
+        inv, k = self.doble(3)
+        self.rechazo_reciente()
+        self.corre_07()
         self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
         self.assertEqual(self.estados(k), ['DOBLE_CFDI'] * 3)
+
+    def test_un_rechazo_viejo_no_detiene(self):
+        """Las 121 filas del 18-dic no bloquean a 07."""
+        inv, _ = self.doble(2)
+        self.db.poner('9:Z', 'WM_NOMINATIVA_UNICA', hace_dias=6, cfdi_uuid='Z', odoo_so_name='SO8', raw_json={})
+        self.corre_07()
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
 
     def test_un_solo_cfdi_cancela_e_importa(self):
         inv, k = self.doble(1)
@@ -616,46 +719,52 @@ class Dobles(Base):
         self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
         self.assertEqual(self.estados(k), ['WM_LINKED'])
 
-    def test_varios_cfdi_con_excepcion_cancela_e_importa_todos(self):
-        inv, k = self.doble(3)
-        self.excepcion(True)
-        self.odoo.excepcion_walm = True
-        self.corre_07()
-        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
-        self.assertEqual(self.estados(k), ['WM_LINKED'] * 3)
-
-    def test_excepcion_declarada_pero_03_fue_rechazado(self):
-        inv, _ = self.doble(2)
-        self.db.poner('9:Z', 'WM_NOMINATIVA_UNICA', hace_dias=0, cfdi_uuid='Z', odoo_so_name='SO8', raw_json={})
-        self.excepcion(True)
-        self.corre_07()
-        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
-
     def test_ya_hay_una_nominativa_importada(self):
         lin, k = self.pedido_wm(piezas=2, status='DOBLE_CFDI')
         self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, ref='AUTOINV:SO1:6001-1', uuid='6001-1')
         self.db.con.execute("UPDATE control SET status = 'WM_LINKED' WHERE mkp_order_id = ?", (k[0],))
         inv = self.odoo.factura('SO1', PG, lin, 1, self.PRECIO, ref='AUTOINV:SO1', uuid='PG-1')
+        self.rechazo_reciente()
         self.corre_07()
         self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
 
-    def test_rechazo_del_pac_se_pide_una_vez(self):
-        inv, _ = self.doble(1)
-        self.odoo.pac = 'rechaza'
-        for _ in range(3):
-            self.corre_07()
-        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 1)
-        f = self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES')
-        self.assertEqual(f['status'], 'RECHAZADA')
-        self.assertIn('798', f['error_log'])
-        self.corre_07('--pedidos', '6001')    # a mano si se insiste
-        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 2)
+    def pedidas(self):
+        return self.odoo.llamadas['account.move.button_request_cancel']
 
-    def test_rechazo_anterior_a_este_cambio_se_ve_en_odoo(self):
-        inv, _ = self.doble(1)
-        self.odoo.nuevo('l10n_mx_edi.document', move_id=inv, state='invoice_cancel_requested_failed', message='798')
+    def test_rechazo_del_pac_tres_corridas_y_avisa(self):
+        self.doble(1)
+        self.odoo.pac = 'rechaza'
+        for _ in range(5):
+            self.corre_07()
+        self.assertEqual(self.pedidas(), 3)
+        f = self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES')
+        self.assertEqual((f['status'], f['retry_count']), ('RECHAZADA', 3))
+        self.assertIn('798', f['error_log'])
+        self.assertEqual(sum('ya no se pide sola' in t for t in self.slack), 1)
+        self.corre_07('--pedidos', '6001')    # a mano si se insiste
+        self.assertEqual(self.pedidas(), 4)
+
+    def test_rechazo_pasajero_sale_a_la_siguiente(self):
+        """305, 708, 302 (F-147) o un Fault de concurrencia de Odoo."""
+        inv, k = self.doble(1)
+        original, fallos = self.odoo.execute_kw, [xmlrpc.client.Fault(1, 'could not serialize access')]
+
+        def execute_kw(modelo, metodo, args, kwargs=None, **x):
+            if metodo == 'button_request_cancel' and fallos:
+                raise fallos.pop()
+            return original(modelo, metodo, args, kwargs, **x)
+        self.odoo.execute_kw = execute_kw
         self.corre_07()
-        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.corre_07()
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
+        self.assertEqual(self.estados(k), ['WM_LINKED'])
+
+    def test_rechazo_viejo_en_odoo_no_bloquea(self):
+        inv, _ = self.doble(1)
+        self.odoo.nuevo('l10n_mx_edi.document', move_id=inv, state='invoice_cancel_requested_failed', message='305')
+        self.corre_07()
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
 
     def test_regla_vencida_avisa_y_no_cancela(self):
         inv, _ = self.doble(1)
@@ -667,10 +776,10 @@ class Dobles(Base):
         self.assertIn('1 cumplian', self.slack[0])
 
     def test_regla_vigente_no_manda_ese_aviso(self):
-        self.doble(3)
+        self.doble(1)
         self.hoy('2026-12-31 10:30:00')
         self.corre_07()
-        self.assertEqual(self.slack, [])
+        self.assertFalse([t for t in self.slack if 'SOLO REPORTA' in t])
 
 
 if __name__ == '__main__':

@@ -19,11 +19,10 @@ Por SO con filas DOBLE_CFDI se cancela SOLO si se cumple todo (Finanzas a-e):
   d) la factura no tiene cobro;
   e) primero se confirma que cada CFDI se puede importar (las mismas
      validaciones de 03: XML, total, UPC, SO, linea con piezas, total estimado)
-     y despues se cancela y se importa. Incluye el control de Odoo de un solo
-     CFDI nominativo vigente por pedido (desde ~18-dic): si la SO quedaria con
-     mas de uno y Finanzas no ha dado la excepcion para WALM, no se cancela,
-     porque los demas CFDI no podrian entrar y la venta quedaria sin soporte
-     (SO10098173 y SO10146639, 23-dic).
+     y despues se cancela y se importa. Si Odoo acaba de rechazar un segundo
+     CFDI nominativo por pedido (03, o esta misma corrida), no se cancela una SO
+     que quedaria con mas de uno: los demas CFDI no podrian entrar y la venta
+     quedaria sin soporte (SO10098173 y SO10146639, 23-dic).
 Ademas: la factura es a publico general, esta publicada y timbrada, y es de esa
 SO sola (una global no se toca). Una SO con un CFDI de Walmart que no esta en
 DOBLE_CFDI ni WM_LINKED (no vigente, sin ligar, sin XML) no se toca.
@@ -32,9 +31,10 @@ Cancelacion: button_request_cancel -> asistente con motivo 02 -> se confirma
 leyendo -> l10n_mx_edi_cfdi_try_sat. Si el SAT ya la dio cancelada y el
 asiento sigue publicado, borrador y cancelar. Si queda en cancelacion
 (SAT/PAC lento), 03 importa los CFDI en la siguiente corrida.
-Una cancelacion que el PAC rechazo (error 798...) no se vuelve a pedir sola: se
-recuerda en la fila CANCELACION:<factura> (marketplace WALMART_DOBLES) y en el
-documento CFDI de Odoo. Para insistir: --pedidos o --autorizadas.
+Una cancelacion rechazada (PAC u Odoo) se reintenta en la siguiente corrida:
+varios rechazos son pasajeros (305, 708, 302; F-147). A los MAX_RECHAZOS deja de
+pedirse y avisa por Slack. La cuenta vive en la fila CANCELACION:<factura>
+(marketplace WALMART_DOBLES). Para insistir: --pedidos o --autorizadas.
 Al vencer la regla, si hay dobles avisa por Slack que solo esta reportando.
 
 Uso:
@@ -69,7 +69,7 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, get_db_con
                         TBL_BILLING, MARKETPLACE, ENTORNO, IDEMPOTENCY_PREFIX, RFC_EMISOR,
                         PARTNER_ID_PUBLICO_GENERAL, TOLERANCIA_TOTAL, TOLERANCIA_CUADRE_CFDI,
                         DESCUENTO_WALMART, MAX_FACTURAS, ST_DOBLE_CFDI, ST_WM_LINKED,
-                        ST_NOMINATIVA_UNICA, EXCEPCION_NOMINATIVA, RFC_GENERICOS, nominativas_vivas)
+                        ST_NOMINATIVA_UNICA, RFC_GENERICOS, nominativas_vivas)
 import _sat_descarga as sat
 
 m03 = importlib.import_module('03_wm_loader_pull')
@@ -79,6 +79,7 @@ REGLA_HASTA = os.getenv('WM_DOBLES_AUTO_HASTA', '2026-12-31')
 REPORTE_DIR = os.getenv('WM_REPORTE_DIR', os.path.join(_dir, 'finanzas'))
 CARPETA_COPIA = os.path.join(_dir, 'finanzas')
 MKP_DOBLES = 'WALMART_DOBLES'      # filas CANCELACION:<factura> con lo que rechazo el PAC
+MAX_RECHAZOS = 3                   # corridas en las que se pide antes de dejarla para una persona
 ARCHIVO_CSV = 'dobles_wm.csv'
 ARCHIVO_HTML = 'email_dobles_wm.html'
 
@@ -117,27 +118,23 @@ def filas_de_so(db, pedidos=None):
     return por_so
 
 
-def excepcion_vigente(db):
-    """La excepcion esta declarada y 03, que corre justo antes, no recibio un
-    rechazo de Odoo. Si lo recibio, la excepcion no esta activa en Odoo."""
-    if not EXCEPCION_NOMINATIVA:
-        return False
+def nominativa_rechazada(db):
+    """True si 03, que corre justo antes, recibio de Odoo el rechazo a un segundo
+    CFDI nominativo por pedido (la regla se apago el 24-dic, puede volver)."""
     cur = db.cursor()
     cur.execute(f"""SELECT COUNT(*) FROM {TBL_BILLING} WHERE marketplace = %s AND status = %s
                     AND processed_at >= NOW() - INTERVAL 12 HOUR""", (MARKETPLACE, ST_NOMINATIVA_UNICA))
     n = cur.fetchone()[0]
     cur.close()
-    if n:
-        log.warning(f"WM_EXCEPCION_NOMINATIVA esta encendida, pero Odoo rechazo {n} CFDI en esta corrida: "
-                    f"se trata como apagada")
-    return not n
+    return bool(n)
 
 
 def leer_rechazadas(db):
-    """{factura: detalle} de las cancelaciones que el PAC ya rechazo."""
+    """{factura: detalle} de las cancelaciones que agotaron sus intentos."""
     cur = db.cursor()
-    cur.execute(f"SELECT mkp_order_id, error_log FROM {TBL_BILLING} WHERE marketplace = %s AND status = 'RECHAZADA'",
-                (MKP_DOBLES,))
+    cur.execute(f"""SELECT mkp_order_id, error_log FROM {TBL_BILLING}
+                    WHERE marketplace = %s AND status = 'RECHAZADA' AND retry_count >= %s""",
+                (MKP_DOBLES, MAX_RECHAZOS))
     salida = {clave.split(':', 1)[1]: detalle or '' for clave, detalle in cur.fetchall()}
     cur.close()
     return salida
@@ -152,13 +149,18 @@ def guardar_rechazo(db, so_name, factura, detalle):
                                             retry_count = retry_count + 1, processed_at = NOW()""",
                 (MKP_DOBLES, f"CANCELACION:{factura}", so_name, detalle[:900]))
     db.commit()
+    cur.execute(f"SELECT retry_count FROM {TBL_BILLING} WHERE marketplace = %s AND mkp_order_id = %s",
+                (MKP_DOBLES, f"CANCELACION:{factura}"))
+    intentos = cur.fetchone()[0]
     cur.close()
+    if intentos == MAX_RECHAZOS:
+        notify_slack(f"Walmart 07: la cancelacion de {factura} ({so_name}) fue rechazada en {intentos} corridas y "
+                     f"ya no se pide sola: revisarla a mano. Ultimo motivo: {detalle[:200]}")
 
 
 def rechazo_en_odoo(odoo, inv_id):
-    """Mensaje del PAC si el documento CFDI de la factura tiene una cancelacion
-    fallida; '' si no. Es informativo: si no se puede leer, manda la fila
-    CANCELACION de la tabla de control."""
+    """Mensaje del PAC en el documento CFDI de la factura, para el reporte. No
+    decide nada: no dice cuantas veces se intento."""
     try:
         docs = odoo.execute_kw('l10n_mx_edi.document', 'search_read', [[('move_id', '=', inv_id)]],
                                {'fields': ['state', 'message'], 'order': 'id desc'})
@@ -246,11 +248,11 @@ def lineas_so_tras_cancelar(odoo, so, ids_a_cancelar):
     return salida
 
 
-def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=False, rechazadas=None):
+def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=True, rechazadas=None):
     """Devuelve (facturas_a_cancelar, filas_a_importar, motivo). motivo None = se puede.
-    varias_nominativas: Odoo permite mas de un CFDI nominativo por SO (excepcion
-    de Finanzas). rechazadas: {factura: detalle} que no se vuelven a pedir; None
-    para insistir (corrida manual)."""
+    varias_nominativas: False si Odoo acaba de rechazar un segundo CFDI
+    nominativo. rechazadas: {factura: detalle} que ya agotaron sus intentos;
+    None para insistir (corrida manual)."""
     so = buscar_so(odoo, so_name)
     if not so:
         return [], [], 'SIN_SO'
@@ -285,9 +287,9 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=False, rechazadas=
     por_pedir = [f for f in ajenas if info[f['id']]['l10n_mx_edi_cfdi_state'] == 'sent']
     if rechazadas is not None:
         for f in por_pedir:
-            detalle = rechazadas.get(f['name']) or rechazo_en_odoo(odoo, f['id'])
-            if detalle:
-                return ajenas, [], f"{f['name']}: CANCELACION_YA_RECHAZADA, no se vuelve a pedir ({detalle[:200]})"
+            if f['name'] in rechazadas:
+                return ajenas, [], (f"{f['name']}: CANCELACION_RECHAZADA en {MAX_RECHAZOS} corridas, no se vuelve a "
+                                    f"pedir ({rechazadas[f['name']][:200]})")
 
     # a), c), e) por CFDI
     cfdis = {}
@@ -297,16 +299,16 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=False, rechazadas=
             return ajenas, [], motivo
         cfdis[fila['id']] = cfdi
 
-    # e) un solo CFDI nominativo vigente por pedido (control de Odoo): los que ya
-    # estan en la SO mas los que faltan por importar.
+    # e) si Odoo esta rechazando el segundo CFDI nominativo por pedido: cuentan los
+    # que ya estan en la SO y los que faltan por importar.
     faltan = [f for f in d['filas'] if f['status'] == ST_DOBLE_CFDI
               and cfdis[f['id']]['receptor_rfc'] not in RFC_GENERICOS]
     if por_pedir and faltan and not varias_nominativas:
         nominativas = {normalizar_uuid(f.get('l10n_mx_edi_cfdi_uuid')) or f['name']
                        for f in nominativas_vivas(odoo, vivas)} | {normalizar_uuid(f['cfdi_uuid']) for f in faltan}
         if len(nominativas) > 1:
-            return ajenas, [], (f"e) la SO tendria {len(nominativas)} CFDI nominativos y Odoo solo admite uno: "
-                                f"espera la excepcion de Finanzas para WALM")
+            return ajenas, [], (f"e) la SO tendria {len(nominativas)} CFDI nominativos y Odoo acaba de rechazar "
+                                f"un segundo: no se cancela")
 
     # b) piezas por SKU: los CFDI de Walmart cubren todo lo que factura la nuestra
     piezas_wm = Counter()
@@ -540,7 +542,9 @@ def main():
     por_so = filas_de_so(db, pedidos)
     log.info(f"SO con DOBLE_CFDI: {len(por_so)} | candado de periodo: {lock or 'sin candado'}")
 
-    varias = excepcion_vigente(db)
+    varias = not nominativa_rechazada(db)
+    if not varias:
+        log.warning('Odoo acaba de rechazar un segundo CFDI nominativo por pedido: no se cancelan SO con varios')
     rechazadas = None if (pedidos or autorizadas is not None) else leer_rechazadas(db)
 
     filas, hechas, stats, cache = [], 0, Counter(), {}
@@ -581,7 +585,7 @@ def main():
         for f in ajenas:
             try:
                 estado, detalle = cancelar(odoo, f, uuids_wm, autorizacion)
-                if estado == 'ERROR':   # el PAC no acepto la solicitud: no se insiste a diario
+                if estado == 'ERROR':   # el PAC no acepto la solicitud
                     detalle = f"{rechazo_en_odoo(odoo, f['id'])} | {detalle}".strip(' |')
                     guardar_rechazo(db, so_name, f['name'], detalle)
             except Exception as e:
@@ -603,8 +607,8 @@ def main():
             ok = r in ('creada', 'adoptada')
             filas.append(dict(base, factura='', estado='IMPORTACION' if ok else 'IMPORTACION_PENDIENTE',
                               detalle='' if ok else f"CFDI {uuid[:8]}: {r}; " + (
-                                  'espera la excepcion de Finanzas para WALM' if r == 'nominativa_unica'
-                                  else '03 lo reintenta en la siguiente corrida'),
+                                  'Odoo rechazo el segundo CFDI nominativo; ' if r == 'nominativa_unica' else '')
+                                  + '03 lo reintenta en la siguiente corrida',
                               cfdi_walmart_uuid=uuid, cfdi_walmart_factura=nombre, cfdi_walmart_total=total,
                               importacion=r))
     db.close()
