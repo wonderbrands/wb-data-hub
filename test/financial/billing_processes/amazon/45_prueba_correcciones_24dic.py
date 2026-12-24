@@ -594,6 +594,79 @@ def grupo_cfdi():
     st, k = corre(o, None, 500.0)
     revisa('sin cambios: con factura nuestra viva no se vincula el CFDI', st == 'B2B_FACTURADA_PG' and len(vivas(o)) == 1, st)
 
+    # Recorrido completo del loader con la fila como esta hoy: ERROR, retry 1, un AB
+    # publicado y el otro en borrador (AB-1509 / SO10475728 y AB-864 / SO10171287).
+    def loader(o, n_cfdi=2, desglose=por_envio, log='Solo se permite un CFDI nominativo vigente por pedido.'):
+        tabla = {'id': 1, 'mkp_order_id': '701-1', 'odoo_so_name': 'SO1', 'cfdi_uuid': 'UUID-1489', 'total_amount': 2988.0,
+                 'status': 'ERROR', 'retry_count_loader': 1, 'error_log': f"Fallo el post: <Fault 2: '{log}'>",
+                 'raw_json': json.dumps({'desglose_b2b': desglose, 'importes': {}, 'log_conciliacion': {'tipo': 'B2B'},
+                                         'cfdi_amazon_business': dict(por_envio[0]['cfdi'], n_cfdi=n_cfdi)})}
+
+        class C:
+            rowcount = 0
+
+            def execute(self, sql, p=()):
+                self.f, self.rowcount = [], 0
+                if "status = 'ERROR'" in sql and 'UPDATE' in sql:        # reabrir_nominativa_unica
+                    if tabla['status'] == 'ERROR' and p[1].strip('%') in tabla['error_log'].lower():
+                        tabla.update(status='PENDING_B2B_LINK', retry_count_loader=0)
+                        self.rowcount = 1
+                elif 'SELECT id, mkp_order_id, odoo_so_name, cfdi_uuid' in sql:
+                    if tabla['status'] == p[1] and tabla['retry_count_loader'] < 3:
+                        self.f = [dict(tabla)]
+                elif "SET status = 'PROCESSING'" in sql and tabla['status'].startswith('PENDING'):
+                    tabla['status'], self.rowcount = 'PROCESSING', 1
+
+            def fetchall(self):
+                return self.f
+
+            def close(self):
+                pass
+
+        class D:
+            def cursor(self, dictionary=False):
+                return C()
+
+            def commit(self):
+                pass
+        for f in ('alertar_sat_cancelado_vivo', 'alertar_generico_reemplazado', 'marcar_business_en_so'):
+            setattr(m, f, lambda *a: None)
+        m.reabrir_facturas_canceladas = lambda *a: []
+        m.OdooModelProxy, m.get_account_id = lambda timeout=300: o, lambda *a: CXC
+        m.cargar_catalogos = lambda od: cat
+        m.QUOTA_B2B = m.QUOTA_B2C = m.PROD_MAX_FACTURAS = None
+        m.update_staging = lambda db, i, st, **k: tabla.update(status=st, error_log=k.get('error_log') or '',
+                                                               facturas=k.get('facturas'))
+        m.run_loader(D())
+        return tabla
+
+    def como_hoy():
+        o = odoo_con(lineas)
+        corre(o, por_envio, 2988.0)
+        o.llamadas.clear()
+        m.conciliadas.clear()
+        o.excepcion_amzb = True          # Will apago la regla
+        return o, next(f['id'] for f in o.t['account.move'].values() if f['state'] == 'draft')
+    o, borrador = como_hoy()
+    t = loader(o)
+    revisa('fila en ERROR con retry 1: la primera corrida la retoma y queda ODOO_B2B_LINKED',
+           t['status'] == 'ODOO_B2B_LINKED' and len(t['facturas']) == 2, t)
+    revisa('  publica ESE borrador, sin crear otro', o.veces('account.move', 'create') == 0
+           and o.t['account.move'][borrador]['state'] == 'posted' and len(vivas(o)) == 2, vivas(o))
+    revisa('  y concilia la 205.06.003 de la que publica', borrador in m.conciliadas, m.conciliadas)
+    o, borrador = como_hoy()
+    o.t['account.move'][borrador]['state'] = 'posted'
+    t = loader(o)
+    revisa('la misma fila si alguien ya lo publico: se adopta', t['status'] == 'ODOO_B2B_LINKED'
+           and o.veces('account.move', 'create') == 0, t)
+    o, borrador = como_hoy()
+    t = loader(o, desglose=None)
+    revisa('dos CFDI y sin reparto en esta corrida: espera, no se cierra con uno solo',
+           t['status'] == 'B2B_SPLIT_MISMATCH' and o.t['account.move'][borrador]['state'] == 'draft', t)
+    o, borrador = como_hoy()
+    t = loader(o, log='El periodo esta cerrado')
+    revisa('sin cambios: un ERROR por otra causa no se retoma', t['status'] == 'ERROR', t)
+
     if not hasattr(m, 'desglose_sin_reparto'):
         revisa('01 tiene el registro sin reparto', False, 'version anterior')
         return

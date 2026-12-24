@@ -3292,6 +3292,15 @@ def procesar(odoo, db_conn, record, account_cxc, stats, catalogos, partner_cache
     # Se vuelve a preguntar a Odoo justo antes de crear. Si la consulta falla,
     # NO se crea: es la leccion del 26-jul-2026.
     desglose = extraer_desglose_b2b(record)
+    # Amazon emitio varios CFDI y el miner no dejo su reparto: solo pasa al retomar
+    # un ERROR cuyo reparto fallo en esta corrida. Con un solo UUID a la vista la
+    # orden se cerraria con un CFDI y el otro sin registrar.
+    n_cfdi = int(extraer_cfdi_amazon(record).get('n_cfdi') or 0) if es_b2b else 0
+    if n_cfdi > 1 and not desglose:
+        motivo = f"Amazon emitio {n_cfdi} CFDI y falta su reparto. Se reevalua en cada corrida."
+        update_staging(db_conn, record['id'], 'B2B_SPLIT_MISMATCH', error_log=motivo)
+        stats['split_fallido'].append(f"{so_name}: {motivo}")
+        return
     # CFDI de Amazon que debe tener la orden: {uuid: total}. Vacio en B2C.
     de_amazon = {}
     if es_b2b:
