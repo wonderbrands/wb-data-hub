@@ -45,7 +45,9 @@ Por cada fila:
      centavo del CFDI (impuesto al cobro: 209.01.001) -> XML adjunto -> action_post.
   7. 205.06.003 contra la salida y chatter.
 
-Variables: WM_ENTORNO, WM_MAX_FACTURAS.
+Variables: WM_ENTORNO, WM_MAX_FACTURAS, WM_SO_PRIMERO (SO separadas por
+coma que se toman antes que las demas). Orden: esas SO, los ERROR (tienen un
+borrador esperando en Odoo) y el resto, siempre por antiguedad de la fila.
 """
 
 import os
@@ -80,6 +82,9 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, notify_sla
 import _sat_descarga as sat
 
 
+SO_PRIMERO = {s.strip() for s in os.getenv('WM_SO_PRIMERO', '').split(',') if s.strip()}
+
+
 def fetch_pendientes(db):
     """PENDING_WM_LINK y, ademas, los DOBLE_CFDI con XML de cualquier fecha: si
     Finanzas ya cancelo la factura que estorbaba, el CFDI de Walmart se importa
@@ -100,6 +105,8 @@ def fetch_pendientes(db):
           ST_NOMINATIVA_UNICA))
     filas = cur.fetchall()
     cur.close()
+    # Con WM_MAX_FACTURAS importa quien entra primero (sort conserva el orden por id).
+    filas.sort(key=lambda f: 0 if f['odoo_so_name'] in SO_PRIMERO else 1 if f['status'] == ST_ERROR else 2)
     return filas
 
 

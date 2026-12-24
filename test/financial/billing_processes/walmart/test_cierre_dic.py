@@ -467,6 +467,36 @@ class VariosCfdiPorPedido(Base):
         self.assertEqual(self.odoo.llamadas['account.move.create'], 0)
         self.assertEqual(self.conciliadas, [b])
 
+    def test_varios_borradores_de_la_misma_so_se_publican_todos(self):
+        """SO10098173: FI-3074 publicada y tres en borrador. Se publican los mismos
+        borradores, en una corrida, sin crear ni timbrar nada."""
+        lin, k = self.con_primero_publicado(4, 'ERROR')
+        self.db.con.execute('UPDATE control SET retry_count_loader = 1')
+        b = [self.borrador(lin, n) for n in (2, 3, 4)]
+        m03.main()
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 4)
+        self.assertEqual([self.odoo.t['account.move'][i]['state'] for i in b], ['posted'] * 3)
+        self.assertEqual([self.odoo.t['account.move'][i]['l10n_mx_edi_cfdi_uuid'] for i in b],
+                         ['6001-2', '6001-3', '6001-4'])
+        self.assertEqual(len(self.odoo.vivas('SO1')), 4)
+        self.assertEqual(self.conciliadas, b)
+        self.assertEqual(self.odoo.llamadas['account.move.create'], 0)
+        self.assertEqual(self.odoo.llamadas['account.move.send.wizard.create'], 0)
+
+    def test_con_tope_entran_primero_las_indicadas_y_luego_los_borradores(self):
+        _, nuevas = self.pedido_wm(so='SO1', pedido='6001', piezas=2, status='WM_NOMINATIVA_UNICA')
+        _, error = self.pedido_wm(so='SO2', pedido='6002', piezas=2, status='ERROR')
+        _, urgente = self.pedido_wm(so='SO3', pedido='6003', piezas=2, status='ERROR')
+        self.addCleanup(setattr, m03, 'MAX_FACTURAS', m03.MAX_FACTURAS)
+        self.addCleanup(setattr, m03, 'SO_PRIMERO', m03.SO_PRIMERO)
+        m03.MAX_FACTURAS, m03.SO_PRIMERO = 3, {'SO3'}
+        m03.main()
+        self.assertEqual(self.estados(urgente), ['WM_LINKED'] * 2)
+        self.assertEqual(self.estados(error), ['WM_LINKED', 'ERROR'])
+        self.assertEqual(self.estados(nuevas), ['WM_NOMINATIVA_UNICA'] * 2)
+        m03.main()   # la siguiente corrida sigue donde se quedo
+        self.assertEqual(self.estados(error + nuevas), ['WM_LINKED'] * 4)
+
     def test_publicado_a_mano_se_adopta_y_concilia(self):
         """Las 74, si Finanzas las publica antes."""
         lin, k = self.con_primero_publicado(2, 'ERROR')
