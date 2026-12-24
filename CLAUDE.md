@@ -206,10 +206,10 @@ Dos ejecuciones concurrentes se traslaparon 1h51m: **549 órdenes con doble CFDI
 4. **Solo se reintentan lecturas.** Un 502 en una escritura no dice si Odoo hizo commit: se lanza `OdooWriteUncertain` y se reconcilia **leyendo**.
 5. **Detección real de duplicados:** `{origen: [facturas]}`, nunca `{origen: factura}`.
 
-**Regla de Odoo desde el ~18-dic-2026: una sola factura nominativa vigente por SO.** Al publicar una segunda, Odoo la rechaza ("Solo se permite un CFDI nominativo vigente por pedido"). La regla está en Odoo, no en nuestros flujos ni en este repo.
-- **También frena casos legítimos:** pedidos de Walmart con varios CFDI (uno por pieza) y órdenes de Amazon Business con dos AB. Se publica el primero; los demás quedan en `ERROR`, con la factura en borrador.
-- **Qué hacer:** pedir la excepción a Finanzas y dejar el pedido en espera. **No se evade** (quitar la liga con la SO, cambiar el receptor o el diario).
-- **Al cancelar una factura a público general** para importar varios CFDI de la misma SO, solo entra el primero hasta que haya excepción.
+**Regla de Odoo de una sola factura nominativa vigente por SO (~17 al 24-dic-2026, ya apagada).** En esos días Odoo rechazó publicar una segunda ("Solo se permite un CFDI nominativo vigente por pedido"). La apagó Will el 24-dic, según avisó Finanzas; no está en este repo.
+- **Frenó casos legítimos:** pedidos de Walmart con un CFDI por pieza y órdenes de Amazon Business con dos AB. Dejó 74 borradores de Walmart ($111,979.06), 2 de Amazon (AB-864 y AB-1509) y 121 CFDI de Walmart sin importar (57 SO, $194,581.91).
+- **Los publica el flujo** al fusionarse los PR #103 (Walmart) y #107 (Amazon). No se publican a mano.
+- **Si Odoo vuelve a rechazar, no se evade** (quitar la liga con la SO, cambiar el receptor o el diario): el pedido espera y se avisa a Finanzas.
 
 ---
 
@@ -323,7 +323,7 @@ neto = base + iva + amazon_fees + marketplace_vat_principal + marketplace_vat_sh
 
 **Scripts de un solo uso** (`test/.../amazon/`): `12` a `18`, `20`, `21` y `23` a `26` (saneamientos y pruebas de octubre a diciembre) y `30` a `44` (barrido de diciembre). No están en ningún flujo.
 
-**Abierto:** AB-864, AB-1509 y dos SO más del barrido, frenados por la regla de Odoo de una sola nominativa por SO (§6), a la espera de la excepción de Finanzas.
+**Abierto:** AB-864 y AB-1509 quedaron en borrador por la regla de Odoo ya apagada (§6); los publica 01 al fusionarse el PR #107. SO10189345 (AB-887/890) y SO10201262 (AB-889/897) están en `B2B_SPLIT_MISMATCH` por otro motivo, que corrige el mismo PR.
 
 ---
 
@@ -400,7 +400,7 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 **Lo que hay que saber:**
 - **`DOBLE_CFDI`:** Walmart timbró y también hay una factura viva a público general. **Hasta el 31-dic-2026** (`WM_DOBLES_AUTO_HASTA`, saneamiento de Finanzas del 14-dic) **07 la cancela sola** con motivo 02 si pasa las cinco validaciones (README § 14-dic), importa los CFDI de Walmart en la misma corrida y manda el correo. **Desde 2027** 07 solo reporta. La regla nueva de Finanzas (mismo mes → cancelar; mes posterior → NC) está por desarrollar.
 - **`ERROR` no se reintenta solo.** Ni 01 ni los loaders vuelven a tomar esa fila, y la factura puede quedar en borrador. Hay que regresarla a mano a su `PENDING_*` (README § Tabla de control).
-- **Varios CFDI en una SO:** la regla de Odoo (§6) solo deja publicar el primero.
+- **Varios CFDI en una SO** son normales: Walmart timbra uno por pieza. Los 195 que detuvo la regla de Odoo ya apagada (§6) los publica 03 al fusionarse el PR #103.
 - **Fénix 403 en Kestra** = usuario válido sin el rol de API. 401 = credenciales malas. Se diagnostica con `test/.../walmart/kestra/diag_fenix_403.yml`. Los secrets van en el `.env` del EC2, en base64 y sin salto de línea.
 - **Data:** FTM y `wm_order_line` deben estar cargadas antes de las 10:30.
 - **Cobros (diario WMT, transitoria 102.03.008):** no hay flujo en `main`. Finanzas los aplica a mano.
@@ -421,7 +421,6 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 # 13. Pendientes
 
 **Finanzas:**
-- 🔴 Excepción a la regla de Odoo de una sola nominativa por SO (§6): Walmart con varios CFDI y Amazon con dos AB.
 - 🟡 Amazon: motivo de contracargos y `DisbursementOnlyRefund`; retornos de FBA; lo que quedó abierto del barrido (`BARRIDO_DIC_AMAZON.md`).
 - 🟡 Walmart: barrido 2026 y regla de dobles de 2027 (mismo mes → cancelar; mes posterior → NC), después de su auditoría. Los dobles de 2026 los cancela 07 solo (§12).
 - 🟡 Amazon: estados de cuenta del 30-jul (`27044880571`) y 06-ago (`27172333181`), para validar la deduplicación contra banco.
@@ -429,6 +428,7 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 - 🟡 Salderos, Piso, Mayoreo y Sitioweb: preguntas al final de la §12.
 
 **Técnicos:**
+- 🔴 Fusionar los PR #103 y #107 y revisar su primera corrida: publican los CFDI que detuvo la regla de Odoo (§6).
 - 🔴 Walmart: el **1-ene** vence la regla de dobles de 2026 (`WM_DOBLES_AUTO_HASTA`) y corre por primera vez el cierre de mes de 04. Revisar esa corrida.
 - 🟡 Fusionar TikTok y Coppel (`feat/facturacion-marketplaces`).
 - 🟡 Choques de horario en Odoo (§5).
