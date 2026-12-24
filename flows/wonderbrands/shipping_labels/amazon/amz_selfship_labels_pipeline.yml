@@ -76,7 +76,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_GUIAS') }}"
     payload: |
       {
         "text": "🚨 *Fallo crítico en el pipeline de guías self-ship de Amazon* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"

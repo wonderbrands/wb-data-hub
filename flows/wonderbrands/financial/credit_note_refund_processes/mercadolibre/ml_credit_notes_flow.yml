@@ -134,7 +134,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_NC_ML') }}"
     payload: |
       {
         "text": "🚨 *¡Fallo en Pipeline de Notas de Crédito ML (Script 05)!* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`\n*Tarea Fallida:* `{{ execution.tasksRun | filter(t => t.state.current == 'FAILED') | map(t => t.taskId) | first }}`\n*Fecha:* `{{ execution.startDate }}`"

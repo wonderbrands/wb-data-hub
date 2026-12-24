@@ -131,7 +131,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_ETL') }}"
     payload: |
       {
         "text": "🚨 *Fallo en etl_shopify_sku_links_flow* 🚨\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"

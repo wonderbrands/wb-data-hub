@@ -103,7 +103,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_NC_ML') }}"
     payload: |
       {
         "text": "🚨 *Fallo en las sustituciones de CFDI de MeLi (relación 04)* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`"
