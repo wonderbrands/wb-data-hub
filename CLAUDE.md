@@ -208,7 +208,7 @@ Dos ejecuciones concurrentes se traslaparon 1h51m: **549 órdenes con doble CFDI
 
 **Regla de Odoo de una sola factura nominativa vigente por SO (~17 al 24-dic-2026, ya apagada).** En esos días Odoo rechazó publicar una segunda ("Solo se permite un CFDI nominativo vigente por pedido"). La apagó Will el 24-dic, según avisó Finanzas; no está en este repo.
 - **Frenó casos legítimos:** pedidos de Walmart con un CFDI por pieza y órdenes de Amazon Business con dos AB. Dejó 74 borradores de Walmart ($111,979.06), 2 de Amazon (AB-864 y AB-1509) y 121 CFDI de Walmart sin importar (57 SO, $194,581.91).
-- **Los publica el flujo** al fusionarse los PR #103 (Walmart) y #107 (Amazon). No se publican a mano.
+- **Los publica el flujo, no se hace a mano.** Walmart (PR #103): 73 borradores y 1 CFDI sin borrador publicados el 24-dic; quedan 120 CFDI y el borrador FI-5361 (SO10490087). Amazon: al fusionarse el PR #107.
 - **Si Odoo vuelve a rechazar, no se evade** (quitar la liga con la SO, cambiar el receptor o el diario): el pedido espera y se avisa a Finanzas.
 
 ---
@@ -279,7 +279,14 @@ Patrón **pull**: ML timbra facturas y NC; nosotros jalamos el XML y lo registra
 | `pares_canceladas_ml.py` | Órdenes canceladas que MeLi facturó y acreditó: deja la factura y la NC en `PENDING` para 02 y 06. No toca Odoo |
 | `sustituciones_relacion04.py` | Si MeLi reemplazó una factura a público general por una al RFC del comprador (relación 04) y el SAT da la original por cancelada, la cambia en Odoo |
 | `alerta_excepciones_ml.py` | Correo a Finanzas con lo que los flujos no resuelven solos |
-| `traslado_diarios_terceros.py` | Pasa CFDI ya publicados a los diarios de MeLi. Runbook en `test/.../mercadolibre/docs/` |
+| `traslado_diarios_terceros.py` | Pasa CFDI ya publicados a los diarios de MeLi. Guarda un respaldo antes de tocar cada documento y termina lo que quedó a medias. `modo=recuperar`: borradores viejos, a mano y en seco por defecto (el 24-dic publicó 6 facturas, $10,924.17). Runbook en `test/.../mercadolibre/docs/` |
+
+**Desde el 24-dic (PR #104 y #108):**
+- **02** publica una por una: una factura rechazada ya no frena al lote. `ERROR` = la rechazó Odoo; `ERROR_BG` = fallo de red o rechazo de todo el lote, se reintenta sin tope.
+- **04** aplica un pago "Costo de envío" solo a la factura del envío; si aún no existe, espera en `INVOICE_MISSING`.
+- **06** solo cancela en Odoo una factura sustituida si el SAT la da por `Cancelado`.
+- **`LIGAR_SO` está apagado** en los dos flujos de NC. No encenderlo hasta que Tech confirme que ni el portal ni "Crear factura" ofrecen refacturar una SO que vuelve a "por facturar".
+- En `mkp_billing_prod`, las filas `MERCADO_LIBRE_REVSUST…` son el avance de la revisión de sustituciones, no ventas.
 
 **Dos tiendas** con los mismos scripts, configuradas en `ml_stores.py`. Kestra solo inyecta `ML_SELLER_ID`.
 - **25523702 (`MERCADO_LIBRE`):** CxC 105.01.004; diarios MP (cobros), MELI (facturas) y MLNC (NC).
@@ -399,8 +406,8 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 
 **Lo que hay que saber:**
 - **`DOBLE_CFDI`:** Walmart timbró y también hay una factura viva a público general. **Hasta el 31-dic-2026** (`WM_DOBLES_AUTO_HASTA`, saneamiento de Finanzas del 14-dic) **07 la cancela sola** con motivo 02 si pasa las cinco validaciones (README § 14-dic), importa los CFDI de Walmart en la misma corrida y manda el correo. **Desde 2027** 07 solo reporta. La regla nueva de Finanzas (mismo mes → cancelar; mes posterior → NC) está por desarrollar.
-- **`ERROR` no se reintenta solo.** Ni 01 ni los loaders vuelven a tomar esa fila, y la factura puede quedar en borrador. Hay que regresarla a mano a su `PENDING_*` (README § Tabla de control).
-- **Varios CFDI en una SO** son normales: Walmart timbra uno por pieza. Los 195 que detuvo la regla de Odoo ya apagada (§6) los publica 03 al fusionarse el PR #103.
+- **`ERROR` se reintenta hasta 3 veces** (01, 03 y 04), retomando el borrador del intento anterior. Agotado, sale en el control de 05 y se regresa a mano a su `PENDING_*` (README § Tabla de control). 04 también reintenta un timbrado fallido dentro de las 72 h.
+- **Varios CFDI en una SO** son normales: Walmart timbra uno por pieza. Si Odoo rechaza el segundo, queda en `WM_NOMINATIVA_UNICA` y 03 lo reintenta en cada corrida.
 - **Fénix 403 en Kestra** = usuario válido sin el rol de API. 401 = credenciales malas. Se diagnostica con `test/.../walmart/kestra/diag_fenix_403.yml`. Los secrets van en el `.env` del EC2, en base64 y sin salto de línea.
 - **Data:** FTM y `wm_order_line` deben estar cargadas antes de las 10:30.
 - **Cobros (diario WMT, transitoria 102.03.008):** no hay flujo en `main`. Finanzas los aplica a mano.
@@ -428,9 +435,11 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 - 🟡 Salderos, Piso, Mayoreo y Sitioweb: preguntas al final de la §12.
 
 **Técnicos:**
-- 🔴 Fusionar los PR #103 y #107 y revisar su primera corrida: publican los CFDI que detuvo la regla de Odoo (§6).
+- 🔴 Walmart, **25-dic 10:30**: revisar que entren los 120 CFDI que faltan y el borrador FI-5361 (SO10490087). Después, vaciar `WM_SO_PRIMERO` por PR.
+- 🔴 Amazon: fusionar el PR #107 y revisar su primera corrida.
 - 🔴 Walmart: el **1-ene** vence la regla de dobles de 2026 (`WM_DOBLES_AUTO_HASTA`) y corre por primera vez el cierre de mes de 04. Revisar esa corrida.
-- 🟡 Fusionar TikTok y Coppel (`feat/facturacion-marketplaces`).
+- 🟡 Fusionar TikTok, Coppel y muestras (PR #106, `feat/facturacion-marketplaces`).
+- 🟡 MeLi: confirmación de Tech para encender `LIGAR_SO`; repaso de sustituciones del 10 al 17-dic (parámetros en el PR #108).
 - 🟡 Choques de horario en Odoo (§5).
 - 🟡 IVA al cobro: el 1a1 sigue con el impuesto 38. TikTok y Coppel lo cambian en su rama; faltan Piso, Mayoreo y Sitioweb.
 - 🟡 Acceso de lectura a Odoo 15 para el histórico.
