@@ -95,7 +95,7 @@ Al fusionar el PR, el 1a1 deja de facturar estos equipos y el flujo nuevo llega 
 1. **Fusionar** entre las 11:00 y las 13:00, con el 1a1 sin correr (04:30 y 19:30). Esperar ≤ 15 min a que Kestra tome el flujo.
 2. **Corrida controlada:** ejecutar a mano con `max_facturas` = `3` (hasta 3 CFDI por fuente, 9 en total). La primera corrida descarta antes, en bloque, ~13,300 órdenes de noviembre y diciembre que ya facturó el 1a1.
 3. **Revisar** en Odoo: total igual a lo pagado, impuesto 39 (IVA en la 209.01.001), CxC, UUID y los CSV de la ejecución.
-4. **Corrida completa:** a mano, sin tope (~250 facturas al 24-dic, ~40 min). Terminar antes de las 15:00 (Amazon y ML Oficiales).
+4. **Corrida completa:** a mano, sin tope (~200 facturas al 24-dic, ~30 min; otras 55 ventas de TikTok del 31-oct quedan en `LISTA_PREVIA`). Terminar antes de las 15:00 (Amazon y ML Oficiales).
 5. **Encender:** PR que quita los dos `disabled: true` del YAML. Fusionarlo el mismo día.
 
 **Si algo sale mal:** revertir el PR antes de las 19:30. El 1a1 retoma los equipos esa noche y salta lo ya facturado (comparten la ref `AUTOINV:<SO>`). El 1a1 solo ve el mes en curso.
