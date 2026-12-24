@@ -55,7 +55,7 @@ El flujo clona la rama de `vars.branch` (`main`): lo que no esté en `main` no c
   - Varios CFDI por orden: uno por envío, emparejados por importe. Si Amazon pagó una promoción proporcional (CFDI = 85 % del envío, AB-1275/1277), se emparejan con el envío escalado por la proporción total.
   - Sin CFDI: `B2B_SIN_CFDI`. No se factura; en cuanto Amazon emita el CFDI, se vincula.
   - **Genérico y nominativo (8-dic):** si el cliente pide su factura después, Amazon timbra otro CFDI a su RFC por el mismo importe y cancela el genérico. Se importa siempre el nominativo. Un genérico que está solo espera 72 h (`AMZ_GENERICO_ESPERA_HORAS`) en `B2B_GENERICO_ESPERA` antes de vincularse. Si uno ya vinculado queda reemplazado, 01 avisa por Slack para revincular a mano.
-  - **Dos CFDI nominativos en la misma SO** (un AB por envío): desde el ~18-dic Odoo solo deja publicar el primero. El segundo queda en `ERROR` y la factura en borrador (AB-864, AB-1509). Se pide la excepción a Finanzas; no se evade.
+  - **Dos CFDI nominativos en la misma SO** (un AB por envío): del ~17 al 24-dic-2026 Odoo solo dejó publicar el primero. La regla ya está apagada (aviso de Finanzas, 24-dic). Dejó en `ERROR` y en borrador a AB-864 y AB-1509; falta decidir si los publica Finanzas o el flujo. Si Odoo vuelve a rechazar una segunda nominativa, no se evade.
 - **B2C:** lo timbramos nosotros a público general (partner 13436). Antes espera **6 días de gracia desde la compra** (`PurchaseDate`) por si el cliente autofactura, y la orden tiene que estar cobrada.
 
 **Cierre de mes (días ≤ `dias_cierre_mes`, default 1).** La venta de un mes anterior (por `date_order` de la SO en CDMX) sale con **fecha del último día de ese mes, a las 23:59:59**:
