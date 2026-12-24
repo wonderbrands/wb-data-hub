@@ -40,9 +40,11 @@ tasks:
           - python processes/wonderbrands/etl/shopify/sku_links/01_build_sku_links_table.py
 
       # Una tarea por tienda: cada una con su URL y sus credenciales (Client ID/Secret).
-      # Corren en secuencia; si una falla el flujo se detiene y avisa por Slack.
+      # Corren en secuencia. allowFailure: si una tienda falla (caída, congelada, credenciales) las demás corren
+      # igual; la ejecución termina en WARNING y avisa por Slack (afterExecution).
       - id: push_somosreyes
         type: io.kestra.plugin.scripts.shell.Commands
+        allowFailure: true
         containerImage: wonderbrands-python:v1
         taskRunner:
           type: io.kestra.plugin.scripts.runner.docker.Docker
@@ -63,6 +65,7 @@ tasks:
 
       - id: push_rumbo
         type: io.kestra.plugin.scripts.shell.Commands
+        allowFailure: true
         containerImage: wonderbrands-python:v1
         taskRunner:
           type: io.kestra.plugin.scripts.runner.docker.Docker
@@ -83,6 +86,7 @@ tasks:
 
       - id: push_colordreams
         type: io.kestra.plugin.scripts.shell.Commands
+        allowFailure: true
         containerImage: wonderbrands-python:v1
         taskRunner:
           type: io.kestra.plugin.scripts.runner.docker.Docker
@@ -103,6 +107,7 @@ tasks:
 
       - id: push_kingshouse
         type: io.kestra.plugin.scripts.shell.Commands
+        allowFailure: true
         containerImage: wonderbrands-python:v1
         taskRunner:
           type: io.kestra.plugin.scripts.runner.docker.Docker
@@ -135,4 +140,15 @@ errors:
     payload: |
       {
         "text": "🚨 *Fallo en etl_shopify_sku_links_flow* 🚨\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
+      }
+
+# errors solo corre si la ejecución falla (clone, tabla). El fallo de una tienda la deja en WARNING: se avisa aquí.
+afterExecution:
+  - id: slack_alert_tienda
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    runIf: "{{ execution.state == 'WARNING' }}"
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "⚠️ *Una o más tiendas fallaron en etl_shopify_sku_links_flow* ⚠️\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
       }
