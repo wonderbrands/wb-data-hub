@@ -35,17 +35,18 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 - **Estado:** sale de las tablas crudas (`tiktok_orders`, `tiktok_returns`, `coppel_order_line`, `coppel_refunds`), que cargan a ~01:50 CDMX. Las `_master` dan solo los importes.
 - **Cierre:** los días 1 a 3, la venta del mes anterior sale con fecha del último día del mes. El día 3 se barre el remanente sin esperar la gracia. Fuera de esa ventana sale con fecha del día y se reporta.
 - **Muestras** (`MKP=MUESTRAS`): SO de `Team_TikTok` o `Team_Muestras` de $0 y con salida hecha → factura a $0.01 por pieza. CxC de TikTok si la SO es de TikTok Shop; si no tiene canal, 105.01.001. Las demás SO de $0 no se facturan. Una venta que TikTok cobró con la SO en $0 no es muestra: queda en `TOTAL_DIFF`.
-- **Integridad:** si la tabla financiera tiene más de 48 h sin datos nuevos, no se factura y se avisa por Slack.
+- **Varias SO en una orden:** se buscan las facturas de todas, también las canceladas. Si una ya tiene CFDI, la orden está facturada. Dos SO vigentes → `SO_MULTIPLE`.
+- **Integridad:** la lectura del estado se mide por tienda de TikTok, no por tabla. Además, si la tabla financiera tiene más de 48 h sin datos nuevos, no se factura y se avisa por Slack.
 
 ## Estados (`finance.mkp_billing_*`)
 
 | Estado | Qué es | ¿Se reevalúa? |
 |---|---|---|
 | `PENDING` | Por facturar. `error_log` dice si espera la salida, la gracia (`EN_GRACIA`) o una lectura fresca (`ESPERANDO_LECTURA`) | — |
-| `ODOO_INVOICED` | Facturada **y timbrada** | No |
-| `TIMBRADO_PENDIENTE` | Factura publicada sin CFDI. Se reintenta el timbrado de esa misma factura, hasta 3 veces y dentro de las 72 h; nunca se crea otra. Si se timbra a mano, se cierra sola; si se cancela en Odoo, la orden se vuelve a evaluar | Sí |
-| `ALREADY_ODOO_INVOICED` | Ya tenía factura viva, aunque tenga NC. En la nota: `CXC_INCORRECTA`, `TOTAL_DISTINTO` (no es lo que pagó el cliente) o `MAS_DE_UNA_FACTURA` | No |
-| `FACTURA_SIN_TIMBRE` | Otra factura publicada sin CFDI y con otro total (las muestras que el 1a1 publicó en $0). Cuando Finanzas la cancela, el proceso emite la correcta | Sí |
+| `ODOO_INVOICED` | Facturada **y timbrada** | Solo si su factura se cancela en Odoo |
+| `TIMBRADO_PENDIENTE` | Factura publicada sin CFDI. Se reintenta el timbrado de esa misma factura, hasta 3 veces y dentro de las 72 h; nunca se crea otra. Antes de cada reintento se revisa que la orden no tenga otra factura y que no se haya cancelado o reembolsado; si pasó, queda como `NO_TIMBRAR` y hay que cancelarla en Odoo. Si se timbra a mano, se cierra sola | Sí |
+| `ALREADY_ODOO_INVOICED` | Ya tenía factura viva, aunque tenga NC. En la nota: `CXC_INCORRECTA`, `TOTAL_DISTINTO` (no es lo que pagó el cliente) o `MAS_DE_UNA_FACTURA` | Solo si su factura se cancela en Odoo |
+| `FACTURA_SIN_TIMBRE` | Factura publicada sin CFDI que no es de este proceso, o con otro total (las muestras que el 1a1 publicó en $0). **Solo se reporta:** las del 1a1 llevan el IVA directo a cobrado (impuesto 38). Cuando Finanzas la cancela, el proceso emite la correcta | Sí |
 | `BORRADOR_EN_ODOO` | La SO tiene un borrador de otro proceso o persona: publicarlo o borrarlo | Sí |
 | `REEMBOLSADA_SIN_FACTURA` | Reembolso del 100% decidido, sin salida | Sí |
 | `SO_CANCELADA_SIN_SALIDA` | SO cancelada, sin salida, no enviada en el marketplace | Sí |
@@ -54,27 +55,33 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 | `TOTAL_DIFF` | La SO no cuadra con lo pagado (producto, envío o cupón en el `error_log`) | Sí |
 | `NO_SO_IN_ODOO`, `SO_MULTIPLE`, `EQUIPO_DISTINTO`, `SO_DRAFT` | Hay que arreglar la SO | Sí |
 | `MUESTRA` | $0 o pedido de muestra en TikTok/Coppel; la factura `MKP=MUESTRAS` | No |
-| `LISTA_PREVIA` | Corrida de revisión: pasó todas las validaciones y se facturaría. Espera el OK de Finanzas | Solo con `aprobar_lista` |
+| `LISTA_PREVIA` | Venta anterior a la ventana normal: pasó todas las validaciones y se facturaría. Espera el OK de Finanzas | Solo con `aprobar_lista` |
 | `ERROR` | Fallo recuperable. Un fallo de red se reintenta en cada corrida, sin límite. Un rechazo de Odoo, hasta 3 veces; después se avisa por Slack en cada corrida hasta corregirlo y correr con `reintentar_errores` | — |
 
 **Blindajes de escritura:**
 - Un rechazo de Odoo borra el borrador de ese intento: no quedan borradores acumulados.
 - Una escritura de resultado incierto (502) se resuelve leyendo en Odoo, nunca repitiéndola.
-- Cinco timbrados fallidos seguidos detienen la corrida, para no publicar cientos de facturas sin CFDI con el PAC caído.
+- Cinco timbrados fallidos seguidos, nuevos o reintentos, detienen la corrida, para no publicar cientos de facturas sin CFDI con el PAC caído.
+
+**Factura cancelada en Odoo:** si no queda otra viva, la orden se reabre sola un día después y se emite de nuevo por lo que pagó el cliente (sin relación con la anterior). El día de margen es por si Finanzas va a emitir una nominativa. No se reemite si la venta está reembolsada al 100 %. Una SO cancelada no se reabre sola: regresar su fila a `PENDING`.
+
+**Avisos (Slack y CSV):** además de los estados de arriba, `SO_SIN_VENTA` = SO por facturar de estos equipos, con más de 2 días, que ninguna fuente trae. Ni este proceso ni el 1a1 la facturan.
 
 ## Operación
 
 - **Horario:** diario a las 07:30 CDMX; los días 1 a 3, también a las 13:30. **Apagado hasta el pase a producción** (abajo).
 - **Ventana:** desde el día 1 del mes anterior, más las órdenes abiertas de cualquier fecha.
 - **Exclusión mutua:** `concurrency: limit 1, behavior: FAIL`, sin retry.
-- **Corrida manual:** inputs `start_date`, `end_date`, `max_facturas` (tope por fuente), `barrido` y `reintentar_errores`.
+- **Corrida manual:** inputs `start_date`, `end_date`, `max_facturas` (tope de CFDI **por fuente**: con 3, hasta 9 en total; cuenta también los reintentos de timbrado), `barrido` y `reintentar_errores`.
 - **Reporte:** cada corrida deja en sus salidas `reporte_tiktok.csv`, `reporte_coppel.csv` y `reporte_muestras.csv`, con una fila por orden revisada: decisión, factura, fecha de venta y de factura, total, lo pagado y el motivo.
 - **Histórico (corrida única, Finanzas 15-dic):**
   1. Correr a mano con `solo_lista` = sí y `start_date` = `2026-04-01`. Hace todas las validaciones, pero no confirma SO ni factura. Lo anterior a la ventana normal queda en `LISTA_PREVIA` y en los CSV.
   2. Mandar los CSV a Finanzas. Lo que Finanzas rechace se pasa a mano a otro estado.
   3. Con el OK, correr a mano con `aprobar_lista` = sí. Las `LISTA_PREVIA` vuelven a `PENDING` y se facturan con fecha del día, con las mismas validaciones.
 
-  El flujo diario no toca las `LISTA_PREVIA`. Las SO de Odoo 15 (1 a 16 de abril) no existen en Odoo 18 y quedan en `NO_SO_IN_ODOO`.
+  **Nada anterior a la ventana normal se factura sin aprobación.** La marca va en `raw_json.aprobada` y sobrevive a las corridas: `VENTANA` si la orden se sembró a tiempo, `FINANZAS` si pasó por `aprobar_lista`. Si la corrida diaria encuentra una venta histórica sin marca, la valida y la deja en `LISTA_PREVIA`. `aprobar_lista` aprueba todo lo que esté en ese estado: revisar antes que la lista sea la que Finanzas autorizó.
+
+  El flujo diario no factura las `LISTA_PREVIA`. Las SO de Odoo 15 (1 a 16 de abril) no existen en Odoo 18 y quedan en `NO_SO_IN_ODOO`.
 - **Secrets:**
   - Todos existen: `GIT_USER`, `GIT_TOKEN_WB`, `odoo_user_dataV18`, `odoo_password_dataV18`, `DB_PASSWORD_KESTRA`, `SLACK_WEBHOOK`, `API_KEY_MIRAKL` y los `TIKTOK_<TIENDA>_{APP_KEY,APP_SECRET,SHOP_CIPHER}` de las guías (KH, CDH, NEOND, NEON, VOLTIO).
   - Faltan los de Somos Reyes y Rumbo Maletas (~1 de cada 3 órdenes). No detienen nada: sin ellos esas tiendas usan la regla de la lectura posterior al plazo. No están puestos en el YAML porque un secret inexistente haría fallar el flujo completo.
@@ -84,8 +91,9 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 
 Al fusionar el PR, el 1a1 deja de facturar estos equipos y el flujo nuevo llega a Kestra **apagado**. Todo esto va el mismo día:
 
+0. **Antes:** una ronda en la base de pruebas (`MKP_ENTORNO=staging`) con el código de este PR. Las tres rondas con Finanzas son anteriores a los cambios de timbrado, varias SO y aprobación.
 1. **Fusionar** entre las 11:00 y las 13:00, con el 1a1 sin correr (04:30 y 19:30). Esperar ≤ 15 min a que Kestra tome el flujo.
-2. **Corrida controlada:** ejecutar a mano con `max_facturas` = `3` (hasta 3 por fuente). La primera corrida descarta antes, en bloque, ~13,300 órdenes de noviembre y diciembre que ya facturó el 1a1.
+2. **Corrida controlada:** ejecutar a mano con `max_facturas` = `3` (hasta 3 CFDI por fuente, 9 en total). La primera corrida descarta antes, en bloque, ~13,300 órdenes de noviembre y diciembre que ya facturó el 1a1.
 3. **Revisar** en Odoo: total igual a lo pagado, impuesto 39 (IVA en la 209.01.001), CxC, UUID y los CSV de la ejecución.
 4. **Corrida completa:** a mano, sin tope (~250 facturas al 24-dic, ~40 min). Terminar antes de las 15:00 (Amazon y ML Oficiales).
 5. **Encender:** PR que quita los dos `disabled: true` del YAML. Fusionarlo el mismo día.
@@ -94,8 +102,7 @@ Al fusionar el PR, el 1a1 deja de facturar estos equipos y el flujo nuevo llega 
 
 ## Pendiente (fuera de este script)
 
-- **Factura cancelada después de timbrada:** la orden queda cerrada en `ODOO_INVOICED` y no se reemite sola. Para reemitir, regresar la fila a `PENDING`.
-- **SO de `Team_Muestras` con precio:** no la toma este proceso ni el 1a1. No hay ninguna desde noviembre.
+- **SO de `Team_Muestras` con precio:** no la toma este proceso ni el 1a1. Sale en el aviso `SO_SIN_VENTA`. No hay ninguna desde noviembre.
 
 - **Cobros** de TikTok (diario TTK, 102.03.010, con el cupón a 403.01.004 + 208.01.001) y de Coppel (diario CPL, 102.03.009, reporte de pagos de Finanzas).
 - **Cierre del $0.01** de las muestras.

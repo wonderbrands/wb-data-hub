@@ -72,6 +72,7 @@ class Odoo:
         self.so[name] = {'id': self.sig, 'name': name, 'state': state, 'team_id': [5, equipo],
                          'invoice_status': 'to invoice', 'invoice_ids': [], 'order_line': ids,
                          'date_order': '2026-12-20 10:00:00', 'effective_date': salida or False,
+                         'channel_order_reference': False,
                          'amount_total': round(sum(precios) * qty, 2)}
 
     def factura(self, so, total, uuid='UUID-1A1', state='posted', cxc='105.01.011', pago='not_paid', impuesto=38):
@@ -80,9 +81,13 @@ class Odoo:
             'id': self.sig, 'name': f'INV/{self.sig}' if state == 'posted' else False, 'state': state,
             'ref': f'AUTOINV:{so}', 'invoice_origin': so, 'move_type': 'out_invoice', 'amount_total': total,
             'amount_untaxed': total, 'amount_tax': 0, 'payment_state': pago, 'invoice_date': '2026-12-21',
+            'write_date': '2026-12-21 10:00:00',
             'l10n_mx_edi_cfdi_uuid': uuid, 'cxc': cxc, 'impuestos': [impuesto], 'vals': {}}
         self.so[so]['invoice_ids'].append(self.sig)
         return self.sig
+
+    def cancelar(self, inv_id, cuando='2026-12-22 10:00:00'):
+        self.moves[inv_id].update(state='cancel', write_date=cuando)
 
     def vivas(self):
         return [m for m in self.moves.values() if m['state'] != 'cancel']
@@ -149,8 +154,8 @@ class Odoo:
                 'invoice_origin': v['invoice_origin'], 'move_type': 'out_invoice', 'amount_total': total,
                 'amount_untaxed': round(total / 1.16, 2), 'amount_tax': round(total - total / 1.16, 2),
                 'invoice_date': v.get('invoice_date') or HOY.strftime('%Y-%m-%d'),
-                'l10n_mx_edi_cfdi_uuid': False, 'cxc': '105.01.001', 'vals': v,
-                'impuestos': [c[2]['tax_ids'][0][2][0] for c in v['invoice_line_ids']]}
+                'l10n_mx_edi_cfdi_uuid': False, 'cxc': '105.01.001', 'vals': v, 'write_date': '2026-12-21 10:00:00',
+                'impuestos': [c[2]['tax_ids'][0][2][0] for c in v['invoice_line_ids'] if c[2]['tax_ids']]}
             next(s for s in self.so.values() if s['name'] == v['invoice_origin'])['invoice_ids'].append(self.sig)
             return self.sig
         if method in ('search_read', 'read'):
@@ -171,8 +176,9 @@ class Odoo:
 
     def _account_move_line(self, method, args):
         dom = {t[0]: t[2] for t in args[0]}
-        if method == 'search_count':
-            return int(self.moves[dom['move_id']]['impuestos'][0] in dom['tax_ids'])
+        if 'tax_ids' in dom:
+            return [{'id': i * 10, 'move_id': [i, '']} for i in dom['move_id']
+                    if set(self.moves[i]['impuestos']) & set(dom['tax_ids'])]
         if 'account_type' in dom:
             ids = dom['move_id'] if isinstance(dom['move_id'], list) else [dom['move_id']]
             return [{'id': i * 10, 'move_id': [i, ''], 'account_id': [
@@ -195,7 +201,7 @@ SEND = 'account.move.send.wizard.action_send_and_print'
 # TABLA DE CONTROL EN SQLITE (SQL real del script, traducido)
 # =============================================================================
 def traducir(sql):
-    sql = sql.replace('finance.', '').replace('%s', '?').replace('CAST(? AS JSON)', 'json(?)')
+    sql = sql.replace('finance.', '').replace('somos_reyes.', '').replace('%s', '?').replace('CAST(? AS JSON)', 'json(?)')
     sql = sql.replace('JSON_OBJECT()', "'{}'").replace('NOW() - INTERVAL ? HOUR', 'HACE(?)')
     if 'ON DUPLICATE KEY UPDATE' in sql:
         sql = sql.replace('ON DUPLICATE KEY UPDATE', 'ON CONFLICT(marketplace, mkp_order_id) DO UPDATE SET')
@@ -237,6 +243,17 @@ class Base:
         self.con.execute("""CREATE TABLE mkp_billing_prod (id INTEGER PRIMARY KEY, marketplace, mkp_order_id,
             odoo_so_name, total_amount, raw_json, status, error_log, cfdi_uuid, processed_at,
             retry_count_loader INTEGER DEFAULT 0, UNIQUE(marketplace, mkp_order_id))""")
+        self.con.execute("""CREATE TABLE odoo_new_sale_order_live (name, state, invoice_status, team_name,
+            channel_order_reference, amount_total, date_order)""")
+
+    def replicar(self, odoo):
+        self.con.execute('DELETE FROM odoo_new_sale_order_live')
+        for so in odoo.so.values():
+            viva = any(m['state'] != 'cancel' and m['invoice_origin'] == so['name'] for m in odoo.moves.values())
+            estado = 'invoiced' if viva else 'no' if so['state'] == 'cancel' else 'to invoice'
+            self.con.execute('INSERT INTO odoo_new_sale_order_live VALUES (?,?,?,?,?,?,?)', (
+                so['name'], so['state'], estado, so['team_id'][1], so['channel_order_reference'] or None,
+                so['amount_total'], so['date_order']))
 
     def cursor(self, dictionary=False):
         return Cursor(self.con, dictionary)
@@ -296,9 +313,7 @@ class Caso(unittest.TestCase):
         m.INICIO_VENTANA_NORMAL = m.inicio_de_mes(m.inicio_de_mes() - timedelta(days=1))
         m.FUENTE = dict(m.FUENTE, leer=lambda cur, d, h, ids=None: {
             k: v for k, v in self.ordenes.items() if ids is None or k in ids}, frescura=None)
-        m.buscar_so_replica = lambda cur, ordenes: {
-            k: [{'name': s, 'state': self.odoo.so[s]['state'], 'invoice_status': 'to invoice', 'team_name': ''}
-                for s in o['so_mkp'] if s in self.odoo.so] for k, o in ordenes.items()}
+        self.db.replicar(self.odoo)
         m.OdooModelProxy = lambda timeout=300: self.odoo
         m.get_db_connection = lambda: self.db
         m.validar_entorno = lambda: None
@@ -314,6 +329,17 @@ class Caso(unittest.TestCase):
         m.main()
         self.motor = m
         return m
+
+    def csv(self):
+        import csv
+        import tempfile
+        ruta = os.path.join(tempfile.mkdtemp(), 'r.csv')
+        self.correr(MKP_REPORTE_CSV=ruta)
+        with open(ruta, encoding='utf-8-sig') as fh:
+            return {(f['so'], f['decision']) for f in csv.DictReader(fh)}
+
+    def con_cfdi(self):
+        return [m for m in self.odoo.vivas() if m['l10n_mx_edi_cfdi_uuid']]
 
     def estado(self, oid='1'):
         return self.db.fila(oid)['status']
@@ -454,8 +480,10 @@ class Cierre(Caso):
         self.assertEqual(self.factura_del(datetime(2027, 1, 3, 13, 30)), '2026-12-31')
         self.assertIsNone(self.factura_del(datetime(2027, 1, 3, 23, 50)))      # fuera de las 72 h
         self.assertEqual(self.factura_del(datetime(2027, 1, 4, 7, 30)), '2027-01-04')
-        # Una venta de noviembre ya no cabe en su mes: fecha del dia.
-        self.assertEqual(self.factura_del(datetime(2027, 1, 2, 7, 30), '2026-11-20 10:00:00'), '2027-01-02')
+        # Una venta de noviembre que nunca se sembro espera el OK de Finanzas (la
+        # que si se sembro sale con fecha del dia: test_4_una_venta_sembrada_a_tiempo).
+        self.assertIsNone(self.factura_del(datetime(2027, 1, 2, 7, 30), '2026-11-20 10:00:00'))
+        self.assertEqual(self.estado(), 'LISTA_PREVIA')
         # La venta del mes en curso no se mueve.
         self.assertEqual(self.factura_del(datetime(2027, 1, 3, 7, 30), '2027-01-02 10:00:00', '2027-01-02'),
                          '2027-01-03')
@@ -499,9 +527,9 @@ class Duplicados(Caso):
         self.assertEqual(self.estado(), 'ODOO_INVOICED')
         self.assertNotEqual(self.unica()['id'], ajeno)
 
-    def test_publicada_sin_cfdi_por_el_total_correcto_solo_se_timbra(self):
+    def test_publicada_sin_cfdi_por_este_proceso_solo_se_timbra(self):
         self.odoo.orden('SO1', [100])
-        i = self.odoo.factura('SO1', 100, uuid=False)
+        i = self.odoo.factura('SO1', 100, uuid=False, impuesto=39)
         self.venta('1', 100, 'SO1')
         self.correr()
         self.assertEqual((self.estado(), self.unica()['id']), ('ODOO_INVOICED', i))
@@ -546,7 +574,7 @@ class Fallos(Caso):
         self.setUp()
         self.odoo.fallar(SEND, RECHAZO)
         self.correr()
-        self.odoo.moves[self.unica()['id']]['state'] = 'cancel'
+        self.odoo.cancelar(self.unica()['id'])
         self.correr()
         self.assertEqual(self.estado(), 'PENDING')
         self.correr()
@@ -710,9 +738,342 @@ class Muestras(Caso):
         self.correr()
         self.assertEqual(self.estado('SO1'), 'FACTURA_SIN_TIMBRE')
         self.unica()
-        self.odoo.moves[i]['state'] = 'cancel'
+        self.odoo.cancelar(i)
         self.correr()
         self.assertEqual((self.estado('SO1'), self.unica()['amount_total']), ('ODOO_INVOICED', 0.01))
+
+
+class RevisionDelPR(Caso):
+    """Hallazgos de la revision del PR 106, tal como se reprodujeron."""
+
+    # 1. El reintento de timbrado vuelve a validar.
+    def sin_timbrar(self, **k):
+        self.odoo.orden('SO1', [100], **k)
+        self.venta('1', 100, 'SO1')
+        self.odoo.fallar(SEND, RECHAZO)
+        self.correr()
+        self.assertEqual(self.estado(), 'TIMBRADO_PENDIENTE')
+        return self.odoo.vivas()[0]['id']
+
+    def test_1a_otra_factura_viva_no_se_timbra_la_nuestra(self):
+        nuestra = self.sin_timbrar()
+        self.odoo.factura('SO1', 100, uuid='UUID-NOMINATIVA')
+        self.correr()
+        self.assertEqual([f['l10n_mx_edi_cfdi_uuid'] for f in self.con_cfdi()], ['UUID-NOMINATIVA'])
+        self.assertIn('NO_TIMBRAR', self.db.fila('1')['error_log'])
+        self.odoo.cancelar(nuestra)
+        self.correr()
+        self.correr()
+        self.assertEqual((self.estado(), len(self.odoo.vivas())), ('ALREADY_ODOO_INVOICED', 1))
+
+    def test_1b_cancelada_o_reembolsada_despues_de_publicar_no_se_timbra(self):
+        for cambio in ({'cobrada': False, 'estado_mkp': 'CANCELLED'}, {'reembolso_decidido': True}):
+            self.setUp()
+            inv = self.sin_timbrar(salida=None)
+            self.ordenes['1'].update(cambio)
+            self.correr()
+            self.assertEqual((self.estado(), self.con_cfdi()), ('TIMBRADO_PENDIENTE', []))
+            self.odoo.cancelar(inv)
+            self.correr()
+            self.correr()
+            self.assertIn(self.estado(), ('NO_VENTA', 'REEMBOLSADA_SIN_FACTURA'))
+            self.assertEqual(self.odoo.vivas(), [])
+
+    def test_1b_cancelada_en_vivo_no_se_timbra_y_con_salida_reembolsada_si(self):
+        self.sin_timbrar(salida=None)
+        self.correr(vivo={'estado': 'CANCELLED', 'cancelada': True, 'reembolso': False, 'enviada': False,
+                          'fuente': 'API'})
+        self.assertEqual(self.con_cfdi(), [])
+        self.setUp()
+        self.sin_timbrar()
+        self.ordenes['1']['reembolso_decidido'] = True
+        self.correr()
+        self.assertEqual((self.estado(), len(self.con_cfdi())), ('ODOO_INVOICED', 1))
+
+    def test_1_si_no_se_puede_revisar_no_se_timbra(self):
+        self.sin_timbrar()
+        real, estado = self.odoo.execute_kw, {'caido': True}
+
+        def sin_so(model, method, args, kwargs=None, **k):
+            if model == 'sale.order' and estado['caido'] and 'id' in (kwargs or {}).get('fields', []):
+                raise OSError('sin red')
+            return real(model, method, args, kwargs)
+        self.odoo.execute_kw = sin_so
+        self.correr()
+        self.assertEqual((self.estado(), self.con_cfdi()), ('TIMBRADO_PENDIENTE', []))
+        estado['caido'] = False
+        self.correr()
+        self.assertEqual(self.estado(), 'ODOO_INVOICED')
+
+    # 2. Se revisan todas las SO de la orden.
+    def test_2_so_cancelada_con_cfdi_y_so_vigente(self):
+        self.odoo.orden('SO1', [100], state='cancel')
+        self.odoo.factura('SO1', 100)
+        self.odoo.orden('SO2', [100])
+        self.venta('1', 100, 'SO1', so_mkp=['SO1', 'SO2'])
+        self.correr()
+        self.unica()
+        self.assertEqual(self.estado(), 'ALREADY_ODOO_INVOICED')
+
+    def test_2_la_replica_no_trae_la_otra_so_pero_odoo_si(self):
+        for estado, esperado in (('cancel', 'ALREADY_ODOO_INVOICED'), ('sale', 'SO_MULTIPLE')):
+            self.setUp()
+            self.odoo.orden('SO1', [100], state=estado)
+            if estado == 'cancel':
+                self.odoo.factura('SO1', 100)
+            self.odoo.orden('SO2', [100])
+            self.venta('1', 100, 'SO2')
+            replicar = self.db.replicar
+
+            def atrasada(odoo):
+                replicar(odoo)
+                self.db.con.execute("DELETE FROM odoo_new_sale_order_live WHERE name = 'SO1'")
+            self.db.replicar = atrasada
+            for so in self.odoo.so.values():
+                so['channel_order_reference'] = '1'
+            self.correr()
+            self.assertEqual(self.estado(), esperado)
+            self.assertEqual([f for f in self.odoo.vivas() if f['invoice_origin'] == 'SO2'], [])
+
+    # 3. El tope limita los CFDI, y el 1a1 solo se reporta.
+    def test_3_tope_con_facturas_sin_cfdi(self):
+        for i in range(1, 12):
+            self.odoo.orden(f'SO{i}', [100])
+            self.venta(str(i), 100, f'SO{i}')
+            if i <= 6:
+                self.odoo.factura(f'SO{i}', 100, uuid=False, impuesto=39 if i <= 2 else 38)
+        self.correr(MKP_MAX_FACTURAS='3')
+        self.assertEqual(len(self.con_cfdi()), 3)
+        self.assertEqual({self.estado(str(i)) for i in range(3, 7)}, {'FACTURA_SIN_TIMBRE'})
+
+    def test_3_tope_cuenta_los_reintentos_y_el_freno_tambien(self):
+        for i in range(1, 5):
+            self.odoo.orden(f'SO{i}', [100])
+            self.venta(str(i), 100, f'SO{i}')
+        self.odoo.fallar(SEND, *[RECHAZO] * 4)
+        self.correr()
+        self.correr(MKP_MAX_FACTURAS='3')
+        self.assertEqual(len(self.con_cfdi()), 3)
+        self.setUp()
+        for i in range(1, 9):
+            self.odoo.orden(f'SO{i}', [100])
+            self.odoo.factura(f'SO{i}', 100, uuid=False, impuesto=39)
+            self.venta(str(i), 100, f'SO{i}')
+        self.odoo.fallar(SEND, *[RECHAZO] * 50)
+        self.correr()
+        self.assertEqual(len(self.odoo.fallos[SEND]), 45)
+        self.assertTrue(any('CORRIDA DETENIDA' in a for a in self.avisos))
+
+    # 4. El historico no se factura sin aprobacion.
+    def historico(self, n=3):
+        for i in range(1, n + 1):
+            self.odoo.orden(f'SO{i}', [100])
+            self.venta(str(i), 100, f'SO{i}', fecha='2026-07-10 10:00:00')
+
+    def test_4_solo_lista_con_tope_y_luego_la_diaria(self):
+        self.historico()
+        self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01', MKP_MAX_FACTURAS='1')
+        self.correr()
+        self.assertEqual(self.odoo.moves, {})
+        self.assertEqual({self.estado(str(i)) for i in (1, 2, 3)}, {'LISTA_PREVIA'})
+        self.assertTrue(any('LISTA_PREVIA' in a for a in self.avisos))
+
+    def test_4_solo_lista_sin_loader_y_so_corregida_despues(self):
+        self.historico(1)
+        self.odoo.orden('SO2', [500])
+        self.venta('2', 100, 'SO2', fecha='2026-07-10 10:00:00')
+        self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01', MKP_RUN_LOADER='0')
+        self.correr()
+        self.odoo.lineas[self.odoo.so['SO2']['order_line'][0]]['price_unit'] = round(100 / 1.16, 6)
+        self.correr()
+        self.assertEqual((self.odoo.moves, self.estado('1'), self.estado('2')), ({}, 'LISTA_PREVIA', 'LISTA_PREVIA'))
+
+    def test_4_la_aprobacion_sobrevive_a_un_fallo(self):
+        self.historico(1)
+        self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01')
+        self.odoo.fallar('account.move.create', RECHAZO)
+        self.correr(MKP_APROBAR_LISTA='1')
+        self.assertEqual(self.estado(), 'ERROR')
+        self.correr()
+        self.assertEqual(self.estado(), 'ODOO_INVOICED')
+
+    def test_4_una_venta_sembrada_a_tiempo_no_necesita_aprobacion(self):
+        """Noviembre se siembra en su ventana, espera y califica en enero."""
+        self.odoo.orden('SO1', [500])
+        self.venta('1', 100, 'SO1', fecha='2026-11-28 10:00:00')
+        self.correr()
+        self.assertEqual(self.estado(), 'TOTAL_DIFF')
+        self.odoo.lineas[self.odoo.so['SO1']['order_line'][0]]['price_unit'] = round(100 / 1.16, 6)
+        self.correr(hoy=datetime(2027, 1, 8, 7, 30))
+        self.assertEqual((self.estado(), self.unica()['invoice_date']), ('ODOO_INVOICED', '2027-01-08'))
+
+    # 5. Revision que encuentra una publicada sin CFDI.
+    def test_5_solo_lista_no_deja_una_fila_rota(self):
+        self.odoo.orden('SO1', [100])
+        self.odoo.factura('SO1', 100, uuid=False, impuesto=39)
+        self.venta('1', 100, 'SO1')
+        self.correr(MKP_SOLO_LISTA='1')
+        self.assertEqual((self.estado(), self.con_cfdi()), ('PENDING', []))
+        self.correr()
+        self.assertEqual((self.estado(), len(self.con_cfdi())), ('ODOO_INVOICED', 1))
+
+    # 6. Lineas de varias piezas.
+    def test_6_centavo_en_linea_de_varias_piezas(self):
+        for precio, qty, pagado, cupon in ((100, 2, 184.99, 15.01), (100.01, 3, 300.00, 0), (33.33, 3, 100, 0)):
+            self.setUp()
+            self.odoo.orden('SO1', [precio], qty=qty)
+            self.venta('1', pagado, 'SO1', cupon=cupon)
+            self.correr()
+            lineas = [c[2] for c in self.unica()['vals']['invoice_line_ids']]
+            self.assertEqual((self.unica()['amount_total'], sum(l['quantity'] for l in lineas)), (pagado, qty))
+            self.assertTrue(all(l['sale_line_ids'] for l in lineas))
+
+    # 7 y 9. Lo que cierra el miner y las SO que ninguna fuente trae se avisan.
+    def test_7_y_9_avisos_en_slack_y_csv(self):
+        self.venta('1', 100, 'SOX')
+        self.odoo.orden('SO2', [100])
+        self.odoo.orden('SO3', [100])
+        self.venta('2', 100, 'SO2', so_mkp=['SO2', 'SO3'])
+        self.odoo.orden('SO4', [100])
+        self.venta('4', 100, 'SO4', sin_fuente=True)
+        self.odoo.orden('SO5', [100])                          # nadie la trae
+        self.odoo.orden('SO6', [100], equipo='Team_Mayoreo')   # es del 1a1
+        filas = self.csv()
+        self.assertLessEqual({('', 'NO_SO_IN_ODOO'), ('', 'SO_MULTIPLE'), ('SO4', 'FUERA_DE_FUENTE'),
+                              ('SO5', 'SO_SIN_VENTA')}, filas)
+        self.assertNotIn('SO6', {f[0] for f in filas})
+        for estado in ('NO_SO_IN_ODOO', 'SO_MULTIPLE', 'FUERA_DE_FUENTE', 'SO_SIN_VENTA'):
+            self.assertIn(estado, self.avisos[-1])
+
+    # 8. Factura cancelada en Odoo.
+    def test_8_cancelada_por_finanzas_se_vuelve_a_emitir(self):
+        self.odoo.orden('SO1', [110])
+        i = self.odoo.factura('SO1', 110)
+        self.venta('1', 100, 'SO1', cupon=10)
+        self.correr()
+        self.assertIn('TOTAL_DISTINTO', self.db.fila('1')['error_log'])
+        self.odoo.cancelar(i, cuando='2026-12-24 10:00:00')     # hace 3.5 h: puede venir la nominativa
+        self.correr()
+        self.assertEqual((self.estado(), self.odoo.vivas()), ('ALREADY_ODOO_INVOICED', []))
+        self.odoo.cancelar(i, cuando='2026-12-22 10:00:00')
+        self.correr()
+        self.assertEqual((self.estado(), self.unica()['amount_total']), ('ODOO_INVOICED', 100))
+
+    def test_8_cancelada_de_una_venta_reembolsada_no_se_reemite(self):
+        self.odoo.orden('SO1', [100])
+        i = self.odoo.factura('SO1', 100)
+        self.venta('1', 100, 'SO1')
+        self.correr()
+        self.odoo.cancelar(i)
+        self.ordenes['1']['reembolso_decidido'] = True
+        self.correr()
+        self.correr()
+        self.assertEqual((self.estado(), self.odoo.vivas()), ('REEMBOLSADA_SIN_FACTURA', []))
+
+    def test_8_con_otra_factura_o_con_nc_no_se_reabre(self):
+        self.odoo.orden('SO1', [100])
+        i = self.odoo.factura('SO1', 100)
+        self.venta('1', 100, 'SO1')
+        self.correr()
+        self.odoo.cancelar(i)
+        self.odoo.factura('SO1', 100, uuid='UUID-NOMINATIVA')
+        self.odoo.moves[max(self.odoo.moves)]['payment_state'] = 'reversed'
+        replicar = self.db.replicar
+
+        def por_facturar(odoo):
+            replicar(odoo)
+            self.db.con.execute("UPDATE odoo_new_sale_order_live SET invoice_status = 'to invoice'")
+        self.db.replicar = por_facturar
+        self.correr()
+        self.assertEqual((self.estado(), len(self.odoo.vivas())), ('ALREADY_ODOO_INVOICED', 1))
+
+    # 10. Menores.
+    def test_10_linea_sin_iva_no_se_factura(self):
+        self.odoo.orden('SO1', [100])
+        self.venta('1', 100, 'SO1')
+        self.odoo.lineas[self.odoo.so['SO1']['order_line'][0]].update(price_unit=100.0, tax_id=[])
+        self.correr()
+        self.assertEqual((self.estado(), self.odoo.moves), ('TOTAL_DIFF', {}))
+        self.assertIn('SIN_IVA', self.db.fila('1')['error_log'])
+
+
+class Fuentes(unittest.TestCase):
+    """mkp_sources con filas simuladas."""
+
+    class Cur:
+        def __init__(self, tablas):
+            self.t = tablas
+
+        def execute(self, sql, params=()):
+            self.sql = sql
+
+        def fetchone(self):
+            return {'s': 3600}
+
+        def fetchall(self):
+            clave = 'por_tienda' if 'GROUP BY seller_name' in self.sql else next(
+                (k for k in self.t if f'somos_reyes.{k}' in self.sql), None)
+            return self.t.get(clave, [])
+
+    def setUp(self):
+        cargar('TIKTOK')
+        self.f = sys.modules['mkp_sources']
+
+    def tiktok(self, fila=None, orden=None, devueltas=(), tiendas=None):
+        fila = dict({'order_id': '7', 'create_time': datetime(2026, 12, 20, 13), 'order_status': 'AWAITING_SHIPMENT',
+                     'return_type': None, 'return_status': None, 'refund_subtotal': 0, 'platform_discount': 0,
+                     'revenue_amount_transaction': None, 'sale_price': 100, 'seller_name': 'Somos Reyes',
+                     'so': 'SO1', 'statement_id': None}, **(fila or {}))
+        api = [] if orden is None else [dict({
+            'id': '7', 'status': 'AWAITING_SHIPMENT', 'cancel_time': None, 'create_time': datetime(2026, 12, 20, 16),
+            'seller_name': 'Somos Reyes', 'shipping_fee': 0, 'is_sample_order': 0}, **orden)]
+        return self.f.leer_tiktok(self.Cur({
+            'tiktok_financial_transactions_master': [fila], 'tiktok_orders': api, 'tiktok_returns': list(devueltas),
+            'por_tienda': tiendas or [{'seller_name': 'Somos Reyes', 's': 3600}]}), 'a', 'b')['7']
+
+    def test_lectura_por_tienda(self):
+        al_dia = [{'seller_name': 'Neon', 's': 3600}, {'seller_name': 'Somos Reyes', 's': 3600}]
+        atrasada = [{'seller_name': 'Neon', 's': 3600}, {'seller_name': 'Somos Reyes', 's': 3 * 86400}]
+        horas = lambda o: (self.f._ahora_cdmx() - o['lectura_estado']).total_seconds() / 3600
+        self.assertAlmostEqual(horas(self.tiktok(orden={}, tiendas=al_dia)), 1, delta=.1)
+        self.assertAlmostEqual(horas(self.tiktok(orden={}, tiendas=atrasada)), 72, delta=.1)
+        self.assertIsNone(self.tiktok(orden={}, tiendas=al_dia[:1])['lectura_estado'])
+
+    def test_sin_fila_en_tiktok_orders_no_se_factura(self):
+        self.assertTrue(self.tiktok()['sin_fuente'])
+        self.assertFalse(self.tiktok(orden={})['sin_fuente'])
+
+    def test_devolucion_parcial_solo_en_returns_no_baja_lo_pagado(self):
+        o = self.tiktok({'revenue_amount_transaction': 60}, {}, [{
+            'order_id': '7', 'return_status': 'RETURN_OR_REFUND_REQUEST_COMPLETE', 'refund_subtotal': 40}])
+        self.assertEqual((o['producto'], o['reembolso_decidido']), (100, False))
+
+    def test_coppel_cancelada_con_fecha_de_cobro(self):
+        def cobrada(estado):
+            base = {'order_id': '9-A', 'order_line_id': '9-A-1', 'order_line_state': estado, 'total_price': 500,
+                    'debited_date': datetime(2026, 12, 20), 'shipped_date': None,
+                    'created_date': datetime(2026, 12, 20)}
+            r = self.f.leer_coppel(self.Cur({
+                'coppel_financial_transactions_master': [dict(base, refund_state=None, refund_amount=0,
+                                                              refund_quantity=0, quantity=1, so='SO1')],
+                'coppel_order_line': [base]}), 'a', 'b')
+            return r['9-A']['cobrada']
+        self.assertEqual([cobrada(e) for e in ('CANCELED', 'REFUSED', 'SHIPPING')], [False, False, True])
+
+    def test_cupon_del_100_no_es_muestra(self):
+        con = sqlite3.connect(':memory:')
+        con.row_factory = sqlite3.Row
+        self.addCleanup(con.close)
+        con.execute('CREATE TABLE tiktok_orders (id, sub_total, platform_discount, is_sample_order)')
+        con.executemany('INSERT INTO tiktok_orders VALUES (?,?,?,?)', [
+            ('1', 0, 500, 0), ('2', 0, 0, 1), ('3', 90, 0, 0), ('4', 0, 500, 1)])
+        con.execute("""CREATE TABLE odoo_new_sale_order_live (name, state, team_name, channel, amount_total,
+            effective_date, date_order, channel_order_reference, invoice_status)""")
+        for i in ('1', '2', '3', '4', None):
+            con.execute('INSERT INTO odoo_new_sale_order_live VALUES (?,?,?,?,0,?,?,?,?)', (
+                f'SO{i}', 'sale', 'Team_TikTok', 'TikTok Shop', '2026-12-21', '2026-12-20 10:00:00', i, 'to invoice'))
+        self.assertEqual(sorted(self.f.leer_muestras(Cursor(con, True), '2026-12-01', '2026-12-31')),
+                         ['SO2', 'SO4', 'SONone'])
 
 
 class Uno_a_uno(unittest.TestCase):

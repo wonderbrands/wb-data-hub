@@ -34,7 +34,7 @@ inputs:
   - id: max_facturas
     type: STRING
     required: false
-    displayName: "Tope de facturas por marketplace (vacío = sin tope)"
+    displayName: "Tope de CFDI POR FUENTE: TikTok, Coppel y muestras (3 = hasta 9 en total; vacío = sin tope)"
   - id: barrido
     type: BOOL
     defaults: false
@@ -49,7 +49,7 @@ inputs:
   - id: aprobar_lista
     type: BOOL
     defaults: false
-    displayName: "Aprobar lista: factura lo que quedó en LISTA_PREVIA (solo con OK de Finanzas)"
+    displayName: "Aprobar lista: factura TODO lo que está en LISTA_PREVIA (solo con OK de Finanzas)"
   - id: reintentar_errores
     type: BOOL
     defaults: false

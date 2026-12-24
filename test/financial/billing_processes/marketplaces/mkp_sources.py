@@ -72,6 +72,15 @@ def lectura_tabla(cur, tabla):
     return _ahora_cdmx() - timedelta(seconds=int(segundos))
 
 
+def lectura_por_tienda(cur):
+    """{tienda: ultima carga} de tiktok_orders. Cada tienda se carga con su propio
+    token: una puede quedarse atras aunque la tabla se vea al dia."""
+    cur.execute("SELECT seller_name, TIMESTAMPDIFF(SECOND, MAX(updated_at), NOW()) AS s "
+                "FROM somos_reyes.tiktok_orders GROUP BY seller_name")
+    return {f['seller_name']: _ahora_cdmx() - timedelta(seconds=int(f['s']))
+            for f in cur.fetchall() if f['s'] is not None}
+
+
 def _en_lotes(cur, sql, ids):
     filas, ids = [], list(ids)
     for i in range(0, len(ids), 1000):
@@ -132,17 +141,22 @@ def leer_tiktok(cur, desde, hasta, order_ids=None):
     lecturas = [lectura_tabla(cur, 'tiktok_orders'), lectura_tabla(cur, 'tiktok_returns')]
     lectura = min(l for l in lecturas if l) if any(lecturas) else None
 
+    por_tienda = lectura_por_tienda(cur)
+
     ordenes = {}
     for oid in ids:
         filas, o = por_orden.get(oid), api.get(oid) or {}
+        tienda = o.get('seller_name') or (filas[0]['seller_name'] if filas else None)
+        # Sin carga conocida de la tienda no hay lectura: la orden espera.
+        leida = min(lectura, por_tienda[tienda]) if lectura and tienda in por_tienda else None
         estado = o.get('status') or (filas[0]['order_status'] if filas else None)
         if not filas:
             if o:
                 fecha = o['create_time'] - timedelta(hours=6) if isinstance(o['create_time'], datetime) else None
                 ordenes[oid] = _sin_fuente(oid, fecha, estado, estado not in TIKTOK_NO_COBRADA,
-                                           estado in TIKTOK_ENVIADA, o.get('seller_name'), lectura)
+                                           estado in TIKTOK_ENVIADA, o.get('seller_name'), leida)
             continue
-        con_dev = any(f['return_type'] for f in filas)
+        con_dev = oid in devs or any(f['return_type'] for f in filas)
         cupon = _suma(filas, 'platform_discount')
         revenue = _num(filas[0]['revenue_amount_transaction'])
         if len(filas) == 1 and not con_dev and revenue:
@@ -163,7 +177,8 @@ def leer_tiktok(cur, desde, hasta, order_ids=None):
             'reembolso_decidido': producto > 0 and reembolso >= producto - 1.0,
             'producto': producto, 'envio': envio, 'cupon': cupon,
             'referencia': round(producto + envio, 2),
-            'lectura_estado': lectura, 'sin_fuente': False, 'precio_simbolico': False,
+            # Sin fila en tiktok_orders no se conoce el envio que pago el cliente.
+            'lectura_estado': leida, 'sin_fuente': not o, 'precio_simbolico': False,
             'seller_name': filas[0]['seller_name'],
             'so_mkp': sorted({f['so'] for f in filas if f['so']}),
             'detalle': {
@@ -185,11 +200,12 @@ def leer_tiktok(cur, desde, hasta, order_ids=None):
 # factura da exactamente eso (Coppel vende con IVA incluido). No se usa
 # total_tax. Todo es producto: sin envio ni cupones.
 # Estado: coppel_order_line (order_line_state, debited_date) + coppel_refunds.
-# Cobrada = debited_date con valor (CANCELED y WAITING_DEBIT_PAYMENT no).
+# Cobrada = debited_date con valor y linea no cancelada ni rechazada.
 # Reembolso decidido: todas las lineas cobradas con REFUNDED o
 # WAITING_REFUND_PAYMENT por el 100% (importe o piezas).
 # =============================================================================
 COPPEL_DECIDIDO = ('REFUNDED', 'WAITING_REFUND_PAYMENT')
+COPPEL_NO_COBRADA = ('CANCELED', 'REFUSED')
 COPPEL_ENVIADA = ('SHIPPED', 'RECEIVED', 'CLOSED')
 
 
@@ -220,7 +236,8 @@ def leer_coppel(cur, desde, hasta, order_ids=None):
             if lineas:
                 estados = {l['order_line_state'] for l in lineas}
                 ordenes[oid] = _sin_fuente(oid, lineas[0]['created_date'], '/'.join(sorted(estados)),
-                                           any(l['debited_date'] for l in lineas),
+                                           any(l['debited_date'] and l['order_line_state'] not in COPPEL_NO_COBRADA
+                                               for l in lineas),
                                            bool(estados & set(COPPEL_ENVIADA)), None, lectura)
             continue
         lineas = []
@@ -230,7 +247,7 @@ def leer_coppel(cur, desde, hasta, order_ids=None):
             r = reemb.get(f['order_line_id'], [0.0, 0.0])
             lineas.append({
                 'estado': estado, 'refund_state': f['refund_state'],
-                'cobrada': bool(c.get('debited_date') or f['debited_date']),
+                'cobrada': bool(c.get('debited_date') or f['debited_date']) and estado not in COPPEL_NO_COBRADA,
                 'enviada': estado in COPPEL_ENVIADA or bool(c.get('shipped_date') or f['shipped_date']),
                 'total': _num(f['total_price']),
                 'decidida': (estado == 'REFUNDED' or f['refund_state'] in COPPEL_DECIDIDO or r[0] > 0)
@@ -291,11 +308,12 @@ def leer_muestras(cur, desde, hasta, order_ids=None):
     else:
         cur.execute(sql + "date_order >= %s AND date_order < %s", EQUIPOS_MUESTRAS + (desde, hasta))
         filas = cur.fetchall()
-    # Una venta que TikTok cobro con la SO en $0 no es muestra: le falta el
-    # precio a la SO. La reporta MKP=TIKTOK como TOTAL_DIFF; aqui no va a $0.01.
+    # Una venta de TikTok con la SO en $0 no es muestra, la haya pagado el cliente o
+    # un cupon del 100%. La reporta MKP=TIKTOK como TOTAL_DIFF; aqui no va a $0.01.
     refs = {str(s['channel_order_reference']) for s in filas if s['channel_order_reference']}
     cobradas = {str(o['id']) for o in _en_lotes(
-        cur, "SELECT id FROM somos_reyes.tiktok_orders WHERE sub_total > 0 AND id IN ({})", refs)}
+        cur, "SELECT id FROM somos_reyes.tiktok_orders WHERE (sub_total > 0 OR "
+             "(platform_discount > 0 AND COALESCE(is_sample_order, 0) = 0)) AND id IN ({})", refs)}
     filas = [s for s in filas if str(s['channel_order_reference']) not in cobradas]
     ahora = _ahora_cdmx()
     ordenes = {}
@@ -321,21 +339,24 @@ def leer_muestras(cur, desde, hasta, order_ids=None):
 # cxc / cxc_sin_canal: cuenta por cobrar (MUESTRAS: la de TikTok si la SO es de
 #   TikTok Shop; si no, la 105.01.001).
 # grace_days: dias desde la venta antes de facturar sin salida de almacen.
+# equipos_aviso: equipos cuyas SO por facturar se avisan si la fuente no las trae.
 # frescura: tabla y columna del control de integridad (None = sin control).
 FUENTES = {
     'TIKTOK': {
         'marketplace': 'TIKTOK', 'equipos': ('Team_TikTok',), 'cxc': '105.01.011',
         'leer': leer_tiktok, 'grace_days': 3, 'etiqueta': 'TikTok Shop',
+        'equipos_aviso': ('Team_TikTok',),
         'frescura': ('tiktok_financial_transactions_master', 'update_time'),
     },
     'COPPEL': {
         'marketplace': 'COPPEL', 'equipos': ('Team_Coppel',), 'cxc': '105.01.009',
         'leer': leer_coppel, 'grace_days': 3, 'etiqueta': 'Coppel',
+        'equipos_aviso': ('Team_Coppel',),
         'frescura': ('coppel_financial_transactions_master', 'updated_at'),
     },
     'MUESTRAS': {
         'marketplace': 'MUESTRAS', 'equipos': EQUIPOS_MUESTRAS, 'cxc': '105.01.011',
         'cxc_sin_canal': '105.01.001', 'leer': leer_muestras, 'grace_days': 0,
-        'etiqueta': 'Muestras $0.01', 'frescura': None,
+        'etiqueta': 'Muestras $0.01', 'equipos_aviso': ('Team_Muestras',), 'frescura': None,
     },
 }
