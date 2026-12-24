@@ -987,6 +987,13 @@ class RevisionDelPR(Caso):
         self.correr()
         self.assertEqual((self.estado(), len(self.odoo.vivas())), ('ALREADY_ODOO_INVOICED', 1))
 
+    def test_factura_sin_costo_se_avisa(self):
+        """Ronda en pruebas del 24-dic: kit con la lista de materiales en 0."""
+        self.odoo.orden('SO1', [100])
+        self.venta('1', 100, 'SO1')
+        self.correr()
+        self.assertIn('sin costo', self.avisos[-1])
+
     # 10. Menores.
     def test_10_linea_sin_iva_no_se_factura(self):
         self.odoo.orden('SO1', [100])

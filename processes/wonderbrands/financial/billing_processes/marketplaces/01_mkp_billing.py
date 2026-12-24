@@ -1036,7 +1036,8 @@ def reabrir_canceladas(odoo, db_conn):
     cur.execute(f"SELECT id, mkp_order_id, odoo_so_name FROM {TBL_BILLING} WHERE marketplace = %s "
                 f"AND status IN ('ODOO_INVOICED', 'ALREADY_ODOO_INVOICED') AND odoo_so_name IS NOT NULL",
                 (MARKETPLACE,))
-    cerradas, reabiertas = {r['odoo_so_name']: r for r in cur.fetchall()}, 0
+    cerradas, reabiertas = {r['odoo_so_name']: r for r in cur.fetchall()
+                            if not ORDER_IDS or r['mkp_order_id'] in ORDER_IDS}, 0
     nombres, por_facturar = list(cerradas), []
     for i in range(0, len(nombres), 1000):
         ch = nombres[i:i + 1000]
@@ -1663,6 +1664,9 @@ def reportar(stats):
         alertas.append(f"{len(stats['lista'])} venta(s) historicas en LISTA_PREVIA: esperan el OK de Finanzas")
     if stats['so_sin_venta']:
         alertas.append(f"{stats['so_sin_venta']} SO por facturar que no estan en la fuente (SO_SIN_VENTA)")
+    if stats['conciliacion_205'].get('SIN_LINEAS'):
+        alertas.append(f"{stats['conciliacion_205']['SIN_LINEAS']} factura(s) sin costo (kit con la lista de "
+                       f"materiales en 0)")
     if stats['lectura_vieja']:
         alertas.append(f"sin lectura en {MAX_HORAS_FUENTE} h: {', '.join(sorted(stats['lectura_vieja']))}")
     if stats['total_distinto']:

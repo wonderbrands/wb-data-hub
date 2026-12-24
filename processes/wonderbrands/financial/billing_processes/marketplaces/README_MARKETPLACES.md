@@ -91,7 +91,7 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 
 Al fusionar el PR, el 1a1 deja de facturar estos equipos y el flujo nuevo llega a Kestra **apagado**. Todo esto va el mismo día:
 
-0. **Antes:** una ronda en la base de pruebas (`MKP_ENTORNO=staging`) con el código de este PR. Las tres rondas con Finanzas son anteriores a los cambios de timbrado, varias SO y aprobación.
+0. **Antes:** ronda en la base de pruebas con este código, hecha el 24-dic-2026 (20 facturas, INV/2026/305055 a 305074, sin timbrar). El timbrado con el impuesto 39 se estrena en la corrida controlada.
 1. **Fusionar** entre las 11:00 y las 13:00, con el 1a1 sin correr (04:30 y 19:30). Esperar ≤ 15 min a que Kestra tome el flujo.
 2. **Corrida controlada:** ejecutar a mano con `max_facturas` = `3` (hasta 3 CFDI por fuente, 9 en total). La primera corrida descarta antes, en bloque, ~13,300 órdenes de noviembre y diciembre que ya facturó el 1a1.
 3. **Revisar** en Odoo: total igual a lo pagado, impuesto 39 (IVA en la 209.01.001), CxC, UUID y los CSV de la ejecución.
