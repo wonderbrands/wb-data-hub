@@ -67,6 +67,7 @@ BLINDAJE ANTI DOBLE COBRO
 """
 
 import os
+import re
 import sys
 import json
 import time as tm
@@ -164,6 +165,16 @@ PROMO_MODO = os.getenv('AMZ_PROMO_MODO', 'asentar').strip().lower()
 # Clave de idempotencia del asiento de promocion: un asiento por settlement y
 # orden. Prefijo distinto de AUTOINV: a proposito, no es una factura.
 PROMO_PREFIX = 'AUTOPROMO:'
+
+# Cobros que Finanzas asigno a una factura concreta (payment_id -> factura).
+# SO10460028: Amazon facturo una parte (AB-1440, PROH4) y nosotros el resto a
+# publico general (INV/2026/305747, PROH1); no son duplicado. Cada envio paga
+# la suya y lo que excede su factura es la promocion de Amazon (correo de Jero,
+# 24-dic-2026, pedido 2): 2,358.07 + 440.93 y 3,874.52 + 724.48.
+COBROS_DIRIGIDOS = {
+    '28164775551:702-6172070-5807446': 'INV/2026/305747',
+    '28203760341:702-6172070-5807446': 'AB-1440',
+}
 
 # =============================================================================
 # NO_INVOICE NO ES UN ESTADO FINAL
@@ -1015,6 +1026,73 @@ def preparar_contexto(odoo):
     return ctx
 
 
+def asentar_promos_repartidas(odoo, db_conn, journal_id, ctx, stats):
+    """AUTOPROMO de las ordenes que Amazon libero en varios settlements.
+
+    clasificar_excedente() no la asienta al cobrar: con un solo settlement no
+    se sabe si el excedente es toda la promocion. Con TODOS los cobros de la
+    orden ya registrados si se sabe: liberado total - pagado por el cliente
+    tiene que ser la suma de los excedentes. Entonces cada cobro asienta el
+    suyo, con la misma ref y fecha que habria tenido. Sin esto la NC de esas
+    ordenes no salia nunca (702-8150856-4145016; correo de Jero, 24-dic)."""
+    cursor = db_conn.cursor(dictionary=True)
+    cursor.execute(f"""
+        SELECT p.id, p.mkp_order_id, p.payment_id, p.amount, p.date_released, p.status,
+               p.error_log, b.odoo_so_name,
+               JSON_UNQUOTE(JSON_EXTRACT(b.raw_json, '$.amazon.order_total_cliente')) AS cliente
+        FROM {TBL_PAYMENTS} p
+        JOIN {TBL_BILLING} b ON b.marketplace = p.marketplace AND b.mkp_order_id = p.mkp_order_id
+        WHERE p.marketplace = %s AND p.mkp_order_id IN (
+            SELECT mkp_order_id FROM (
+                SELECT DISTINCT mkp_order_id FROM {TBL_PAYMENTS}
+                WHERE marketplace = %s AND status = 'ODOO_PAID'
+                  AND error_log LIKE '%EXCEDENTE_SIN_CLASIFICAR%') x)
+    """, (MARKETPLACE, MARKETPLACE))
+    ordenes = {}
+    for r in cursor.fetchall():
+        r['settlement_id'] = parse_settlement_id(r['payment_id'])
+        nota = re.search(r'sin_aplicar ([\d.]+)', r['error_log'] or '')
+        r['excedente'] = float(nota.group(1)) if nota else 0.0
+        ordenes.setdefault(r['mkp_order_id'], []).append(r)
+    cursor.close()
+
+    for order_id, cobros in ordenes.items():
+        con_exc = [c for c in cobros if c['excedente'] > TOLERANCIA_REDONDEO]
+        if (not con_exc or cobros[0]['cliente'] in (None, 'null')
+                or any(c['status'] not in ('ODOO_PAID', 'ALREADY_PAID') for c in cobros)):
+            continue
+        ya = sum(float(x) for c in cobros for x in re.findall(
+            r'EXCEDENTE_PROMO_ASENTADO .*?promo ([\d.]+) asiento', c['error_log'] or ''))
+        promo = round(sum(a_float(c['amount']) for c in cobros) - a_float(cobros[0]['cliente']) - ya, 2)
+        exceso = round(sum(c['excedente'] for c in con_exc), 2)
+        if promo <= 0.005 or round(abs(promo - exceso), 2) > TOLERANCIA_REDONDEO:
+            continue
+        if not settlements_de_la_orden(db_conn, order_id) <= {str(c['settlement_id']) for c in cobros}:
+            continue
+        so_name = cobros[0]['odoo_so_name']
+        facturas = buscar_factura(odoo, so_name)
+        if not facturas or sum(a_float(f['amount_residual']) for f in facturas) > TOLERANCE:
+            continue
+        for c in con_exc:
+            try:
+                asiento = registrar_promo(odoo, journal_id, ctx['cuentas'], c, c['excedente'],
+                                          so_name, facturas)
+            except Exception as e:
+                log.error(f"{so_name}: no se asento la promocion de {c['payment_id']}: {e}")
+                break
+            nota = c['error_log']
+            aplicado = re.search(r'aplicado ([\d.]+)', nota).group(1)
+            resto = [n for n in nota.split(' | ')
+                     if not n.startswith(('EXCEDENTE_NO_APLICADO', 'EXCEDENTE_SIN_CLASIFICAR'))]
+            update_payment(db_conn, c['id'], 'ODOO_PAID', error_log=' | '.join(
+                [f"EXCEDENTE_PROMO_ASENTADO liberado {a_float(c['amount']):.2f} aplicado {aplicado} "
+                 f"promo {c['excedente']:.2f} asiento {asiento['name']}"] + resto))
+            log.info(f"{so_name}: promocion de orden repartida {c['excedente']:,.2f} -> "
+                     f"{asiento['name']}")
+            stats['promos'].append(f"{c['settlement_id']} | {order_id} | {so_name} | "
+                                   f"{c['excedente']:,.2f} | {asiento['name']}")
+
+
 def contar_pendientes(db_conn):
     cursor = db_conn.cursor()
     cursor.execute(f"SELECT COUNT(*) FROM {TBL_PAYMENTS} "
@@ -1087,7 +1165,16 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     # ('desglose_b2b'). Ese es el unico caso en que se permite repartir el
     # cobro; se distingue leyendo la tabla de facturacion, no adivinando.
     # =========================================================================
-    desglose = esperadas_por_desglose(record)
+    dirigido = COBROS_DIRIGIDOS.get(record['payment_id'])
+    if dirigido:
+        nombres = ', '.join(i['name'] for i in facturas)
+        facturas = [f for f in facturas if f['name'] == dirigido]
+        if not facturas:
+            update_payment(db_conn, record['id'], 'ERROR',
+                           error_log=f'El cobro va a {dirigido} y la SO tiene: {nombres}')
+            stats['multi_factura'].append(so_name)
+            return
+    desglose = [] if dirigido else esperadas_por_desglose(record)
     reparto_legitimo = len(desglose) > 1
 
     # La factura aparte de envio (AUTOINV:<SO>:ENVIO, de 01) complementa a la
@@ -1187,7 +1274,9 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     promo = 0.0
     asiento_promo = None
     if bruto > tol and PROMO_MODO != 'off':
-        clasif = clasificar_excedente(db_conn, record, facturas, bruto, tol)
+        clasif = ({'clase': 'PROMO_AMAZON', 'promo': bruto,
+                   'motivo': 'cobro asignado por Finanzas a ' + dirigido} if dirigido
+                  else clasificar_excedente(db_conn, record, facturas, bruto, tol))
         if clasif['clase'] == 'PROMO_AMAZON' and PROMO_MODO == 'asentar':
             try:
                 asiento_promo = registrar_promo(odoo, journal_id,
@@ -1401,6 +1490,12 @@ def run():
         except Exception as e:
             log.error(f"{record['mkp_order_id']}: error no controlado: {e}")
             update_payment(db_conn, record['id'], 'ERROR', error_log=str(e))
+
+    if PROMO_MODO == 'asentar':
+        try:
+            asentar_promos_repartidas(odoo, db_conn, journal_id, ctx, stats)
+        except Exception as e:
+            log.error(f"Promociones de ordenes repartidas: {e}")
 
     # Con BATCH_LIMIT una corrida puede no terminar la cola. En el lote del
     # 18-sep eso dejo cobros en PENDING sin ningun aviso y parecio un fallo
