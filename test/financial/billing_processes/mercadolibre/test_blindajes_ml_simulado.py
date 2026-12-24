@@ -155,9 +155,10 @@ class Odoo:
                                             **{k: x for k, x in v.items() if k != 'invoice_line_ids'}, state='draft',
                                             amount_total=total, amount_residual=total))
         for l in v['invoice_line_ids']:
-            self.nuevo('account.move.line', dict(move_id=[i, ''], product_id=[l[2]['product_id'], ''], account_type='income',
+            self.nuevo('account.move.line', dict(move_id=[i, ''], product_id=[l[2]['product_id'], '[C-ENVIO] Envío' if l[2]['product_id'] == 77 else '[SKU] x'],
+                                                 account_type='income', display_type='product',
                                                  sale_line_ids=[s[1] for s in l[2].get('sale_line_ids', [])]))
-        self.nuevo('account.move.line', dict(move_id=[i, ''], product_id=False, account_type='asset_receivable', sale_line_ids=[]))
+        self.nuevo('account.move.line', dict(move_id=[i, ''], product_id=False, account_type='asset_receivable', display_type='payment_term', sale_line_ids=[]))
         return i
 
     def leer(self, model, r, fields):
@@ -175,6 +176,7 @@ class Odoo:
             r = dict(r)
             if model == 'account.move.line':
                 r['parent_state'] = self.t['account.move'][r['move_id'][0]]['state']
+                r['product_id.default_code'] = 'C-ENVIO' if r['product_id'] and r['product_id'][0] == 77 else 'SKU'
             if cumple(r, dom):
                 out.append(r)
         return out
@@ -366,7 +368,7 @@ class Facturas02(Base):
 
     def test_502_persistente_al_publicar_se_retoma(self):
         self.orden(1), self.orden(2)
-        self.odoo.fallas = [('account.move', 'action_post', 'antes')] * 5
+        self.odoo.fallas = [('account.move', 'action_post', 'antes')] * 7   # 5 del lote + una por factura
         self.corrida02()
         self.assertEqual({(self.fila(n)['status'], self.fila(n)['retry_count_loader']) for n in (1, 2)}, {('ERROR_BG', 0)})
         self.corrida02()
@@ -405,6 +407,85 @@ class Facturas02(Base):
                 self.assertEqual(len(self.odoo.t['res.partner']), 1)
                 self.assertEqual(self.odoo.facturas('SO1')[0]['partner_id'], next(iter(self.odoo.t['res.partner'])))
                 self.assertEqual(self.fila(1)['status'], 'ODOO_INVOICED')
+
+    def interceptar(self, falla):
+        """falla(model, method, args) lanza la excepción antes de que Odoo ejecute."""
+        real = self.odoo.ejecutar
+        self.odoo.ejecutar = lambda model, method, args, kw: (falla(model, method, args), real(model, method, args, kw))[1]
+
+    def estados(self, ns):
+        return {(self.fila(n)['status'], self.fila(n)['retry_count_loader']) for n in ns}
+
+    def test_rechazo_comun_no_gasta_reintentos_y_se_recupera(self):
+        ns = range(1, 81)
+        for n in ns:
+            self.orden(n)
+            self.odoo.rechazos[f'SO{n}'] = 'periodo cerrado'
+        self.corrida02(3)
+        self.assertEqual(self.estados(ns), {('ERROR_BG', 0)})
+        self.assertIn('periodo cerrado', self.fila(1)['error_log'])
+        self.odoo.rechazos.clear()
+        self.corrida02()
+        self.assertEqual(self.estados(ns), {('ODOO_INVOICED', 0)})
+        self.assertEqual(self.odoo.veces('account.move', 'create'), 80)
+
+    def test_una_factura_que_provoca_502_no_frena_al_lote(self):
+        ns = range(1, 41)
+        for n in ns:
+            self.orden(n)
+
+        def tumba(model, method, args):
+            if method == 'action_post' and any(self.odoo.t['account.move'][i]['invoice_origin'] == 'SO7' for i in args[0]):
+                raise xmlrpc.client.ProtocolError('odoo', 502, 'Bad Gateway', {})
+        self.interceptar(tumba)
+        self.corrida02()
+        self.assertEqual(self.estados(n for n in ns if n != 7), {('ODOO_INVOICED', 0)})
+        self.assertEqual(self.estados([7]), {('ERROR_BG', 0)})
+
+    def test_odoo_caido_no_insiste_una_por_una(self):
+        for n in range(1, 41):
+            self.orden(n)
+
+        def caido(model, method, args):
+            if method == 'action_post':
+                raise xmlrpc.client.ProtocolError('odoo', 502, 'Bad Gateway', {})
+        self.interceptar(caido)
+        self.corrida02()
+        self.assertEqual(self.estados(range(1, 41)), {('ERROR_BG', 0)})
+        self.assertEqual(self.odoo.veces('account.move', 'action_post'), 5 + 3)
+
+    def test_timeout_de_lectura_es_fallo_de_red(self):
+        self.orden(1)
+        lenta = [True]
+
+        def lento(model, method, args):
+            if lenta[0] and (model, method) == ('account.move.line', 'search_read'):
+                raise TimeoutError('timed out')
+        self.interceptar(lento)
+        self.corrida02()
+        self.assertEqual(self.estados([1]), {('ERROR_BG', 0)})
+        lenta[0] = False
+        self.corrida02(2)
+        self.assertEqual(self.estados([1]), {('ODOO_INVOICED', 0)})
+        self.assertEqual([m['state'] for m in self.odoo.facturas('SO1')], ['posted'])
+
+    def test_orden_con_502_en_el_numero_sin_so_no_es_502(self):
+        self.con.execute("INSERT INTO finance.mkp_billing_prod (marketplace, mkp_order_id, xml_data, status) VALUES (?, 'O67450280', ?, 'PENDING')",
+                         (self.mk, xml(116.0, 1)))
+        self.corrida02()
+        self.assertEqual(self.fila('67450280')['status'], 'ORDER_NOT_ODOO_YET')
+
+    def test_factura_manual_del_envio_no_es_la_del_producto(self):
+        for estado in ('posted', 'draft'):
+            with self.subTest(estado):
+                self.setUp()
+                self.orden(1, lineas=[(10, 'SKU', 100.0), (77, 'C-ENVIO', 50.0)], cfdi=116.0)
+                manual = self.odoo.factura('SO1', 58.0, estado, producto=77, sol=max(
+                    i for i, l in self.odoo.t['sale.order.line'].items() if l['product_id'][0] == 77))
+                self.corrida02()
+                f = [m for m in self.odoo.facturas('SO1') if m['id'] != manual]
+                self.assertEqual((self.fila(1)['status'], [m['amount_total'] for m in f]), ('ODOO_INVOICED', [116.0]))
+                self.assertEqual(self.odoo.t['account.move'][manual]['state'], estado)
 
     def test_envio_acordado_sin_facturar_no_bloquea_el_producto(self):
         self.orden(1, lineas=[(10, 'SKU', 100.0), (77, 'C-ENVIO', 50.0)], cfdi=116.0)
@@ -499,6 +580,41 @@ class Cobros04(Base):
         self.facturada(1), self.odoo.factura('SO1, SO9', 500.0), self.pago('P1', 1, 116.0)
         self.corrida04()
         self.assertEqual(self.estado_pago('P1'), 'GLOBAL_INVOICE')
+
+
+    def test_envio_cobrado_antes_de_facturarse_espera(self):
+        self.facturada(1)
+        prod = self.odoo.factura('SO1', 116.0)
+        self.pago('ENV', 1, 58.0, 'Costo de envío', fecha='2026-12-18 10:00:00'), self.pago('PROD', 1, 116.0)
+        self.corrida04()
+        self.assertEqual((self.estado_pago('ENV'), self.estado_pago('PROD')), ('INVOICE_MISSING', 'ODOO_PAID'))
+        envio = self.odoo.factura('SO1', 58.0, ref='AUTOINV:SO1:ENVIO', uuid='E', producto=77)
+        self.corrida04()
+        self.assertEqual((self.estado_pago('ENV'), [self.odoo.t['account.move'][i]['amount_residual'] for i in (prod, envio)]), ('ODOO_PAID', [0, 0]))
+
+    def test_envio_en_dos_pagos_con_el_producto_abierto(self):
+        self.facturada(1)
+        prod = self.odoo.factura('SO1', 116.0)
+        envio = self.odoo.factura('SO1', 150.0, ref='AUTOINV:SO1:ENVIO', uuid='E', producto=77)
+        self.pago('E1', 1, 100.0, 'Costo de envío'), self.pago('E2', 1, 50.0, 'Costo de envío')
+        self.corrida04()
+        self.assertEqual([self.odoo.t['account.move'][i]['amount_residual'] for i in (prod, envio)], [116.0, 0])
+
+    def test_envio_dentro_de_la_factura_de_meli_sigue_ahi(self):
+        """Situaciones A y B: el CFDI de MeLi trae el envío. El cobro llega sin tipo (SETTLEMENT_SHIPPING o '<pago>:ENVIO')."""
+        for tipo in (None, 'Costo de envío'):
+            with self.subTest(tipo):
+                self.setUp()
+                self.facturada(1)
+                f = self.odoo.factura('SO1', 174.0)
+                self.odoo.nuevo('account.move.line', dict(move_id=[f, ''], product_id=[77, '[C-ENVIO] Envío'], account_type='income',
+                                                          display_type='product', sale_line_ids=[]))
+                self.pago('P1', 1, 116.0), self.pago('P1:ENVIO', 1, 58.0, tipo)
+                if not tipo:
+                    self.con.execute("DELETE FROM somos_reyes.ml_order_payments WHERE payment_id = 'P1:ENVIO'")
+                self.corrida04()
+                self.assertEqual((self.estado_pago('P1'), self.estado_pago('P1:ENVIO'), self.odoo.t['account.move'][f]['amount_residual']),
+                                 ('ODOO_PAID', 'ODOO_PAID', 0))
 
 
 class Envio07(Base):
@@ -603,8 +719,28 @@ class Cadena(Base):
                 self.assertEqual(sorted((m['amount_total'], m['amount_residual']) for m in f), [(58.0, 0), (116.0, 0)])
 
 
+    def test_cobros_antes_que_la_factura_del_envio(self):
+        for lineas in ([(10, 'SKU', 100.0), (77, 'C-ENVIO', 50.0)], [(10, 'SKU', 100.0)]):   # CS puede no agregar la C-ENVIO
+            with self.subTest(len(lineas)):
+                self.setUp()
+                self.orden(1, lineas=lineas, cfdi=116.0)
+                self.corrida02()
+                self.pago('ENV', 1, 58.0, 'Costo de envío', fecha='2026-12-18 10:00:00'), self.pago('PROD', 1, 116.0)
+                self.corrida04(), self.corrida07(), self.corrida04()
+                self.assertEqual((self.estado_pago('ENV'), self.estado_pago('PROD')), ('ODOO_PAID', 'ODOO_PAID'))
+                self.assertEqual(sorted((m['amount_total'], m['amount_residual']) for m in self.odoo.facturas('SO1')), [(58.0, 0), (116.0, 0)])
+
+
 class Facturas02Oficiales(Facturas02):
     SELLER = '160190870'
+
+    # El 07 no corre en Oficiales: nadie facturaría el envío, así que la orden sigue en TOTAL_DIFF (alerta diaria)
+    def test_envio_acordado_sin_facturar_no_bloquea_el_producto(self):
+        self.orden(1, lineas=[(10, 'SKU', 100.0), (77, 'C-ENVIO', 50.0)], cfdi=116.0)
+        self.corrida02()
+        self.assertEqual((self.fila(1)['status'], len(self.odoo.t['account.move'])), ('TOTAL_DIFF', 0))
+
+    test_envio_acordado_con_cupon = None
 
 
 class Cobros04Oficiales(Cobros04):

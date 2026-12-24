@@ -83,7 +83,9 @@ def find_invoice(models, uid, so_name, cfdi_uuid, amount=None, es_envio=None):
     Si la SO tiene varias (p. ej. la de MeLi y la de envío acordado AUTOINV:<SO>:ENVIO): la que tiene de saldo el
     monto del cobro; si ninguna, la única que no es de envío con saldo. Devuelve (factura, None) o (None, status).
     Si la única es la del envío acordado, solo recibe pagos "Costo de envío" (es_envio); el pago del producto queda en
-    INVOICE_MISSING y se reintenta hasta que entre su factura. Con es_envio=None (pago sin tipo) decide el monto."""
+    INVOICE_MISSING y se reintenta hasta que entre su factura. Con es_envio=None (pago sin tipo) decide el monto.
+    Un pago "Costo de envío" solo va a una factura con el envío: la del 07 o una con línea C-ENVIO (la de MeLi que lo trae
+    en su CFDI, o una hecha a mano). Si todavía no existe, espera en INVOICE_MISSING; nunca toma el saldo del producto."""
     opts = {'fields': ['id', 'name', 'amount_residual', 'amount_total', 'ref'], 'limit': 5}
     # Sin SO en la tabla de facturas (TOTAL_DIFF, par de cancelada aún sin cargar): solo por UUID. Un None en el dominio
     # rompe XML-RPC ("cannot marshal None").
@@ -99,6 +101,14 @@ def find_invoice(models, uid, so_name, cfdi_uuid, amount=None, es_envio=None):
         inv = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search_read',
                                 [[('l10n_mx_edi_cfdi_uuid', '=ilike', cfdi_uuid), ('move_type', '=', 'out_invoice'),
                                   ('state', '=', 'posted')]], opts)
+    if inv and es_envio:
+        lines = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move.line', 'search_read',
+                                  [[('move_id', 'in', [i['id'] for i in inv]), ('product_id.default_code', 'ilike', 'ENVIO')]],
+                                  {'fields': ['move_id']})
+        with_ship = {l['move_id'][0] for l in lines}
+        inv = [i for i in inv if es_factura_envio(i) or i['id'] in with_ship]
+        if not inv:
+            return None, 'INVOICE_MISSING'
     if len(inv) == 1:
         return inv[0], None
     if len(inv) > 1 and amount is not None:

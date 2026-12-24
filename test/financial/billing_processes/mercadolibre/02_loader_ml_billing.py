@@ -1,3 +1,4 @@
+import http.client
 import xmlrpc.client
 import mysql.connector
 import os
@@ -5,6 +6,7 @@ import logging
 import time
 import base64
 import xml.etree.ElementTree as ET
+from xml.parsers.expat import ExpatError
 import concurrent.futures
 import threading
 import sys
@@ -148,6 +150,14 @@ class OdooWriteUncertain(Exception):
     se reconcilia leyendo (CLAUDE.md, sección 6)."""
 
 
+def es_error_de_red(e):
+    """502, timeout, conexión cortada o respuesta que no es XML-RPC. Se decide por el tipo y no buscando "502" en el
+    texto: hay órdenes y SO con 502 en su número."""
+    if isinstance(e, xmlrpc.client.Fault):
+        return False
+    return isinstance(e, (OdooWriteUncertain, xmlrpc.client.Error, OSError, http.client.HTTPException, ExpatError))
+
+
 METODOS_LECTURA = ('search', 'search_read', 'search_count', 'read', 'fields_get')
 
 
@@ -261,6 +271,28 @@ def es_factura_envio(inv):
     return str(inv.get('ref') or '').endswith(':ENVIO')
 
 
+def es_producto_envio(product):
+    """product = [id, '[C-ENVIO] ...']. Por el código, no por el nombre: hay productos "... Envío Gratis"."""
+    code = str(product[1]).split(']')[0] if product and str(product[1]).startswith('[') else ''
+    return 'ENVIO' in code.upper()
+
+
+def ids_facturas_envio(models, invoices):
+    """Ids de las facturas que son solo del envío: la del 07 (por ref) y las hechas a mano, cuyas líneas de producto son
+    todas C-ENVIO."""
+    ids = {inv['id'] for inv in invoices if es_factura_envio(inv)}
+    others = [inv['id'] for inv in invoices if inv['id'] not in ids]
+    if others:
+        lines = models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.move.line', 'search_read',
+                                  [[('move_id', 'in', others), ('display_type', '=', 'product')]],
+                                  {'fields': ['move_id', 'product_id']})
+        by_move = {}
+        for line in lines:
+            by_move.setdefault(line['move_id'][0], []).append(es_producto_envio(line['product_id']))
+        ids.update(move_id for move_id, flags in by_move.items() if all(flags))
+    return ids
+
+
 def create_invoice(models, invoice_vals):
     """Crea el borrador. Si la escritura queda incierta, lee si Odoo lo creó antes de darla por fallida: el lote ya
     comprobó que la SO no tenía factura, así que un borrador nuevo con ese origen es este. Si no aparece, no se crea
@@ -273,7 +305,8 @@ def create_invoice(models, invoice_vals):
                                   [[('invoice_origin', '=', invoice_vals['invoice_origin']),
                                     ('move_type', '=', 'out_invoice'), ('state', '=', 'draft')]],
                                   {'fields': ['id', 'ref']})
-        found = [inv for inv in found if not es_factura_envio(inv)]
+        envio_ids = ids_facturas_envio(models, found)
+        found = [inv for inv in found if inv['id'] not in envio_ids]
         if len(found) != 1:
             raise
         return found[0]['id']
@@ -286,12 +319,12 @@ def facturas_publicadas(models, inv_ids):
 
 def post_invoices(models, inv_ids):
     """Publica el lote en una sola llamada. Devuelve {inv_id: None si quedó publicada, o (status, motivo)}.
-      - Red (502, timeout): antes de volver a intentar se lee cuáles ya quedaron publicadas. Agotados los intentos,
-        ERROR_BG (se retoma en la siguiente corrida).
-      - Rechazo de Odoo: la transacción se revierte completa, así que se publica una por una; solo la rechazada
-        queda en ERROR con su motivo y las demás se publican."""
+      - Red (502, timeout): antes de volver a intentar se lee cuáles ya quedaron publicadas.
+      - Rechazo de Odoo (la transacción se revierte completa) o intentos de red agotados: se publica una por una, para que
+        una sola factura no detenga a las demás. La rechazada queda en ERROR con su motivo; la que falla por red, en ERROR_BG.
+      - Lote de varias en el que no se publicó ninguna: la causa es común (permiso, periodo, configuración), no de cada
+        factura. Queda en ERROR_BG, que no gasta reintentos, y entra sola cuando la causa se resuelve."""
     result, pending, error, verify = {}, list(inv_ids), '', False
-    rejected = False
     for attempt in range(1, MAX_ACTION_POST_RETRIES + 1):
         try:
             if verify:
@@ -308,7 +341,7 @@ def post_invoices(models, inv_ids):
             if "cannot marshal None" in str(ex):   # Odoo sí publicó; solo falla al responder
                 result.update({i: None for i in pending})
                 return result
-            error, rejected = str(ex), True
+            error = str(ex)
             break
         except Exception as ex:
             error, verify = str(ex), True
@@ -317,16 +350,18 @@ def post_invoices(models, inv_ids):
                         f"Se revisa qué quedó publicado en {wait}s...")
             time.sleep(wait)
 
-    if not rejected:
+    if verify:   # se agotaron los intentos por red: solo se sigue si Odoo responde y sobre las que no quedaron
         try:
             posted = facturas_publicadas(models, pending)
         except Exception:
-            posted = set()
-        result.update({i: None if i in posted else ('ERROR_BG', f"Error de red en action_post() por lote: {error}")
-                       for i in pending})
-        return result
+            result.update({i: ('ERROR_BG', f"Error de red en action_post() por lote: {error}") for i in pending})
+            return result
+        result.update({i: None for i in posted})
+        pending = [i for i in pending if i not in posted]
+        if not pending:
+            return result
 
-    log.warning(f"Odoo rechazó el lote de {len(pending)} factura(s); se publican una por una. Motivo: {error[:300]}")
+    log.warning(f"El lote de {len(pending)} factura(s) no se publicó; se publican una por una. Motivo: {error[:300]}")
     network_errors = 0
     for inv_id in pending:
         if network_errors >= 3:   # Odoo no responde: no se insiste con el resto
@@ -349,6 +384,9 @@ def post_invoices(models, inv_ids):
             result[inv_id] = None if facturas_publicadas(models, [inv_id]) else failure
         except Exception:
             result[inv_id] = failure
+    if len(inv_ids) > 1 and all(result.values()):
+        result = {i: ('ERROR_BG', f"No se publicó ninguna de las {len(inv_ids)} del lote (causa común probable). {reason}")
+                  for i, (_, reason) in result.items()}
     return result
 
 
@@ -563,8 +601,7 @@ def process_single_invoice(record, context):
             # La SO ya trae envío si tiene el producto C-ENVIO o un producto con ENVIO en su código ([C-ENVIO] ...);
             # no por el nombre: hay productos "... Envío Gratis" (Finanzas 10-dic, combo de punzones)
             def _es_envio(pid):
-                code = str(pid[1]).split(']')[0] if pid and str(pid[1]).startswith('[') else ''
-                return bool(pid) and (pid[0] == envio_pid or 'ENVIO' in code.upper())
+                return bool(pid) and (pid[0] == envio_pid or es_producto_envio(pid))
             so_has_ship = any(_es_envio(lines_map[i].get('product_id')) for i in so_data['order_line'] if lines_map.get(i))
             # Cupón del vendedor (negativo): el de la orden y, en carritos, el de todo el paquete (Finanzas 10-dic:
             # el CFDI del carrito descuenta los cupones de todas sus órdenes)
@@ -578,7 +615,8 @@ def process_single_invoice(record, context):
             # ENVÍO ACORDADO (playbook 4.1.2, situación D): la SO trae una C-ENVIO sin facturar que el CFDI de MeLi no
             # cubre. Si sin ella el total cuadra (solo o con el cupón), se importa el producto y la C-ENVIO se queda
             # en la SO para el 07. La nota no lleva "(C-ENVIO)": con esa marca el 03 registra cobros de envío.
-            if total_xml > 0 and abs(total_odoo - total_xml) > 1.0 and ship_base <= 0 and so_has_ship:
+            # Solo en la tienda donde corre el 07; en las demás nadie facturaría ese envío y debe seguir en la alerta.
+            if STORE.get('envio_acordado') and total_xml > 0 and abs(total_odoo - total_xml) > 1.0 and ship_base <= 0 and so_has_ship:
                 ship_pids = {lines_map[i]['product_id'][0] for i in so_data['order_line']
                              if lines_map.get(i) and _es_envio(lines_map[i].get('product_id'))}
                 product_lines = [cmd for cmd in invoice_lines if cmd[2]['product_id'] not in ship_pids]
@@ -744,10 +782,9 @@ def process_single_invoice(record, context):
         db.rollback()
         error_str = str(e)
 
-        # 1.1 ERROR BAD GATEWAY (lectura con reintentos agotados o escritura incierta: el borrador, si quedó, se reanuda en
-        # la siguiente corrida). Un rechazo de Odoo (Fault) no es de red aunque su texto traiga "502" (p. ej. SO10502123).
-        if isinstance(e, OdooWriteUncertain) or not isinstance(e, xmlrpc.client.Fault) and (
-                "502" in error_str or "bad gateway" in error_str.lower() or "<html" in error_str.lower() or "doctype" in error_str.lower() or "protocolerror" in error_str.lower()):
+        # 1.1 ERROR DE RED (lectura con reintentos agotados o escritura incierta): no gasta reintentos ni se repite en esta
+        # corrida. El borrador, si quedó, se reanuda en la siguiente.
+        if es_error_de_red(e):
             ERROR_502_COUNTER += 1
 
             cursor.execute(f"""
@@ -982,8 +1019,9 @@ def process_batch_concurrently():
                                             ('move_type', '=', 'out_invoice'),
                                             ('state', '!=', 'cancel')]],
                                           {'fields': ['id', 'name', 'invoice_origin', 'state', 'ref']})
+        envio_ids = ids_facturas_envio(models, existing_inv_search)
         for inv in existing_inv_search:
-            if es_factura_envio(inv):   # la del envío acordado (07) no es la factura del producto
+            if inv['id'] in envio_ids:   # la del envío acordado (07 o a mano) no es la factura del producto
                 continue
             # Con varias, manda la publicada: nunca se reanuda un borrador si la SO ya tiene su factura
             if invoice_map.get(inv['invoice_origin'], {}).get('state') != 'posted':
