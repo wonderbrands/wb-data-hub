@@ -73,41 +73,65 @@ class TimeoutTransport(xmlrpc.client.SafeTransport):
         return conn
 
 
-def find_invoice(models, uid, so_name, cfdi_uuid, amount=None):
+def es_factura_envio(inv):
+    """Factura del envío acordado (07): lleva la SO en invoice_origin, pero no es la del producto."""
+    return str(inv.get('ref') or '').endswith(':ENVIO')
+
+
+def find_invoice(models, uid, so_name, cfdi_uuid, amount=None, es_envio=None):
     """Factura publicada de la SO; si no aparece por invoice_origin, por el UUID del CFDI.
     Si la SO tiene varias (p. ej. la de MeLi y la de envío acordado AUTOINV:<SO>:ENVIO): la que tiene de saldo el
-    monto del cobro; si ninguna, la única que no es de envío con saldo. Devuelve (factura, None) o (None, status)."""
-    opts = {'fields': ['id', 'name', 'amount_residual', 'ref'], 'limit': 5}
+    monto del cobro; si ninguna, la única que no es de envío con saldo. Devuelve (factura, None) o (None, status).
+    Si la única es la del envío acordado, solo recibe pagos "Costo de envío" (es_envio); el pago del producto queda en
+    INVOICE_MISSING y se reintenta hasta que entre su factura. Con es_envio=None (pago sin tipo) decide el monto.
+    Un pago "Costo de envío" solo va a una factura con el envío: la del 07 o una con línea C-ENVIO (la de MeLi que lo trae
+    en su CFDI, o una hecha a mano). Si todavía no existe, espera en INVOICE_MISSING; nunca toma el saldo del producto."""
+    opts = {'fields': ['id', 'name', 'amount_residual', 'amount_total', 'ref'], 'limit': 5}
     # Sin SO en la tabla de facturas (TOTAL_DIFF, par de cancelada aún sin cargar): solo por UUID. Un None en el dominio
     # rompe XML-RPC ("cannot marshal None").
     inv = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search_read',
                             [[('invoice_origin', '=', so_name), ('move_type', '=', 'out_invoice'),
                               ('state', '=', 'posted')]], opts) if so_name else []
+    if len(inv) == 1 and es_factura_envio(inv[0]) and not es_envio:
+        same_amount = amount is None or min(abs(inv[0]['amount_residual'] - amount),
+                                            abs(inv[0]['amount_total'] - amount)) <= CENTS_TOLERANCE
+        if es_envio is False or not same_amount:
+            inv = []
     if not inv and cfdi_uuid:
         inv = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search_read',
                                 [[('l10n_mx_edi_cfdi_uuid', '=ilike', cfdi_uuid), ('move_type', '=', 'out_invoice'),
                                   ('state', '=', 'posted')]], opts)
+    if inv and es_envio:
+        lines = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move.line', 'search_read',
+                                  [[('move_id', 'in', [i['id'] for i in inv]), ('product_id.default_code', 'ilike', 'ENVIO')]],
+                                  {'fields': ['move_id']})
+        with_ship = {l['move_id'][0] for l in lines}
+        inv = [i for i in inv if es_factura_envio(i) or i['id'] in with_ship]
+        if not inv:
+            return None, 'INVOICE_MISSING'
     if len(inv) == 1:
         return inv[0], None
     if len(inv) > 1 and amount is not None:
         exact = [i for i in inv if abs(i['amount_residual'] - amount) <= CENTS_TOLERANCE]
         if len(exact) == 1:
             return exact[0], None
-        open_prod = [i for i in inv if i['amount_residual'] > SETTLED_TOLERANCE and not str(i.get('ref') or '').endswith(':ENVIO')]
+        open_prod = [i for i in inv if i['amount_residual'] > SETTLED_TOLERANCE and not es_factura_envio(i)]
         if len(open_prod) == 1:
             return open_prod[0], None
     if len(inv) > 1:
         return None, 'MULTIPLE_INVOICES'
     # Factura global (invoice_origin con varias SO): fuera del alcance de este flujo (Finanzas, 21-nov)
-    glob = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search',
+    glob = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.move', 'search_read',
                              [[('invoice_origin', 'ilike', so_name), ('move_type', '=', 'out_invoice'),
-                               ('state', '=', 'posted')]], {'limit': 1}) if so_name else []
+                               ('state', '=', 'posted')]], {'fields': ['ref'], 'limit': 5}) if so_name else []
+    glob = [i for i in glob if not es_factura_envio(i)]
     return None, ('GLOBAL_INVOICE' if glob else 'INVOICE_MISSING')
 
 
 def existing_payment(models, uid, memo_field, journal_id, inv_id, amount, date, payment_id):
-    """¿El pago ya está en Odoo? Por el memo 'MP <payment_id>' (pagos creados desde el 23-nov) o, en los
-    anteriores, por diario + fecha + monto y conciliado contra esta factura."""
+    """¿El pago ya está en Odoo? Por el memo 'MP <payment_id>' (pagos creados desde el 23-nov) o, en los que no
+    traen ese memo (anteriores), por diario + fecha + monto y conciliado contra esta factura. Un pago con el memo
+    de OTRO payment_id es otro cobro: dos pagos iguales el mismo día se aplican los dos."""
     memo = f"MP {payment_id}"
     cands = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, 'account.payment', 'search_read',
                               [[('journal_id', '=', journal_id), ('state', '!=', 'canceled'), '|',
@@ -116,7 +140,10 @@ def existing_payment(models, uid, memo_field, journal_id, inv_id, amount, date, 
                                 ('amount', '<=', amount + CENTS_TOLERANCE)]],
                               {'fields': ['id', memo_field, 'reconciled_invoice_ids'], 'limit': 500})
     for c in cands:
-        if c.get(memo_field) == memo or inv_id in c.get('reconciled_invoice_ids', []):
+        if c.get(memo_field) == memo:
+            return c['id']
+    for c in cands:
+        if inv_id in c.get('reconciled_invoice_ids', []) and not str(c.get(memo_field) or '').startswith('MP '):
             return c['id']
     return None
 
@@ -126,7 +153,8 @@ def apply_payment(models, uid, ctx_cfg, record):
     Tope al saldo (Finanzas, 21-nov): nunca se aplica más que el saldo de la factura. Lo que sobra
     (envío pagado por el comprador, pago posterior a una NC, ...) queda sin aplicar y se reporta.
     Diferencia de hasta $0.15 entre pago y saldo: se salda contra 704.23.001."""
-    inv, missing = find_invoice(models, uid, record['odoo_so_name'], record.get('cfdi_uuid'), float(record['amount']))
+    inv, missing = find_invoice(models, uid, record['odoo_so_name'], record.get('cfdi_uuid'), float(record['amount']),
+                                record.get('es_envio'))
     if missing:
         return missing, f"{record['odoo_so_name']} (UUID {record.get('cfdi_uuid') or '-'})"
     amount = float(record['amount'])
@@ -227,6 +255,20 @@ def load_ml_payments_to_odoo():
         cursor.close()
         db.close()
         return
+
+    # Tipo de cada pago según Mercado Pago ("Costo de envío" = envío acordado; None si no está en la tabla)
+    es_envio = {}
+    try:
+        ids = [str(p['payment_id']) for p in pending_payments]
+        for i in range(0, len(ids), 1000):
+            chunk = ids[i:i + 1000]
+            cursor.execute(f"SELECT payment_id, pay_reason_sku FROM somos_reyes.ml_order_payments "
+                           f"WHERE payment_id IN ({','.join(['%s'] * len(chunk))})", chunk)
+            es_envio.update({str(r['payment_id']): r['pay_reason_sku'] == 'Costo de envío' for r in cursor.fetchall()})
+    except Exception as e:
+        log.warning(f"No se pudo leer el tipo de los pagos (se decide por monto): {e}")
+    for p in pending_payments:
+        p['es_envio'] = es_envio.get(str(p['payment_id']))
 
     # ── 2. Conexión a Odoo 18 ────────────────────────────────────
     try:

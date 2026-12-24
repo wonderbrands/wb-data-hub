@@ -224,6 +224,15 @@ def es_linea_propia(seller_id, seller_name):
 # la orden ya estan en Odoo.
 SUFIJO_RESTO = ':RESTO'
 
+# Entre el ~18 y el 24-dic-2026 Odoo no dejo publicar un segundo CFDI nominativo
+# vigente en la misma SO, y Walmart timbra un CFDI por pieza. Finanzas y Tech
+# apagaron esa regla el 24-dic. 03 siempre intenta publicar; una fila solo llega
+# a este estado si Odoo la rechaza de verdad, y se vuelve a intentar en la
+# siguiente corrida sin gastar reintentos.
+ST_NOMINATIVA_UNICA = 'WM_NOMINATIVA_UNICA'
+TEXTO_NOMINATIVA_UNICA = 'solo se permite un cfdi nominativo vigente'   # mensaje de Odoo
+RFC_GENERICOS = ('XAXX010101000', 'XEXX010101000')
+
 # Finales
 ST_WB_INVOICED = 'WB_INVOICED'            # factura de WB publicada (y timbrada en prod)
 ST_WM_LINKED = 'WM_LINKED'                # CFDI de Walmart replicado en Odoo
@@ -232,9 +241,11 @@ ST_DESCARTADA = 'DESCARTADA'              # la fila ya no aplica (cambio la clas
 ST_TOTAL_DIFF = 'TOTAL_DIFF'              # no cuadra contra Walmart: revisa Finanzas
 ST_XML_INVALIDO = 'XML_INVALIDO'          # el XML no es de esta fila o no es nuestro
 ST_WM_NO_VIGENTE = 'WM_CFDI_NO_VIGENTE'   # el SAT dice que el CFDI de Walmart ya no esta vigente
-ST_ERROR = 'ERROR'                        # se reintenta hasta 3 veces (retry_count_loader)
+ST_ERROR = 'ERROR'                        # 03 y 04 lo reintentan en la siguiente corrida
+MAX_REINTENTOS = 3                        # hasta que retry_count_loader llega aqui: revisarlo a mano
 
 # Las que el miner puede reescribir en cada corrida. El resto queda cerrado.
+# Un ERROR con reintentos disponibles tambien se reescribe (01.es_refrescable).
 REFRESCABLES = (ST_PENDING_WB, ST_PENDING_WM_UUID, ST_PENDING_WM_XML, ST_PENDING_WM_LINK,
                 ST_NO_SO, ST_SO_DUPLICADA, ST_SO_OTRO_EQUIPO, ST_SO_CANCELADA,
                 ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DOBLE_CFDI,
@@ -719,6 +730,23 @@ def facturas_existentes(odoo, so_name, so=None, con_devoluciones=False):
               ('reversed_entry_id', 'in', revertidas), ('ref', '=like', 'AUTONC:%')]],
             {'fields': ['reversed_entry_id']})}
     return [f for f in filas if f.get('payment_state') != 'reversed' or f['id'] in devueltas]
+
+
+def es_rechazo_nominativa(texto):
+    """El control de Odoo de un solo CFDI nominativo vigente por pedido."""
+    return TEXTO_NOMINATIVA_UNICA in ' '.join((texto or '').lower().split())
+
+
+def nominativas_vivas(odoo, facturas):
+    """De una lista de facturas_existentes(), las publicadas a nombre de un
+    cliente (RFC que no es generico): las que cuentan para ese control."""
+    publicadas = [f for f in facturas if f['state'] == 'posted' and f.get('partner_id')]
+    if not publicadas:
+        return []
+    rfc = {p['id']: (p['vat'] or '').strip().upper() for p in odoo.execute_kw(
+        'res.partner', 'read', [sorted({f['partner_id'][0] for f in publicadas})], {'fields': ['vat']})}
+    return [f for f in publicadas
+            if rfc.get(f['partner_id'][0]) and rfc[f['partner_id'][0]] not in RFC_GENERICOS]
 
 
 def cfdis_cliente_cancelados(odoo, so_name, so=None):
