@@ -12,7 +12,7 @@ Automatizamos la **facturación (CFDI)**, la **aplicación de cobros** y las **n
 | **Mercado Libre** (dos tiendas) | ✅ | ✅ | ✅ (§9) |
 | **Amazon** | ✅ | ✅ | ✅ desde el 14-dic (§10 y §11) |
 | **Walmart** | ✅ desde el 7-dic (§12) | ❌ | construidas, apagadas |
-| **TikTok y Coppel** | 1a1; flujo propio en la rama `feat/facturacion-marketplaces`, sin fusionar (§12) | ❌ | ❌ |
+| **TikTok, Coppel y muestras de $0** | ✅ desde el 24-dic (§12) | ❌ | ❌ |
 | **Los demás** | 1a1 | ❌ | ❌ |
 
 ---
@@ -48,6 +48,7 @@ wb-data-hub/
 │   │   ├── amazon/          _amz_common, 00_precheck, 01, 02, 03, 11, 19, 22, README_AMAZON.md
 │   │   ├── mercadolibre/    01–04, 07 (envío acordado), ml_stores.py (dos tiendas)
 │   │   ├── walmart/         _wm_common, _fenix_api, _sat_descarga, 00, 00b, 01–05, 07, README_WALMART.md
+│   │   ├── marketplaces/    01_mkp_billing.py, mkp_sources.py, _mkp_*, README_MARKETPLACES.md (TikTok, Coppel, muestras)
 │   │   └── odoo/            facturacion_automatica_1a1.py, control_cfdi_mensual.py, dispatchs_alerts.py
 │   ├── financial/credit_note_refund_processes/
 │   │   ├── amazon/          04, 06, 07, 08, 11 (usa _amz_common de billing_processes/amazon)
@@ -58,7 +59,7 @@ wb-data-hub/
 │   ├── billing_processes/[marketplace]/            scripts + .html de Finanzas
 │   └── credit_note_refund_processes/[marketplace]/ scripts de NC + .html de Finanzas (devoluciones)
 ├── flows/wonderbrands/                    ← YAML de Kestra. main = producción (ver §5)
-│   ├── financial/billing_processes/{amazon,mercadolibre,walmart,odoo}/
+│   ├── financial/billing_processes/{amazon,mercadolibre,walmart,marketplaces,odoo}/
 │   ├── financial/credit_note_refund_processes/{amazon,mercadolibre,walmart}/
 │   ├── shipping_labels/, system/, reports/
 │   └── README.md            reglas de sincronización
@@ -83,7 +84,7 @@ wb-data-hub/
 
 ## Tablas de control (`finance`) — genéricas, multi-marketplace
 
-Se reutilizan para **todos** los marketplaces vía la columna `marketplace` (`MERCADO_LIBRE`, `MERCADO_LIBRE_OFICIALES`, `AMAZON`, …). **No crear tablas por marketplace.**
+Se reutilizan para **todos** los marketplaces vía la columna `marketplace` (`MERCADO_LIBRE`, `MERCADO_LIBRE_OFICIALES`, `AMAZON`, `TIKTOK`, `COPPEL`, `MUESTRAS`, …). **No crear tablas por marketplace.**
 
 | Tabla | Clave | Uso |
 |---|---|---|
@@ -153,7 +154,7 @@ Para consultar MySQL desde aquí: el `python` del sistema no tiene `mysql.connec
 | 402.01.001 / 402.01.002 / 402.01.003 | Ingreso de las NC: devolución (B) / bonificación (C) / cancelación (A) |
 | 401.01.006 | Refacturaciones |
 
-Impuestos: `14` = IVA 16 % **al cobro** (transitoria 209.01.001 → 208.01.001 al conciliar el cobro, diario CBMX); lo usan ML, Amazon y Walmart desde el A1 de Finanzas (25-nov-2026), facturas y NC; cada loader valida el impuesto y aborta si deja de ser así. `38` = IVA 16 % al facturar (directo a 208.01.001); solo sigue en el 1a1. Una NC lleva el impuesto de su factura. Partner público general `13436` (XAXX010101000).
+Impuestos: `39` = IVA 16 % incluido en el precio, también al cobro: TikTok, Coppel y muestras. `14` = IVA 16 % **al cobro** (transitoria 209.01.001 → 208.01.001 al conciliar el cobro, diario CBMX); lo usan ML, Amazon y Walmart desde el A1 de Finanzas (25-nov-2026), facturas y NC; cada loader valida el impuesto y aborta si deja de ser así. `38` = IVA 16 % al facturar (directo a 208.01.001); solo sigue en el 1a1. Una NC lleva el impuesto de su factura. Partner público general `13436` (XAXX010101000).
 
 ---
 
@@ -180,7 +181,9 @@ Los crons de facturación y cobros de ML **no tienen `timezone`**: corren en UTC
 | `ml_traslado_diarios_terceros_flow` | trigger apagado; a mano | FAIL |
 | `amz_billing_payments_flow` | 02:30 y 15:00 | FAIL |
 | `amz_credit_notes_flow` (04 → 06 → 07 → 08 → 11) | tras `amz_billing_payments_flow` | FAIL |
-| `amz_cierre_mercFacNoEnv_flow` | día 2, 09:00 | FAIL |
+| `amz_cierre_mercFacNoEnv_flow` (⚠️ no usar `seco`, §10) | día 2, 09:00 | FAIL |
+| `amz_alerta_nc_sin_conciliar_flow` (solo lectura, correo a Finanzas) | día 2, 08:00 | FAIL |
+| `mkp_billing_flow` (TikTok, Coppel y muestras) | 07:30 diario; días 1 a 3, también 13:30 | FAIL |
 | `amz_alerta_sin_so_flow` (solo MySQL, correo) | L–V 09:00 | FAIL |
 | `amz_alerta_sat_flow` (solo lectura de Odoo, correo a Finanzas) | L–V 08:30 | FAIL |
 | `wm_billing_flow` | 10:30 diario | FAIL |
@@ -192,7 +195,9 @@ Los crons de facturación y cobros de ML **no tienen `timezone`**: corren en UTC
 
 `FAIL`: la ejecución nueva falla y avisa por Slack. `CANCEL`: la nueva se cancela sin pasar por la alerta de error, y ese turno se pierde.
 
-⚠️ **Choques en Odoo:** Amazon 15:00 y el cierre de Amazon (día 2, 09:00) coinciden con ML Oficiales. ML Oficiales 03:00 cae dentro de la corrida larga de Amazon del día 1. De 10:20 a 10:40 arrancan tres flujos que escriben en Odoo (envío acordado, Walmart y sustituciones). No duplican CFDI (son otros equipos), pero cargan Odoo a la vez. Un flujo nuevo debe buscar hueco en esta tabla.
+⚠️ **Choques en Odoo:** Amazon 15:00 y el cierre de Amazon (día 2, 09:00) coinciden con ML Oficiales. ML Oficiales 03:00 cae dentro de la corrida larga de Amazon del día 1. De 10:20 a 10:40 arrancan tres flujos que escriben en Odoo (envío acordado, Walmart y sustituciones). No duplican CFDI (son otros equipos), pero cargan Odoo a la vez. `mkp_billing_flow` puede coincidir con el final de ML 06:00 y 12:00. Un flujo nuevo debe buscar hueco en esta tabla.
+
+⚠️ **Kestra tiene pocos lugares simultáneos:** no lanzar a mano dos flujos largos a la vez. El 24-dic `git_sync_flows` llegó a tardar 10 min.
 
 ---
 
@@ -208,14 +213,14 @@ Dos ejecuciones concurrentes se traslaparon 1h51m: **549 órdenes con doble CFDI
 
 **Regla de Odoo de una sola factura nominativa vigente por SO (~17 al 24-dic-2026, ya apagada).** En esos días Odoo rechazó publicar una segunda ("Solo se permite un CFDI nominativo vigente por pedido"). La apagó Will el 24-dic, según avisó Finanzas; no está en este repo.
 - **Frenó casos legítimos:** pedidos de Walmart con un CFDI por pieza y órdenes de Amazon Business con dos AB. Dejó 74 borradores de Walmart ($111,979.06), 2 de Amazon (AB-864 y AB-1509) y 121 CFDI de Walmart sin importar (57 SO, $194,581.91).
-- **Los publica el flujo, no se hace a mano.** Walmart (PR #103): 73 borradores y 1 CFDI sin borrador publicados el 24-dic; quedan 120 CFDI y el borrador FI-5361 (SO10490087). Amazon: al fusionarse el PR #107.
+- **Los publica el flujo, no se hace a mano.** Walmart (PR #103): 73 borradores y 1 CFDI sin borrador publicados el 24-dic; quedan 120 CFDI y el borrador FI-5361 (SO10490087). Amazon (PR #107): AB-864 y AB-1509 publicadas el 24-dic.
 - **Si Odoo vuelve a rechazar, no se evade** (quitar la liga con la SO, cambiar el receptor o el diario): el pedido espera y se avisa a Finanzas.
 
 ---
 
 # 7. Estado por marketplace
 
-Volumen de SO en Odoo del 1-nov al 24-dic-2026 (`odoo_new_sale_order_live`, `state` en `sale`/`done`).
+Volumen de SO en Odoo del 1-nov al 24-dic-2026 (`odoo_new_sale_order_live`, `state` en `sale`/`done`), medido antes de la primera corrida de `mkp_billing_flow`.
 
 | Equipo Odoo | Facturación hoy | Cobros | NC | SO nov–dic (facturadas / por facturar) |
 |---|---|---|---|---|
@@ -223,9 +228,9 @@ Volumen de SO en Odoo del 1-nov al 24-dic-2026 (`odoo_new_sale_order_live`, `sta
 | `Team_MercadoLibreOficiales` | ✅ pull | ✅ | ✅ pull | 25 / 0 |
 | `Team_Amazon` | ✅ propio (01) | ✅ propio (02→03) | ✅ propio (04→11) | 15,605 / 1,954 |
 | `Team_Walmart` | ✅ propio: pull desde noviembre, push desde el 1-dic (§12) | ❌ | ⏸️ construidas, apagadas | 6,156 / 713 |
-| `Team_TikTok` | 1a1; flujo propio en rama | ❌ | 📋 `.html` sin desarrollar | 8,728 / 244 |
-| `Team_Coppel` | 1a1; flujo propio en rama | ❌ | 📋 `.html` sin desarrollar | 4,847 / 204 |
-| `Team_Muestras` | 1a1; en la rama, a $0.01 | — | — | 374 / 3 |
+| `Team_TikTok` | ✅ propio desde el 24-dic (§12) | ❌ | 📋 `.html` sin desarrollar | 8,728 / 244 |
+| `Team_Coppel` | ✅ propio desde el 24-dic (§12) | ❌ | 📋 `.html` sin desarrollar | 4,847 / 204 |
+| `Team_Muestras` | ✅ propio desde el 24-dic, a $0.01 por pieza | — | — | 374 / 3 |
 | `Team_Walmart_1P` | 1a1 | ❌ | — | — |
 | `Team_Piso` | 1a1 (verificar; hay `odoo_new_pos_order`) | ❌ | — | 148 / 17 |
 | `Team_Sitioweb` | 1a1 (CxC 105.01.014) | ❌ | — | 123 / 4 |
@@ -235,7 +240,7 @@ Volumen de SO en Odoo del 1-nov al 24-dic-2026 (`odoo_new_sale_order_live`, `sta
 **El 1a1** (`processes/.../odoo/facturacion_automatica_1a1.py`):
 - Recorre día por día las `sale.order` con `invoice_status='to invoice'`, agrupa por `team_id` y emite CFDI 1 a 1 a público general, con la CxC de `account_for_team()`.
 - Mantiene la **restricción de OUT** (`qty_delivered < qty_ordered` → `IGNORED_NO_STOCK`) y 1 día de gracia.
-- Excluye: `Team_Walmart`, `'Salderos / Facebook'`, ML desde el 1-jun-2026 y **todo Amazon** (desde el 1-oct-2026).
+- Excluye: `Team_Walmart`, `'Salderos / Facebook'`, ML desde el 1-jun-2026, **todo Amazon** (desde el 1-oct-2026), `Team_TikTok`, `Team_Coppel` y `Team_Muestras` (desde el 24-dic) y toda SO de $0.
 
 ---
 
@@ -286,6 +291,7 @@ Patrón **pull**: ML timbra facturas y NC; nosotros jalamos el XML y lo registra
 - **04** aplica un pago "Costo de envío" solo a la factura del envío; si aún no existe, espera en `INVOICE_MISSING`.
 - **06** solo cancela en Odoo una factura sustituida si el SAT la da por `Cancelado`.
 - **`LIGAR_SO` está apagado** en los dos flujos de NC. No encenderlo hasta que Tech confirme que ni el portal ni "Crear factura" ofrecen refacturar una SO que vuelve a "por facturar".
+- **Repaso de sustituciones del 10 al 17-dic: hecho.** 12 sustituidas, 3 con la original vigente en el SAT (en seguimiento) y 2 sin relación 04, por revisar (órdenes 2000019923639684 y 2000019595422486).
 - En `mkp_billing_prod`, las filas `MERCADO_LIBRE_REVSUST…` son el avance de la revisión de sustituciones, no ventas.
 
 **Dos tiendas** con los mismos scripts, configuradas en `ml_stores.py`. Kestra solo inyecta `ML_SELLER_ID`.
@@ -303,12 +309,13 @@ Una tienda nueva va en `ml_stores.STORES` más un par de YAML, nunca con scripts
 **Resumen:**
 - `amz_billing_payments_flow` corre 00 → 01 → 02 → 03 a las 02:30 y 15:00. `start_date` vacío = día 1 del mes anterior.
 - **01:** Business (`IsBusinessOrder` o CFDI de Amazon) = solo la factura Amazon: con CFDI se vincula (no se timbra), sin CFDI queda en `B2B_SIN_CFDI`. Un CFDI genérico de Amazon espera 72 h (`B2B_GENERICO_ESPERA`) por si llega el nominativo. B2C = lo timbramos nosotros tras 6 días de gracia desde la compra.
-- **02/03:** cobros por settlement; solo contra 105.01.006, salvo las facturas del portal (Public user) desde el 1-oct, que se cobran contra su 105.01.001 (cobro híbrido); los cobros de Business esperan la vinculación del CFDI de Amazon; redondeo hasta $1.00 por factura contra 704.23.001.
+- **Varios CFDI de Amazon en un pedido (PR #107):** se registran todos, uno por comprobante.
+- **02/03:** cobros por settlement; solo contra 105.01.006, salvo las facturas del portal (Public user) desde el 1-oct, que se cobran contra su 105.01.001 (cobro híbrido); los cobros de Business esperan la vinculación del CFDI de Amazon; redondeo hasta $1.00 por factura contra 704.23.001. 02 recupera los settlements que llegan tarde o incompletos, y 03 busca el pago en Odoo antes de aplicarlo (PR #107).
 - **Barrido histórico:** lotes 1 a 3 ejecutados del 15 al 23-dic. Criterios y lo que queda: `test/.../amazon/BARRIDO_DIC_AMAZON.md`.
 - **Autocorrección:** una factura cancelada sin reemplazo reabre la orden (la B2C se reemite con sustitución 04), un cobro que cancela Finanzas se reaplica solo, y los estados de espera (`LIBERACION_PARCIAL`, `B2B_SPLIT_MISMATCH`, `NO_SO_IN_ODOO`…) se reevalúan en cada corrida.
 - **Business** va al diario **AMZB** con su serie-folio (AB-1245), sin forzar la fecha contable (respeta el candado). 01 marca `sale.order.is_amazon_business` para el portal.
 - El envío (C-ENVIO) que 01 agrega a la factura también queda en la SO (`AMZ_ENVIO_EN_SO=1`), salvo si la SO está cancelada.
-- `amz_cierre_mercFacNoEnv_flow` (11): cierre de la 205.06.003, día 2.
+- `amz_cierre_mercFacNoEnv_flow` (11): cierre de la 205.06.003, día 2. ⚠️ Con `seco = true` no asienta, pero puede mandar a Finanzas el correo que dice que el ajuste ya quedó asentado: no usarlo en Kestra hasta corregirlo.
 
 **Datos de Amazon (`somos_reyes`):**
 - `amz_transactions`: cabecera. **La PK incluye `transaction_status`**: la misma venta existe como `DEFERRED` y luego liberada.
@@ -330,7 +337,7 @@ neto = base + iva + amazon_fees + marketplace_vat_principal + marketplace_vat_sh
 
 **Scripts de un solo uso** (`test/.../amazon/`): `12` a `18`, `20`, `21` y `23` a `26` (saneamientos y pruebas de octubre a diciembre) y `30` a `44` (barrido de diciembre). No están en ningún flujo.
 
-**Abierto:** AB-864 y AB-1509 quedaron en borrador por la regla de Odoo ya apagada (§6); los publica 01 al fusionarse el PR #107. SO10189345 (AB-887/890) y SO10201262 (AB-889/897) están en `B2B_SPLIT_MISMATCH` por otro motivo, que corrige el mismo PR.
+**Resultado del 24-dic (PR #107):** 8 facturas en 5 pedidos (AB-864, 887, 889, 890, 897, 1479, 1493 y 1509), todos en `ODOO_B2B_LINKED`.
 
 ---
 
@@ -356,15 +363,17 @@ ML (06) y Walmart (03) usan las mismas cuentas por tipo. En las NC que timbra el
 
 **Corrida en seco:** lanzar el flujo a mano con `dry_run = true`. 07 timbra: probar los cambios con `AMZ_ENTORNO=staging`.
 
+**Promoción de Amazon (PR #100):** el 24-dic se liberaron 86 de las 93 devoluciones retenidas ($245,328.05); 5 esperan su `AUTOPROMO` y 2 están en `MANUAL_REVIEW` (SO10409955 y SO10459085).
+
+**Correo a Finanzas:** `amz_alerta_nc_sin_conciliar_flow`, el día 2 a las 08:00, con las NC sin conciliar.
+
 **Con Finanzas:** contracargos, reclamos A-to-Z y `DisbursementOnlyRefund` esperan motivo (`EN_ESPERA_MOTIVO`); FBA no registra retornos en Odoo. `LabmanLabelRefund` no se mina: no es una devolución al cliente.
 
 ---
 
 # 12. Siguiente frente — Facturación del resto de marketplaces
 
-**Hoy los factura el 1a1** a público general con restricción de OUT, salvo Walmart, que ya tiene flujo propio (ver abajo).
-
-**TikTok, Coppel y muestras de $0 ya tienen flujo propio en la rama `feat/facturacion-marketplaces`**, sin fusionar: `billing_processes/marketplaces/` (`01_mkp_billing.py`, `mkp_sources.py`) y `mkp_billing_flow`. Antes de tocar esos canales, leer ahí `README_MARKETPLACES.md`; no empezar otro desarrollo. La rama también los saca del 1a1. Mientras no se fusione, los sigue facturando el 1a1.
+Walmart, TikTok, Coppel y las muestras de $0 ya tienen flujo propio (ver abajo). **Piso, Mayoreo y Sitioweb los factura el 1a1** a público general con restricción de OUT.
 
 Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama:
 
@@ -377,10 +386,20 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 | Marketplace | Docs de Finanzas (`test/financial/…`) | Datos en `somos_reyes` |
 |---|---|---|
 | **Walmart** (facturación en producción) | `billing_processes/walmart/6. flujo_facturacion_walmart.html`, `credit_note_refund_processes/walmart/7. …` | `wm_financial_transactions_master` (FTM, qué se vendió), `wm_order_line` (UPC), `wm_payments_report` (cobros), `wm_fenix_invoices_report` (crawler, opcional). Además la API de Fénix y la descarga masiva del SAT, que no viven en `somos_reyes` |
-| **TikTok** (en rama) | `tiktok/10. …facturacion…`, `tiktok/11. …devoluciones…` | `tiktok_orders`, `tiktok_order_line`, `tiktok_order_transactions`, `tiktok_statements`, `tiktok_statement_transactions`, `tiktok_financial_transactions_master`, `tiktok_returns`, `tiktok_shop_tokens` (al día) |
-| **Coppel** (en rama) | `coppel/8. …facturacion…`, `coppel/9. …devoluciones…` | `coppel_orders`, `coppel_order_line`, `coppel_financial_transactions_master`, `coppel_refunds`, `coppel_shipments` (al día) |
+| **TikTok** (facturación en producción) | `tiktok/10. …facturacion…`, `tiktok/11. …devoluciones…` | `tiktok_orders`, `tiktok_order_line`, `tiktok_order_transactions`, `tiktok_statements`, `tiktok_statement_transactions`, `tiktok_financial_transactions_master`, `tiktok_returns`, `tiktok_shop_tokens` (al día) |
+| **Coppel** (facturación en producción) | `coppel/8. …facturacion…`, `coppel/9. …devoluciones…` | `coppel_orders`, `coppel_order_line`, `coppel_financial_transactions_master`, `coppel_refunds`, `coppel_shipments` (al día) |
 | **Piso / Mayoreo / Sitioweb** | sin documento | solo Odoo (`odoo_new_pos_order` para piso) |
 | **Elektra / Liverpool** | sin documento | catálogos y envíos; Liverpool con órdenes históricas |
+
+## TikTok, Coppel y muestras de $0 — facturación en producción (desde el 24-dic-2026)
+
+**Referencia completa:** `processes/.../billing_processes/marketplaces/README_MARKETPLACES.md`: reglas, estados, operación y pendientes.
+
+- `mkp_billing_flow` corre `01_mkp_billing.py` tres veces (`MKP=TIKTOK`, `COPPEL`, `MUESTRAS`). Lo que cambia entre fuentes vive en `mkp_sources.py`.
+- Push: timbramos a público general lo que pagó el cliente, haya salida o no. Muestras a $0.01 por pieza.
+- **Primer día (24-dic):** 192 CFDI por $501,500.60 (TikTok 94, Coppel 95, muestras 3), igual a lo pagado. Los asientos no se revisaron en Odoo.
+- Cobros y NC: sin desarrollar.
+- Lo que quedó abierto está en la §13.
 
 ## Walmart — facturación en producción (desde el 7-dic-2026)
 
@@ -418,7 +437,7 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
   - Para encenderlas falta: revisar la corrida en seco en producción, visto bueno de Finanzas y un piloto con `max_nc` bajo (primer timbrado real).
 - El 1a1 sigue excluyendo `Team_Walmart`.
 
-**Preguntas a resolver antes de empezar** (las muestras de $0 ya las decidió Finanzas: ver la rama):
+**Preguntas a resolver antes de empezar:**
 - **Salderos:** ¿debe excluirse? El nombre del filtro del 1a1 no coincide.
 - **Piso:** ¿es POS?
 - **Mayoreo y Sitioweb:** ¿siguen en el 1a1 o pasan al modelo nuevo?
@@ -432,16 +451,19 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 - 🟡 Walmart: barrido 2026 y regla de dobles de 2027 (mismo mes → cancelar; mes posterior → NC), después de su auditoría. Los dobles de 2026 los cancela 07 solo (§12).
 - 🟡 Amazon: estados de cuenta del 30-jul (`27044880571`) y 06-ago (`27172333181`), para validar la deduplicación contra banco.
 - 🟡 Walmart: respuestas para encender las NC (`README_NC_WALMART.md`); cuentas de comisión, envío, killers, WFS y retenciones para los cobros.
+- 🟡 TikTok: OK para facturar 55 ventas del 31-oct ($47,803.91, `LISTA_PREVIA`).
+- 🟡 TikTok, Coppel y muestras: cancelar 19, 1 y 378 facturas que el 1a1 publicó sin CFDI (`FACTURA_SIN_TIMBRE`); el flujo las reemite.
+- 🟡 Amazon: si los AB del barrido histórico se excluyen del cierre de la 205.06.003 del 2-ene. Hoy el código no los excluye.
 - 🟡 Salderos, Piso, Mayoreo y Sitioweb: preguntas al final de la §12.
 
 **Técnicos:**
 - 🔴 Walmart, **25-dic 10:30**: revisar que entren los 120 CFDI que faltan y el borrador FI-5361 (SO10490087). Después, vaciar `WM_SO_PRIMERO` por PR.
-- 🔴 Amazon: fusionar el PR #107 y revisar su primera corrida.
+- 🔴 Amazon: antes del **2-ene 09:00**, corregir el correo de `amz_cierre_mercFacNoEnv_flow` en seco (§10).
 - 🔴 Walmart: el **1-ene** vence la regla de dobles de 2026 (`WM_DOBLES_AUTO_HASTA`) y corre por primera vez el cierre de mes de 04. Revisar esa corrida.
-- 🟡 Fusionar TikTok, Coppel y muestras (PR #106, `feat/facturacion-marketplaces`).
-- 🟡 MeLi: confirmación de Tech para encender `LIGAR_SO`; repaso de sustituciones del 10 al 17-dic (parámetros en el PR #108).
+- 🟡 SO10390187 (Coppel, INV/2026/316336, $100): el PAC la rechaza (CFDI40165) porque la unidad de medida del producto no tiene clave del SAT. SO10491747 (TikTok): en `TOTAL_DIFF`.
+- 🟡 MeLi: confirmación de Tech para encender `LIGAR_SO`; revisar las 2 órdenes sin relación 04 (§9).
 - 🟡 Choques de horario en Odoo (§5).
-- 🟡 IVA al cobro: el 1a1 sigue con el impuesto 38. TikTok y Coppel lo cambian en su rama; faltan Piso, Mayoreo y Sitioweb.
+- 🟡 IVA al cobro: el 1a1 sigue con el impuesto 38 (Piso, Mayoreo y Sitioweb).
 - 🟡 Acceso de lectura a Odoo 15 para el histórico.
 - 🟡 Campos personalizados en `account.move` (admin de Odoo).
 - 🟡 Índices: `amz_transactions(order_id)`, `amz_transaction_items(order_adjustment_item_id)`.
