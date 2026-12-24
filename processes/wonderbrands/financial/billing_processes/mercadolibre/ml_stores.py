@@ -17,6 +17,8 @@ import os
 #   nc_journal_code      -> diario de terceros de las NC de MeLi (06)
 #   nc_cobro_account     -> transitoria del reverso del cobro de una NC (06)
 #   rem_journal_code     -> diario de NC de reembolsos fuera de MeLi (06: doble egreso y retornos)
+#   envio_acordado       -> True si ml_envio_acordado_flow (07) corre para la tienda; si no, una SO con C-ENVIO sin
+#                           facturar se queda en TOTAL_DIFF para que salga en la alerta (02)
 #   team_name            -> equipo de ventas de la tienda en Odoo (06: retornos)
 STORES = {
     '25523702': {
@@ -32,6 +34,7 @@ STORES = {
         'nc_cobro_account': '102.03.001',
         'rem_journal_code': 'MLREM',
         'team_name': 'Team_MercadoLibre',
+        'envio_acordado': True,
     },
     '160190870': {
         'seller_name': 'SOMOS-REYES OFICIALES',
@@ -48,6 +51,7 @@ STORES = {
         'nc_cobro_account': '102.03.007',     # Mercado Pago Oficiales (cuenta transitoria)
         'rem_journal_code': 'MLORM',          # reembolsos fuera de MeLi de Oficiales
         'team_name': 'Team_MercadoLibreOficiales',
+        'envio_acordado': False,
     },
 }
 
