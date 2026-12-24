@@ -27,7 +27,7 @@ import tempfile
 import unittest
 import xmlrpc.client
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Antes de importar los scripts: load_dotenv() no pisa lo que ya esta definido.
 os.environ.update({'WM_ENTORNO': 'staging', 'ODOO_TEST_URL': 'https://simulado.dev.odoo.com',
@@ -176,6 +176,7 @@ class Odoo:
         self.pac = 'cancela'          # 'cancela' | 'rechaza'
         self.falla_post = []          # mensajes de Fault por consumir en action_post
         self.falla_lectura = None     # modelo cuya lectura truena
+        self.falla_timbre = 0         # veces que el PAC no timbra
         self.llamadas = Counter()
 
     def nuevo(self, modelo, **v):
@@ -187,7 +188,7 @@ class Odoo:
         lin = self.nuevo('sale.order.line', name=sku, sequence=10, display_type=False,
                          product_id=[9, f'[{sku}] Producto'], product_uom=[1, 'U'], product_uom_qty=qty,
                          qty_invoiced=0, qty_delivered=qty, price_unit=round(precio / 1.16, 6), discount=0, tax_id=[14])
-        self.nuevo('sale.order', name=nombre, state='sale', team_id=[7, 'Team_Walmart'], invoice_status='to invoice',
+        self.nuevo('sale.order', name=nombre, state='sale', amount_total=qty * precio, team_id=[7, 'Team_Walmart'], invoice_status='to invoice',
                    invoice_ids=[], order_line=[lin], partner_id=[PG, 'PG'], date_order='2026-12-01')
         return lin
 
@@ -242,7 +243,8 @@ class Odoo:
                                          f"nominativo vigente por pedido. Para facturar de nuevo, primero emite la "
                                          f"nota de crédito que revierta esa factura por completo.")
         m['state'] = 'posted'
-        m['invoice_date'] = m['invoice_date'] or 'HOY'
+        m['invoice_date'] = m['invoice_date'] or self.utc[:10]
+        m['l10n_mx_edi_post_time'] = self.utc
 
     def _cumple(self, r, dom):
         def term(c):
@@ -314,6 +316,12 @@ class Odoo:
                 self.nuevo('l10n_mx_edi.document', move_id=i, state='invoice_cancel_requested_failed',
                            message='798 rechazado por el PAC')
             return True
+        if modelo == 'account.move.send.wizard' and metodo == 'action_send_and_print':
+            if self.falla_timbre:
+                self.falla_timbre -= 1
+                raise xmlrpc.client.Fault(1, 'PAC sin servicio')
+            self.t['account.move'][kwargs['context']['active_ids'][0]]['l10n_mx_edi_cfdi_uuid'] = 'WB-NUEVO'
+            return True
         if metodo == 'create':
             return self.nuevo(modelo, **args[0])
         raise NotImplementedError(f'{modelo}.{metodo}')
@@ -353,13 +361,19 @@ class Base(unittest.TestCase):
             for nombre, f in (('OdooModelProxy', lambda: self.odoo), ('validar_entorno', lambda: None),
                               ('cargar_catalogos', lambda o: catalogos),
                               ('conciliar_salida', self.conciliar),
-                              ('ejecutar_sin_retorno', lambda *a: True)):
+                              ('ejecutar_sin_retorno', self.sin_retorno),
+                              ('get_journal_id', lambda *a: 235)):
                 if hasattr(m, nombre):
                     setattr(m, nombre, f)
         m01.llenar_xml_desde_repositorio = lambda db: 0
         m07.m03 = m03
         m07.CARPETA_COPIA = tempfile.mkdtemp()
         self.hoy('2026-12-26 10:30:00')
+
+    def sin_retorno(self, odoo, modelo, metodo, ids):
+        if metodo == 'button_cancel':
+            odoo._cancelar(ids[0])
+        return True
 
     def conciliar(self, odoo, so, inv_id, cuenta):
         self.conciliadas.append(inv_id)
@@ -370,6 +384,7 @@ class Base(unittest.TestCase):
 
     def hoy(self, texto):
         d = datetime.fromisoformat(texto)
+        self.odoo.utc = f'{d + timedelta(hours=6):%Y-%m-%d %H:%M:%S}'
         for m in (wm, m01, m03, m04, m07):
             if hasattr(m, 'HOY_CORRIDA'):
                 m.HOY_CORRIDA = d
@@ -812,6 +827,233 @@ class Dobles(Base):
         self.hoy('2026-12-31 10:30:00')
         self.corre_07()
         self.assertFalse([t for t in self.slack if 'SOLO REPORTA' in t])
+
+
+class TimbradoFallido(Base):
+    def setUp(self):
+        super().setUp()
+        m04.DO_STAMPING = True
+        self.addCleanup(setattr, m04, 'DO_STAMPING', False)
+        self.pedido_wb()
+        self.hoy('2027-01-01 10:30:00')
+
+    def timbres(self):
+        return self.odoo.llamadas['account.move.send.wizard.action_send_and_print']
+
+    def test_se_recupera_el_dia_2_sin_crear_otra_factura(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        self.assertIn('TIMBRADO_FALLIDO', self.db.fila('7001')['error_log'])
+        self.hoy('2027-01-02 10:30:00')
+        self.corre_01_y_04()
+        f = self.db.fila('7001')
+        self.assertEqual((f['status'], f['error_log'], f['cfdi_uuid']), ('WB_INVOICED', None, 'WB-NUEVO'))
+        self.assertEqual(json.loads(f['raw_json'])['resultado']['timbre'], 'OK')
+        self.assertEqual(len(self.odoo.vivas('SO2')), 1)
+        self.corre_01_y_04()
+        self.assertEqual(self.timbres(), 2)   # ya timbrada: no se repite
+
+    def test_el_dia_3_todavia_cabe_en_las_72_horas(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        self.hoy('2027-01-03 10:30:00')
+        self.corre_01_y_04()
+        self.assertEqual(self.db.fila('7001')['cfdi_uuid'], 'WB-NUEVO')
+
+    def test_limite_real(self):
+        def limite(fecha, hora):
+            return str(m04.limite_timbrado({'invoice_date': fecha, 'l10n_mx_edi_post_time': hora}))
+        self.assertEqual(limite('2027-01-10', '2027-01-10 16:30:00'), '2027-01-13 10:10:00')   # normal, 10:30 CDMX
+        self.assertEqual(limite('2026-12-31', '2027-01-01 16:30:00'), '2027-01-03 23:39:59')   # cierre
+        self.assertEqual(limite('2026-12-31', False), '2027-01-02 23:40:00')
+
+    def test_no_timbra_pasadas_las_72_horas_y_avisa(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        self.hoy('2027-01-04 10:30:00')
+        self.corre_01_y_04()
+        self.assertEqual(self.timbres(), 1)
+        self.assertIn('timbrado_fuera_de_72h=1', self.slack[-1])
+
+    def test_si_odoo_ya_tiene_uuid_solo_lo_anota(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        self.odoo.vivas('SO2')[0]['l10n_mx_edi_cfdi_uuid'] = 'WB-TARDE'
+        self.corre_01_y_04()
+        self.assertEqual((self.db.fila('7001')['cfdi_uuid'], self.timbres()), ('WB-TARDE', 1))
+
+    def test_si_el_cliente_pidio_a_walmart_no_se_timbra(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        self.db.poner('PRECFDI:9', 'RECIBIDO', mkp='WALMART_FENIX', raw_json={'cfdiid': 9, 'orderno': '7001'})
+        self.corre_01_y_04()
+        self.assertEqual(self.timbres(), 1)
+
+    def test_si_finanzas_ya_la_facturo_a_mano_no_se_timbra(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        lin = next(iter(self.odoo.t['sale.order.line']))
+        self.odoo.factura('SO2', CLIENTE, lin, 1, self.PRECIO, uuid='MANUAL', nombre='INV/MANUAL')
+        self.hoy('2027-01-02 10:30:00')
+        self.corre_01_y_04()
+        self.assertEqual(self.timbres(), 1)
+        self.assertIn('INV/MANUAL', self.db.fila('7001')['error_log'])
+        self.assertEqual(self.db.fila('7001')['retry_count_loader'], 0)
+
+    def test_si_no_se_puede_revalidar_no_se_timbra(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        self.odoo.falla_lectura = 'sale.order'
+        self.corre_01_y_04()
+        self.assertEqual(self.timbres(), 1)
+
+    def test_si_hay_un_cfdi_sin_ligar_que_podria_ser_suyo_no_se_timbra(self):
+        self.odoo.falla_timbre = 1
+        self.corre_01_y_04()
+        self.db.poner('CFDI:S', 'SIN_LIGAR', mkp='WALMART_FENIX', cfdi_uuid='S',
+                      raw_json={'fecha': '2026-12-29T10:00:00', 'total': self.PRECIO, 'cantidad': 1, 'upc': '111'})
+        self.corre_01_y_04()
+        self.assertEqual(self.timbres(), 1)
+
+    def test_resto_con_peticion_nueva_no_se_timbra(self):
+        lin = self.odoo.so('SO1', 'SKU1', 2, self.PRECIO)
+        self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, ref='AUTOINV:SO1:U1', uuid='U1')
+        self.db.poner('9:U1', 'WM_LINKED', cfdi_uuid='U1', odoo_so_name='SO1', raw_json={})
+        self.db.poner('9:RESTO', 'PENDING_WB_INVOICE', odoo_so_name='SO1', total_amount=self.PRECIO, raw_json={
+            'tipo': 'WB', 'parcial': True, 'order_date': '2026-12-10 10:00:00', 'uuids_walmart': ['U1'],
+            'lineas': [{'iderp': '9-1', 'sku': 'SKU1', 'quantity': 1, 'price_amount': self.PRECIO}], 'n_peticiones': 1})
+        self.db.poner('PRECFDI:1', 'RECIBIDO', mkp='WALMART_FENIX', raw_json={'cfdiid': 1, 'orderno': '9', 'iderp': '9-1'})
+        self.odoo.falla_timbre = 2
+        self.corre_01_y_04()
+        antes = self.timbres()
+        self.db.con.execute("UPDATE control SET retry_count_loader = 3 WHERE mkp_order_id = '7001'")
+        self.db.poner('PRECFDI:2', 'RECIBIDO', mkp='WALMART_FENIX', raw_json={'cfdiid': 2, 'orderno': '9', 'iderp': '9-1'})
+        self.corre_01_y_04()
+        self.assertEqual(self.timbres(), antes)
+        self.assertIn('otra pieza', self.db.fila('9:RESTO')['error_log'])
+        self.db.con.execute("DELETE FROM control WHERE mkp_order_id = 'PRECFDI:2'")
+        self.corre_01_y_04()   # sin peticion nueva si se timbra: la de Walmart (U1) no estorba
+        self.assertEqual(self.db.fila('9:RESTO')['cfdi_uuid'], 'WB-NUEVO')
+
+    def test_publicada_sin_registrar_se_timbra_en_la_misma_corrida(self):
+        """Odoo publico y la lectura siguiente fallo."""
+        original = self.odoo._publicar
+
+        def publicar(i):
+            original(i)
+            self.odoo.falla_lectura = 'account.move'
+        self.odoo._publicar = publicar
+        self.corre_01_y_04()
+        self.assertEqual(self.db.fila('7001')['status'], 'ERROR')
+        self.odoo.falla_lectura, self.odoo._publicar = None, original
+        self.hoy('2027-01-02 10:30:00')
+        self.corre_01_y_04()
+        f = self.db.fila('7001')
+        self.assertEqual((f['status'], f['error_log'], f['cfdi_uuid']), ('WB_INVOICED', None, 'WB-NUEVO'))
+        inv = self.odoo.vivas('SO2')
+        self.assertEqual((len(inv), inv[0]['l10n_mx_edi_post_time']), (1, '2026-12-31 23:59:59'))
+
+    def test_corrida_cortada_entre_publicar_y_timbrar(self):
+        """Sin reintentos contados: la fila vuelve de PROCESSING."""
+        def se_corta(*a):
+            raise KeyboardInterrupt
+        original, m04.timbrar = m04.timbrar, se_corta
+        self.addCleanup(setattr, m04, 'timbrar', original)
+        with self.assertRaises(KeyboardInterrupt):
+            self.corre_01_y_04()
+        m04.timbrar = original
+        self.db.con.execute("UPDATE control SET processed_at = datetime('now', '-1 days') WHERE mkp_order_id = '7001'")
+        self.hoy('2027-01-02 10:30:00')
+        self.corre_01_y_04()
+        f = self.db.fila('7001')
+        self.assertEqual((f['status'], f['cfdi_uuid'], len(self.odoo.vivas('SO2'))), ('WB_INVOICED', 'WB-NUEVO', 1))
+
+    def test_deja_de_intentar_al_tercero(self):
+        self.odoo.falla_timbre = 99
+        for _ in range(6):
+            self.corre_01_y_04()
+        self.assertEqual(self.timbres(), 4)   # la emision y 3 reintentos
+
+
+class ReglaVencida(Base):
+    def setUp(self):
+        super().setUp()
+        self.lin, self.k = self.pedido_wm(piezas=1, status='DOBLE_CFDI')
+        self.hoy('2027-01-01 10:30:00')
+
+    def doble(self, cfdi_state):
+        return self.odoo.t['account.move'][self.odoo.factura(
+            'SO1', PG, self.lin, 1, self.PRECIO, ref='AUTOINV:SO1', uuid='PG-1', nombre='INV/1', cfdi_state=cfdi_state)]
+
+    def test_termina_la_cancelacion_que_el_sat_ya_acepto(self):
+        m = self.doble('cancel')
+        m03.main()
+        self.corre_07()
+        self.assertEqual((m['state'], self.estados(self.k)), ('cancel', ['WM_LINKED']))
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+
+    def test_una_en_tramite_sigue_en_tramite(self):
+        m = self.doble('cancel_requested')
+        self.corre_07()
+        self.assertEqual((m['state'], self.estados(self.k)), ('posted', ['DOBLE_CFDI']))
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+
+    def test_no_pide_ninguna_nueva(self):
+        m = self.doble('sent')
+        self.corre_07()
+        self.assertEqual(m['state'], 'posted')
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+
+
+class VentasFueraDeLaVentana(Base):
+    def enero(self, texto):
+        self.addCleanup(setattr, m01, 'WM_START_DATE', m01.WM_START_DATE)
+        m01.WM_START_DATE = '2026-12-01'
+        self.hoy(texto)
+        self.corre_01_y_04()
+
+    def test_noviembre_abierto_se_sigue_revisando_en_enero(self):
+        self.pedido_wb(peticion='NUEVO', fecha='2026-11-30 18:00:00', publicada='2026-12-31 09:00:00')
+        self.hoy('2026-12-31 10:30:00')
+        self.corre_01_y_04()
+        self.assertEqual(self.db.fila('7001')['status'], 'RECLASIFICAR')
+        self.enero('2027-01-01 10:30:00')
+        self.assertEqual(self.db.fila('7001')['status'], 'WB_INVOICED')
+        self.assertEqual(self.odoo.vivas('SO2')[0]['invoice_date'], '2027-01-01')
+
+    def test_no_barre_el_historico(self):
+        for pedido, fecha in (('7002', '2026-08-10 10:00:00'), ('7003', '2026-11-10 10:00:00')):
+            self.pedido_wb(so='SO' + pedido, pedido=pedido, fecha=fecha)
+        self.db.poner('7002', 'NO_SO', raw_json={'order_date': '2026-08-10 10:00:00'})   # anterior al arranque
+        self.enero('2027-01-01 10:30:00')
+        self.assertEqual(self.db.fila('7002')['status'], 'NO_SO')
+        self.assertIsNone(self.db.fila('7003'))   # sin fila abierta no se trae
+
+
+class DoblesSinFila(Base):
+    def venta(self, total_pg, piezas=1):
+        lin = self.odoo.so('SO5', 'SKU1', piezas, self.PRECIO)
+        fi = self.odoo.factura('SO5', CLIENTE, lin, 1, self.PRECIO, uuid='W', nombre='FI-1')
+        self.odoo.t['account.move'][fi]['journal_id'] = [235, 'WALM']
+        return self.odoo.factura('SO5', PG, lin, 1, total_pg, uuid='P', nombre='INV/5')
+
+    def test_se_reporta_y_no_se_cancela(self):
+        inv = self.venta(self.PRECIO)
+        self.corre_07()
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+        self.assertIn('1 factura(s) a publico general vivas por $1,160.00', self.slack[-1])
+
+    def test_factura_parcial_no_es_doble(self):
+        self.venta(self.PRECIO, piezas=2)
+        self.corre_07()
+        self.assertEqual(self.slack, [])
+
+    def test_revertida_con_nc_no_es_doble(self):
+        inv = self.venta(self.PRECIO)
+        self.odoo.t['account.move'][inv]['payment_state'] = 'reversed'
+        self.corre_07()
+        self.assertEqual(self.slack, [])
 
 
 if __name__ == '__main__':

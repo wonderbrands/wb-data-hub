@@ -23,8 +23,8 @@ Reporte de control del flujo de Walmart. SOLO LECTURA.
      archivos actuales: 'Marketplace Reference' (autofacturacion.csv) o
      'so_name' (facturacion_global.csv).
 
-Escribe un CSV con el detalle en WM_REPORTE_DIR (por defecto, esta carpeta) y
-manda el resumen a Slack.
+Escribe un CSV con el detalle en WM_REPORTE_DIR (por defecto, esta carpeta;
+Kestra lo publica en Outputs de la ejecucion) y manda el resumen a Slack.
 """
 
 import os
@@ -39,7 +39,7 @@ if _dir not in sys.path:
     sys.path.append(_dir)
 
 from _wm_common import (configurar_log, log, banner, notify_slack, get_db_connection,
-                        frescura_fenix, frescura_ftm, TBL_BILLING, MARKETPLACE, HOY_CORRIDA,
+                        frescura_fenix, frescura_ftm, TBL_BILLING, MARKETPLACE, HOY_CORRIDA, KESTRA_EXECUTION_ID,
                         ST_DOBLE_CFDI, ST_TOTAL_DIFF, ST_XML_INVALIDO, ST_ERROR, ST_NO_SO,
                         ST_SO_DUPLICADA, ST_SO_OTRO_EQUIPO, ST_SO_CANCELADA, ST_ORDEN_MIXTA,
                         ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_RECLASIFICAR, ST_PENDING_WM_XML,
@@ -384,7 +384,8 @@ def main():
                f"SAT: {total_sat} CFDI de Walmart, {completitud['en_odoo']} en Odoo, "
                f"{completitud['ligado_sin_factura']} ligados sin factura | "
                f"peticiones con error={fuente.get('PRECFDI/CON_ERROR', 0)} nuevas={fuente.get('PRECFDI/NUEVO', 0)} | "
-               f"atencion: " + (', '.join(f"{s}={n}" for s, n in sorted(por_estado.items())) or 'nada'))
+               f"atencion: " + (', '.join(f"{s}={n}" for s, n in sorted(por_estado.items())) or 'nada')
+               + f" | detalle: {os.path.basename(nombre)} en Outputs de la ejecucion {KESTRA_EXECUTION_ID}")
     log.info(resumen)
     notify_slack(resumen)
     # Alerta aparte para Data cuando las tablas de Walmart fallan algun control.
