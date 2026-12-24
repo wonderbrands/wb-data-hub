@@ -1,0 +1,96 @@
+id: amz_alerta_nc_sin_conciliar_flow
+namespace: wonderbrands.financial.credit_note_refund_processes.amazon
+description: |
+  Amazon: correo a Finanzas, en cada cierre, con las notas de crédito publicadas
+  que siguen sin conciliar (antigüedad, saldo y motivo). Corre 08 en seco: solo
+  lee Odoo y MySQL, no concilia nada. Sin NC abiertas, no sale correo.
+
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  scripts: "processes/wonderbrands/financial/credit_note_refund_processes/amazon"
+  # Los mismos de amz_alerta_sat_flow (Jero, 26-nov). Finanzas confirma la lista.
+  destinatarios: "carlos.hinojosa@wonderbrands.co, jeronimo@wonderbrands.co, luisgonzalez@wonderbrands.co, rodrigo@somos-reyes.com"
+  copia: "sergio@wonderbrands.co"
+
+tasks:
+  - id: working_env_nc_abiertas
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: nc_abiertas
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT30M
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+        env:
+          AMZ_ENTORNO: "prod"
+          AMZ_REFUNDS_DRY_RUN: "true"   # solo lectura: no quitar
+          AMZ_NC_CORREO_DIR: "."
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+        commands:
+          - "python {{ vars.scripts }}/08_loader_amz_refund_payments.py"
+        outputFiles:
+          - "nc_sin_conciliar.csv"
+          - "email_body_nc.html"
+
+      # Sin NC abiertas el script no escribe archivos y el correo no sale (allowFailure).
+      - id: enviar_nc_abiertas
+        type: io.kestra.plugin.email.MailSend
+        allowFailure: true
+        host: smtp.gmail.com
+        port: 587
+        transportStrategy: SMTP_TLS
+        username: "{{ secret('SMTP_USERNAME') }}"
+        password: "{{ secret('SMTP_PASSWORD') }}"
+        from: "data@wonderbrands.co"
+        to: "{{ vars.destinatarios }}"
+        cc: "{{ vars.copia }}"
+        subject: "Amazon: notas de crédito sin conciliar (cierre)"
+        htmlTextContent: |
+          {{ read(outputs.nc_abiertas.outputFiles['email_body_nc.html']) }}
+        attachments:
+          - name: "nc_amazon_sin_conciliar.csv"
+            uri: "{{ outputs.nc_abiertas.outputFiles['nc_sin_conciliar.csv'] }}"
+
+triggers:
+  # Día 2 de cada mes, 08:00 CDMX: con el mes ya facturado y cobrado (corridas del
+  # día 1 y la de 02:30 del día 2) y antes del cierre de la 205.06.003 (09:00).
+  - id: cierre_mensual
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 8 2 * *"
+    timezone: America/Mexico_City
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en el correo de NC de Amazon sin conciliar* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
+      }
