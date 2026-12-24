@@ -502,6 +502,8 @@ class VariosCfdiPorPedido(Base):
         _, nuevas = self.pedido_wm(so='SO1', pedido='6001', piezas=2, status='WM_NOMINATIVA_UNICA')
         _, error = self.pedido_wm(so='SO2', pedido='6002', piezas=2, status='ERROR')
         _, urgente = self.pedido_wm(so='SO3', pedido='6003', piezas=2, status='ERROR')
+        self.db.con.execute("UPDATE control SET retry_count_loader = 1 WHERE status = 'ERROR'")
+        self.db.con.execute("UPDATE control SET status = 'PENDING_WM_LINK' WHERE mkp_order_id = ?", (error[0],))   # 01
         self.addCleanup(setattr, m03, 'MAX_FACTURAS', m03.MAX_FACTURAS)
         self.addCleanup(setattr, m03, 'SO_PRIMERO', m03.SO_PRIMERO)
         m03.MAX_FACTURAS, m03.SO_PRIMERO = 3, {'SO3'}

@@ -46,8 +46,8 @@ Por cada fila:
   7. 205.06.003 contra la salida y chatter.
 
 Variables: WM_ENTORNO, WM_MAX_FACTURAS, WM_SO_PRIMERO (SO separadas por
-coma que se toman antes que las demas). Orden: esas SO, los ERROR (tienen un
-borrador esperando en Odoo) y el resto, siempre por antiguedad de la fila.
+coma que se toman antes que las demas). Orden: esas SO, las filas con un intento
+fallido (suelen tener un borrador esperando en Odoo) y el resto, siempre por antiguedad de la fila.
 """
 
 import os
@@ -94,7 +94,8 @@ def fetch_pendientes(db):
     ventana) y los WM_NOMINATIVA_UNICA, que no gastan reintentos."""
     cur = db.cursor(dictionary=True)
     cur.execute(f"""
-        SELECT id, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json, xml_data, status
+        SELECT id, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json, xml_data, status,
+               retry_count_loader
         FROM {TBL_BILLING}
         WHERE marketplace = %s
           AND ((COALESCE(retry_count_loader, 0) < %s
@@ -106,7 +107,8 @@ def fetch_pendientes(db):
     filas = cur.fetchall()
     cur.close()
     # Con WM_MAX_FACTURAS importa quien entra primero (sort conserva el orden por id).
-    filas.sort(key=lambda f: 0 if f['odoo_so_name'] in SO_PRIMERO else 1 if f['status'] == ST_ERROR else 2)
+    # 01 devuelve a pendiente los ERROR de su ventana: se reconocen por el contador.
+    filas.sort(key=lambda f: 0 if f['odoo_so_name'] in SO_PRIMERO else 1 if f['retry_count_loader'] else 2)
     return filas
 
 
