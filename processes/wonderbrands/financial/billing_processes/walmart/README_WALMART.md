@@ -146,7 +146,7 @@ Los tres secrets tienen que existir antes de activar el flujo: `secret()` falla 
 
 **Pedidos con varios CFDI de Walmart.** Walmart timbra un CFDI por pieza. Del ~17 al 24-dic-2026 Odoo rechazó publicar una segunda factura nominativa en la misma SO; esa regla ya está apagada. Dejó 74 filas con borrador y 121 sin él.
 - **24-dic, primera corrida con el PR #103:** 74 facturas publicadas en WALM ($111,649.06), todas con diferencia $0.00 contra el CFDI: 73 de los 74 borradores y 1 de los 121. De ellas, 24 no tienen salida de almacén registrada, así que su 205.06.003 sigue abierta.
-- **Queda un borrador:** SO10490087 ($1,999.00), en `ERROR` porque ya existe otro asiento con ese nombre. Le queda un intento.
+- **Queda un borrador:** FI-5361 de SO10490087 ($1,999.00), en `ERROR` porque ya existe otro asiento con ese nombre. Le queda un intento.
 - **Quedan 120 en `WM_NOMINATIVA_UNICA`** (56 SO, $192,912.91): las toma la corrida del 25-dic a las 10:30.
 - Entran con la fecha de su CFDI. No se publican a mano. Si Odoo vuelve a rechazar, no se evade quitando la SO ni cambiando el receptor.
 - `WM_SO_PRIMERO` (SO10098173 y SO10146639 van primero en la cola) ya se puede vaciar en el YAML: FI-3075, 3076, 3078 y 3281 están en `WM_LINKED`.
