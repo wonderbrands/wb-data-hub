@@ -5,16 +5,23 @@ Emite (y en produccion timbra) la factura de las ventas de Walmart que el
 cliente NO facturo con Walmart: una factura por SO, a publico en general
 (XAXX010101000), CxC 105.01.007, sin restriccion de OUT.
 
-Toma las filas PENDING_WB_INVOICE. Candados, en orden:
+Toma las filas PENDING_WB_INVOICE y las ERROR con menos de 3 intentos (un fallo
+pasajero del dia 1 se reintenta el dia 2, dentro de las 72 h). Un reintento pasa
+por los mismos candados y, antes de crear, busca en Odoo la factura del intento
+anterior: el borrador se retoma y la publicada se da por hecha. Candados, en orden:
 
   A. FENIX AL DIA (fail-closed). Si la ultima corrida completa del ETL de la
      API de Fenix (00b, marca ETL:ULTIMA_CORRIDA) tiene mas de
      WM_FENIX_MAX_HORAS, no se emite NADA: no sabriamos si el cliente pidio
      factura a Walmart y saldria un doble CFDI. Ya no depende del crawler.
   B. ULTIMA MIRADA A FENIX. Justo antes de emitir se buscan, por las ordenes
-     del lote, peticiones de factura de la API (filas PRECFDI / BLOQUEADO de
-     cualquier estado) y filas del crawler. Si aparece cualquiera, la orden
-     pasa a RECLASIFICAR y no se emite. Si la consulta falla, se aborta.
+     del lote, peticiones de factura de la API (filas PRECFDI / BLOQUEADO) y
+     filas del crawler. Si aparece alguna, la orden pasa a RECLASIFICAR y no se
+     emite. Unica excepcion (Finanzas, 7 y 9-dic): con el mes de la venta ya
+     cerrado no estorba una peticion CON_ERROR, ni una NUEVO publicada hace mas
+     de WM_FENIX_NUEVO_HORAS (sin atender; una mas reciente esta viva: Fenix
+     timbra en tandas). Una RECIBIDO, BLOQUEADO o de otro estado siempre
+     detiene la orden. Si la consulta falla, se aborta.
   B2. CFDI DE WALMART SIN LIGAR. La API de Fenix no lista todas las peticiones
      (el pedido 600000121084541 tiene CFDI vigente y no sale en la API). Si en
      el repositorio hay un CFDI de Walmart SIN_LIGAR timbrado entre la venta y
@@ -61,7 +68,7 @@ la API de Fenix tiene mas peticiones de la orden que cuando 01 armo la fila, el
 cliente pidio otra pieza: RECLASIFICAR.
 
 Variables: WM_ENTORNO, WM_MAX_FACTURAS, WM_GRACE_DAYS, WM_FENIX_MAX_HORAS,
-WM_DIAS_CIERRE_MES, WM_PUSH_DESDE (primer dia de venta con fecha normal).
+WM_FENIX_NUEVO_HORAS, WM_DIAS_CIERRE_MES, WM_PUSH_DESDE (primer dia de venta con fecha normal).
 """
 
 import os
@@ -92,7 +99,8 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, notify_sla
                         ST_RECLASIFICAR, ST_ERROR, ST_BORRADOR_AJENO, ST_SO_INCOMPLETA,
                         sku_de_producto, mismo_sku, descuento_con_iva,
                         cfdis_cliente_cancelados, ST_WM_BACKLOG, ST_WM_LINKED,
-                        peticiones_por_orden, normalizar_uuid, SUFIJO_RESTO)
+                        peticiones_por_orden, normalizar_uuid, SUFIJO_RESTO,
+                        MAX_REINTENTOS, PRE_CON_ERROR, PRE_NUEVO)
 
 GRACE_DAYS = int(os.getenv('WM_GRACE_DAYS', '7'))
 # Arranque del 7-dic-2026: noviembre lo timbro el proceso manual (hotfix, con
@@ -100,17 +108,22 @@ GRACE_DAYS = int(os.getenv('WM_GRACE_DAYS', '7'))
 # emite con fecha del dia (Finanzas, 9-dic, punto 2). Vacio = sin corte.
 PUSH_DESDE = os.getenv('WM_PUSH_DESDE', '').strip()
 FENIX_MAX_HORAS = float(os.getenv('WM_FENIX_MAX_HORAS', '48'))
+NUEVO_HORAS = float(os.getenv('WM_FENIX_NUEVO_HORAS', '24'))
 B2_DIAS = int(os.getenv('WM_B2_DIAS', '7'))   # 0 = candado B2 apagado
 
 
 def fetch_pendientes(db):
     cur = db.cursor(dictionary=True)
+    # Las filas de CFDI de Walmart en ERROR (con cfdi_uuid) son de 03.
     cur.execute(f"""
-        SELECT id, mkp_order_id, odoo_so_name, total_amount, raw_json
+        SELECT id, mkp_order_id, odoo_so_name, total_amount, raw_json, status, retry_count_loader
         FROM {TBL_BILLING}
-        WHERE marketplace = %s AND status = %s AND retry_count_loader < 3
+        WHERE marketplace = %s AND COALESCE(retry_count_loader, 0) < %s
+          AND (status = %s
+               OR (status = %s AND cfdi_uuid IS NULL
+                   AND JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.tipo')) = 'WB'))
         ORDER BY id ASC
-    """, (MARKETPLACE, ST_PENDING_WB))
+    """, (MARKETPLACE, MAX_REINTENTOS, ST_PENDING_WB, ST_ERROR))
     filas = cur.fetchall()
     cur.close()
     for f in filas:
@@ -135,23 +148,49 @@ def fecha_y_turno(fila):
     return True, None, ('MES_ANTERIOR_FUERA_DE_CIERRE' if mes_anterior else 'NORMAL')
 
 
-def ordenes_con_fenix(db, pedidos):
-    """Ultima mirada a Fenix: ordenes con peticion de factura en la API (00b) o
-    con fila en el crawler. Lanza si falla (fail-closed)."""
-    con_fila = set()
-    buscados = set(pedidos)
+def peticion_detiene(estado, publicada, mes_cerrado):
+    """True si una peticion de factura a Walmart impide facturar la orden a
+    publico general (candado B). Ante la duda, detiene."""
+    if not mes_cerrado:
+        return True
+    if estado == PRE_CON_ERROR:
+        return False
+    if estado == PRE_NUEVO and publicada:
+        try:
+            return a_datetime(publicada) > ahora_cdmx() - timedelta(hours=NUEVO_HORAS)
+        except ValueError:
+            return True
+    return True
+
+
+def ordenes_con_fenix(db, filas):
+    """Ultima mirada a Fenix: {pedido: estado} de las ordenes con una peticion de
+    factura que detiene la emision, en la API (00b) o en el crawler. Lanza si
+    falla (fail-closed)."""
+    cerrado = {}   # pedido -> True si todas sus ventas son de un mes ya cerrado
+    for f in filas:
+        pedido = f['mkp_order_id'].split(':', 1)[0]
+        cerrado[pedido] = cerrado.get(pedido, True) and a_datetime(f['raw']['order_date']) < inicio_de_mes()
+    detienen = {}
     cur = db.cursor()
-    cur.execute(f"""SELECT JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.orderno')) FROM {TBL_BILLING}
+    cur.execute(f"""SELECT JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.orderno')), status,
+                           JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.fechapublicacion')) FROM {TBL_BILLING}
                     WHERE marketplace = %s AND (mkp_order_id LIKE 'PRECFDI:%%' OR mkp_order_id LIKE 'BLOQUEADO:%%')""",
                 (MKP_FENIX,))
-    con_fila.update(r[0] for r in cur.fetchall() if r[0] in buscados)
-    for chunk in lotes(pedidos, 500):
-        cur.execute(f"""SELECT DISTINCT pedido FROM somos_reyes.wm_fenix_invoices_report
+    for pedido, estado, publicada in cur.fetchall():
+        publicada = None if publicada in (None, '', 'null') else str(publicada).replace('T', ' ')
+        if pedido in cerrado and peticion_detiene(estado, publicada, cerrado[pedido]):
+            detienen[pedido] = estado
+    for chunk in lotes(sorted(cerrado), 500):
+        cur.execute(f"""SELECT DISTINCT pedido, estado_cfdi FROM somos_reyes.wm_fenix_invoices_report
                         WHERE tipo_documento = 'I' AND pedido IN ({','.join(['%s'] * len(chunk))})""",
                     tuple(chunk))
-        con_fila.update(r[0] for r in cur.fetchall())
+        for pedido, estado in cur.fetchall():
+            # ERROR y NUEVO del crawler son la misma peticion que ya se vio en la API.
+            if not (cerrado.get(pedido) and estado in ('ERROR', 'NUEVO')):
+                detienen[pedido] = f"crawler {estado}"
     cur.close()
-    return con_fila
+    return detienen
 
 
 def cfdi_sin_ligar_posible(db, filas):
@@ -252,6 +291,20 @@ def procesar(odoo, db, fila, fecha, catalogos, stats):
         uuids_wm = {normalizar_uuid(u) for u in raw.get('uuids_walmart') or []}
         otras = [f for f in otras if normalizar_uuid(f.get('l10n_mx_edi_cfdi_uuid')) not in uuids_wm
                  and not (f.get('ref') or '').startswith(f"{ref}:")]
+    # Reintento de un ERROR: la corrida anterior si alcanzo a publicar la factura.
+    if fila['retry_count_loader'] and len(otras) == 1 and otras[0].get('ref') == ref \
+            and otras[0]['state'] == 'posted':
+        uuid_wb = normalizar_uuid(otras[0].get('l10n_mx_edi_cfdi_uuid'))
+        sin_timbre = DO_STAMPING and not uuid_wb
+        update_fila(db, rid, ST_WB_INVOICED,
+                    'TIMBRADO_FALLIDO: publicada en un intento anterior y sin UUID' if sin_timbre else None,
+                    cfdi_uuid=uuid_wb, facturas=[resumen_factura(otras[0])],
+                    extra_json={'timbre': 'FALLIDO' if sin_timbre else 'OK' if uuid_wb else 'APAGADO',
+                                'total_odoo': a_float(otras[0]['amount_total']),
+                                'total_walmart': a_float(fila['total_amount'])})
+        if sin_timbre:
+            stats['timbrado_fallido'] += 1
+        return 'adoptada'
     if otras and all(f['state'] == 'draft' for f in otras):
         update_fila(db, rid, ST_BORRADOR_AJENO,
                     'La SO tiene un borrador sin CFDI de otro proceso: cancelarlo',
@@ -283,6 +336,13 @@ def procesar(odoo, db, fila, fecha, catalogos, stats):
     if propias_borrador:
         inv_id = propias_borrador[0]['id']
         stats['retomadas'] += 1
+        # El borrador puede traer la fecha de otro dia (cierre de mes): se le pone
+        # la que toca hoy. Sin fecha, Odoo pone la del dia al publicar.
+        leida = odoo.execute_kw('account.move', 'read', [[inv_id]],
+                                {'fields': ['invoice_date']})[0]['invoice_date']
+        toca = fecha or (f"{HOY_CORRIDA:%Y-%m-%d}" if leida else None)
+        if toca and str(leida) != toca:
+            odoo.execute_kw('account.move', 'write', [[inv_id], {'invoice_date': toca, 'date': toca}])
     else:
         # --- F. TOTAL ---
         estimado = total_estimado(comandos)
@@ -450,11 +510,12 @@ def main():
         return f['mkp_order_id'].endswith(SUFIJO_RESTO)
     normales = [(f, fecha) for f, fecha in turno if not es_resto(f)]
     restos = [(f, fecha) for f, fecha in turno if es_resto(f)]
-    con_fenix = ordenes_con_fenix(db, sorted({pedido_de(f) for f, _ in normales})) if normales else set()
+    con_fenix = ordenes_con_fenix(db, [f for f, _ in normales]) if normales else {}
     for f, _ in normales:
         if pedido_de(f) in con_fenix:
             update_fila(db, f['id'], ST_RECLASIFICAR,
-                        'Fenix tiene fila para la orden: el cliente pidio factura a Walmart.')
+                        f"Fenix tiene fila para la orden ({con_fenix[pedido_de(f)]}): el cliente pidio "
+                        f"factura a Walmart.")
             stats['reclasificadas'] += 1
     turno = [(f, fecha) for f, fecha in normales if pedido_de(f) not in con_fenix]
     # Fila RESTO: la orden ya tiene peticiones (las de sus CFDI de Walmart); solo
@@ -493,7 +554,7 @@ def main():
         if fecha and ahora_cdmx() >= limite_72h():
             log.error('Se alcanzo el limite de 72 h del cierre de mes: se detiene la corrida.')
             break
-        if not claim(db, f['id'], ST_PENDING_WB):
+        if not claim(db, f['id'], f['status']):
             continue
         try:
             resultado = procesar(odoo, db, f, fecha, catalogos, stats)
