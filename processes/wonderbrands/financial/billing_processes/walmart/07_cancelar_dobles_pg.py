@@ -37,6 +37,12 @@ recuerda en la fila CANCELACION:<factura> (marketplace WALMART_DOBLES) y en el
 documento CFDI de Odoo. Para insistir: --pedidos o --autorizadas.
 Al vencer la regla, si hay dobles avisa por Slack que solo esta reportando.
 
+Dobles sin fila DOBLE_CFDI (Finanzas, F-140 h): si la venta ya tenia el CFDI de
+Walmart en Odoo cuando se armo la tabla, nunca paso por 03 y 07 no la veia. Se
+buscan en Odoo las SO con factura en WALM y ademas otra viva a publico general,
+cuando entre las dos suman mas que la SO. SOLO SE REPORTAN (DOBLE_SIN_FILA): las
+cancela Finanzas o el barrido.
+
 Uso:
   simulacion (por defecto) | --aplicar | --limite N | --pedidos a,b
   --autorizadas archivo: solo esas facturas (lista de Finanzas), aun fuera de
@@ -69,7 +75,8 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, get_db_con
                         TBL_BILLING, MARKETPLACE, ENTORNO, IDEMPOTENCY_PREFIX, RFC_EMISOR,
                         PARTNER_ID_PUBLICO_GENERAL, TOLERANCIA_TOTAL, TOLERANCIA_CUADRE_CFDI,
                         DESCUENTO_WALMART, MAX_FACTURAS, ST_DOBLE_CFDI, ST_WM_LINKED,
-                        ST_NOMINATIVA_UNICA, EXCEPCION_NOMINATIVA, RFC_GENERICOS, nominativas_vivas)
+                        ST_NOMINATIVA_UNICA, EXCEPCION_NOMINATIVA, RFC_GENERICOS, nominativas_vivas,
+                        JOURNAL_WALMART_CODE, get_journal_id, lotes)
 import _sat_descarga as sat
 
 m03 = importlib.import_module('03_wm_loader_pull')
@@ -349,6 +356,40 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=False, rechazadas=
     return ajenas, por_importar, None
 
 
+def dobles_sin_fila(odoo, excluir):
+    """Renglones de reporte de los dobles vivos en Odoo que no estan en la tabla
+    como DOBLE_CFDI. Solo lectura. Una factura parcial (CFDI de Walmart por unas
+    piezas y publico general por el resto) no pasa del total de la SO."""
+    vivas = [('move_type', '=', 'out_invoice'), ('state', '=', 'posted'), ('payment_state', '!=', 'reversed')]
+    campos = {'fields': ['name', 'invoice_origin', 'amount_total', 'invoice_date']}
+    walm = defaultdict(list)
+    for f in odoo.execute_kw('account.move', 'search_read',
+                             [vivas + [('journal_id', '=', get_journal_id(odoo, JOURNAL_WALMART_CODE))]], campos):
+        so = (f['invoice_origin'] or '').strip()
+        if so and so not in excluir:
+            walm[so].append(f)
+    salida = []
+    for bloque in lotes(sorted(walm), 200):
+        pg = odoo.execute_kw('account.move', 'search_read',
+                             [vivas + [('partner_id', '=', PARTNER_ID_PUBLICO_GENERAL),
+                                       ('invoice_origin', 'in', bloque)]], campos)
+        if not pg:
+            continue
+        total_so = {s['name']: a_float(s['amount_total']) for s in odoo.execute_kw(
+            'sale.order', 'search_read', [[('name', 'in', sorted({f['invoice_origin'] for f in pg}))]],
+            {'fields': ['name', 'amount_total']})}
+        for f in pg:
+            so = f['invoice_origin']
+            facturado = sum(a_float(x['amount_total']) for x in walm[so]) \
+                + sum(a_float(x['amount_total']) for x in pg if x['invoice_origin'] == so)
+            if so in total_so and facturado > total_so[so] + TOLERANCIA_TOTAL:
+                salida.append({'so': so, 'pedidos': '', 'factura': f['name'], 'fecha': str(f['invoice_date'] or ''),
+                               'total': a_float(f['amount_total']), 'estado': 'DOBLE_SIN_FILA',
+                               'detalle': 'Viva a publico general junto a ' + ', '.join(x['name'] for x in walm[so])
+                                          + f"; facturado {facturado:,.2f} vs SO {total_so[so]:,.2f}. No se cancela sola"})
+    return salida
+
+
 def solicitar_cancelacion(odoo, inv_id):
     """De amazon/12: asistente de button_request_cancel con motivo 02."""
     try:
@@ -608,6 +649,14 @@ def main():
                               cfdi_walmart_uuid=uuid, cfdi_walmart_factura=nombre, cfdi_walmart_total=total,
                               importacion=r))
     db.close()
+    sin_fila = []
+    if not pedidos and autorizadas is None:
+        try:
+            sin_fila = dobles_sin_fila(odoo, set(por_so))
+        except Exception as e:   # es solo reporte: no detiene lo demas
+            log.exception('No se pudieron buscar los dobles sin fila')
+            notify_slack(f"Walmart 07: no se pudieron buscar los dobles fuera de la tabla ({str(e)[:200]}).")
+    filas += sin_fila
 
     resumen = Counter(r['estado'] for r in filas)
     for k, n in sorted(resumen.items()):
@@ -616,9 +665,14 @@ def main():
     # Regla vencida: no hay correo a Finanzas, pero el CSV queda en la ejecucion
     # de Kestra y Slack avisa (antes se quedaba en simulacion sin decir nada).
     vencida = args.aplicar and not aplicar
-    escribir_reporte(filas, aplicar, correo or vencida)
+    escribir_reporte(filas, aplicar, correo or vencida or bool(sin_fila))
+    if sin_fila and args.aplicar:
+        notify_slack(f"Walmart 07: {len(sin_fila)} factura(s) a publico general vivas por "
+                     f"${sum(r['total'] for r in sin_fila):,.2f} en SO que ya tienen su CFDI de Walmart en WALM. "
+                     f"07 no las cancela: revisarlas con Finanzas (DOBLE_SIN_FILA en {ARCHIVO_CSV}).")
     if vencida and por_so:
-        facturas = {r['factura']: a_float(r.get('total')) for r in filas if r.get('factura')}
+        facturas = {r['factura']: a_float(r.get('total')) for r in filas
+                    if r.get('factura') and r['estado'] != 'DOBLE_SIN_FILA'}
         listas = {r['factura'] for r in filas if r.get('factura') and 'REGLA_VENCIDA' in (r.get('detalle') or '')}
         notify_slack(f"Walmart 07 (dobles): la regla de Finanzas para cancelar dobles vencio el {REGLA_HASTA}. "
                      f"Desde entonces 07 SOLO REPORTA: no cancela ninguna factura. Hoy hay {len(por_so)} SO con "

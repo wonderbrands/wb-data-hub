@@ -47,6 +47,11 @@ anterior: el borrador se retoma y la publicada se da por hecha. Candados, en ord
      SO_INCOMPLETA (no se factura incompleta; se reevalua al agregar la linea).
      Si no, TOTAL_DIFF.
 
+TIMBRADO FALLIDO: la factura queda publicada y la fila en WB_INVOICED con
+TIMBRADO_FALLIDO. Antes de emitir, cada corrida vuelve a timbrar esas facturas
+(hasta 3 intentos y hasta 2 dias despues de su fecha, por las 72 h del SAT). No
+se crea otra factura, y si ya tiene UUID solo se anota.
+
 Idempotencia: ref = AUTOINV:<SO>. Un create con respuesta perdida se busca por
 esa ref y se adopta; nunca se reintenta.
 
@@ -229,6 +234,52 @@ def cfdi_sin_ligar_posible(db, filas):
             if f['id'] in posibles:
                 break
     return posibles
+
+
+def reintentar_timbrado(odoo, db, stats):
+    """Vuelve a timbrar las facturas de 04 que se publicaron sin CFDI. Nunca crea
+    facturas. Una con fecha incorrecta no se timbra: la revisa una persona."""
+    cur = db.cursor(dictionary=True)
+    cur.execute(f"""SELECT id, mkp_order_id, odoo_so_name, raw_json FROM {TBL_BILLING}
+                    WHERE marketplace = %s AND status = %s AND COALESCE(retry_count_loader, 0) < %s
+                      AND error_log LIKE 'TIMBRADO_FALLIDO%%' AND error_log NOT LIKE '%%FECHA_INCORRECTA%%'
+                    ORDER BY id ASC""", (MARKETPLACE, ST_WB_INVOICED, MAX_REINTENTOS))
+    filas = cur.fetchall()
+    cur.close()
+    if not filas:
+        return
+    for f in filas:
+        f['raw'] = json.loads(f['raw_json']) if isinstance(f['raw_json'], str) else (f['raw_json'] or {})
+    # Si el cliente ya pidio factura a Walmart, timbrar la nuestra haria un doble.
+    con_fenix = ordenes_con_fenix(db, [f for f in filas if not f['mkp_order_id'].endswith(SUFIJO_RESTO)])
+    for f in filas:
+        so_name, facturas = f['odoo_so_name'], f['raw'].get('facturas_odoo') or []
+        if f['mkp_order_id'].split(':', 1)[0] in con_fenix and not f['mkp_order_id'].endswith(SUFIJO_RESTO):
+            stats['timbrado_detenido_por_fenix'] += 1
+            continue
+        if len(facturas) != 1:
+            stats['timbrado_sin_factura'] += 1
+            continue
+        inv = odoo.execute_kw('account.move', 'read', [[facturas[0]['id']]],
+                              {'fields': ['name', 'state', 'ref', 'amount_total', 'invoice_date',
+                                          'l10n_mx_edi_cfdi_uuid']})
+        if not inv or inv[0]['state'] != 'posted':
+            stats['timbrado_no_publicada'] += 1
+            continue
+        inv = inv[0]
+        uuid, error = inv['l10n_mx_edi_cfdi_uuid'] or None, None
+        if not uuid:
+            # Fecha + 2 dias cabe siempre en las 72 h del SAT.
+            if (HOY_CORRIDA.date() - a_datetime(f"{inv['invoice_date']} 00:00:00").date()).days > 2:
+                stats['timbrado_fuera_de_72h'] += 1
+                continue
+            uuid, error = timbrar(odoo, inv['id'], so_name)
+        resultado = dict(f['raw'].get('resultado') or {}, timbre='OK' if uuid else 'FALLIDO')
+        update_fila(db, f['id'], ST_WB_INVOICED, None if uuid else f"TIMBRADO_FALLIDO: {error[:400]}",
+                    cfdi_uuid=uuid, sumar_retry=not uuid,
+                    facturas=[resumen_factura(dict(inv, l10n_mx_edi_cfdi_uuid=uuid))], extra_json=resultado)
+        stats['timbrado_recuperado' if uuid else 'timbrado_fallido'] += 1
+        log.info(f"{so_name}: {inv['name']} timbrado en reintento: {uuid or error}")
 
 
 def resto_listo(db, fila):
@@ -487,8 +538,19 @@ def main():
         return
 
     reset_stuck_processing(db)
-    filas = fetch_pendientes(db)
     stats = Counter()
+    if DO_STAMPING:
+        try:
+            reintentar_timbrado(OdooModelProxy(), db, stats)
+        except Exception as e:   # no detiene la emision del dia
+            log.exception('Fallo el reintento de timbrado')
+            notify_slack(f"Walmart 04: fallo el reintento de timbrado ({str(e)[:200]}).")
+        sin_timbrar = {k: n for k, n in stats.items() if k.startswith('timbrado_') and k != 'timbrado_recuperado'}
+        if sin_timbrar:
+            notify_slack('Walmart 04: facturas publicadas sin timbrar que siguen pendientes: '
+                         + ', '.join(f"{k}={n}" for k, n in sorted(sin_timbrar.items())))
+        stats['timbrado_fallido'] = 0   # abajo cuenta solo las de esta corrida
+    filas = fetch_pendientes(db)
     turno = []
     for f in filas:
         le_toca, fecha, motivo = fecha_y_turno(f)

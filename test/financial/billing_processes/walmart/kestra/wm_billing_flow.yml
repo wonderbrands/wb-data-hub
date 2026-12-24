@@ -144,6 +144,7 @@ tasks:
         outputFiles:
           - "dobles_wm.csv"
           - "email_dobles_wm.html"
+          - "control_walmart_*.csv"   # 05: el detalle al que remite el Slack de control
         commands:
           # 00 corta todo si falla. Si faltan las credenciales de Fenix o la
           # e.firma falla NO corta: avisa; 04 se niega a emitir y 02 a descargar.
