@@ -3,6 +3,7 @@ import MySQLdb
 import xml.etree.ElementTree as ET
 import base64
 import os
+import re
 import sys
 import time
 import csv
@@ -35,7 +36,8 @@ from datetime import datetime, timedelta
 #     su factura (ligar_nc_a_so), como en Amazon y Walmart. Efecto en Odoo: la SO baja su cantidad facturada y puede
 #     volver a "por facturar". No produce otra factura: el 02 no factura una SO con factura viva, el 1a1 excluye MeLi
 #     desde el 1-jun y exige cero facturas, y el envío acordado (07) busca antes la C-ENVIO en las facturas publicadas.
-#     Se apaga con LIGAR_SO=false.
+#     APAGADO (LIGAR_SO=false) hasta que Tech confirme que ni el portal de autofactura ni "Crear factura" de Odoo ofrecen
+#     refacturar una SO de MeLi que vuelve a "por facturar". Las NC que entren mientras tanto las liga el script 23 de test/.
 #   R Refacturación (Finanzas, 18-nov) · MLNC · 401.01.006, sin costo y sin reverso de cobro:
 #     * la NC relaciona una F1 de refactura (factura cargada con todo su ingreso en 401.01.006, ver
 #       corregir_cfdi_factura.py MODO=refactura);
@@ -163,7 +165,7 @@ SIN_REEMBOLSO_ORDERS = {o.strip() for o in os.getenv("SIN_REEMBOLSO_ORDERS", ","
 # (account.lock_exception, para todos o para este usuario). Apagado por defecto: Kestra sigue con el candado general.
 CANDADO_EXCEPCION = os.getenv("CANDADO_EXCEPCION", "false").strip().lower() == "true"
 RECONSULTA        = os.getenv("RECONSULTA", "false").strip().lower() == "true"
-LIGAR_SO          = os.getenv("LIGAR_SO", "true").strip().lower() == "true"   # NC ligada a la línea de la SO (F-101)
+LIGAR_SO          = os.getenv("LIGAR_SO", "false").strip().lower() == "true"   # NC ligada a la línea de la SO (F-101)
 SIN_LIGA          = "SIN_LIGA_SO"   # marca en error_log: la NC está en Odoo pero no se pudo ligar (se reintenta)
 ML_SALE_URL       = "https://api.mercadolibre.com/invoices/io/documents/stream/order/{order_id}/xml"
 JOURNAL_CODE_INV  = os.getenv("JOURNAL_CODE_INV", STORE.get('invoice_journal_code') or "MELI")   # F2 de la sustitución
@@ -1088,35 +1090,45 @@ def nombre_nc_libre(odoo, refund_id):
     return alt
 
 
-def destinos_so(nc_lines, inv_lines, envio_id):
-    """{línea de la NC: línea de venta}. Cada línea va a la línea de venta de su mismo producto en la factura.
-    Una bonificación o cancelación parcial (servicio) va a una línea de producto de la factura, cada una a una
-    distinta: cuenta 1 unidad por línea de venta, nunca más (criterio aprobado por Finanzas en Amazon). La línea de
-    envío del CFDI, que la factura no liga a la SO, tampoco se liga aquí, salvo que la NC sea solo del envío."""
+LIGA_CAMPOS = ['id', 'product_id', 'quantity', 'price_unit', 'sale_line_ids']
+
+
+def saldo_so(odoo, inv_lines):
+    """{línea de venta: unidades facturadas que ninguna NC ha acreditado todavía} (qty_invoiced de Odoo es el neto)."""
+    ids = sorted({s for ln in inv_lines for s in ln['sale_line_ids']})
+    return {s['id']: s['qty_invoiced'] for s in odoo.read('sale.order.line', [('id', 'in', ids)], ['qty_invoiced'])} if ids else {}
+
+
+def destinos_so(nc_lines, inv_lines, envio_id, saldo):
+    """{línea de la NC: línea de venta}. Cada línea va a la línea de venta de su mismo producto en la factura; si el
+    producto está en varias, a la de precio más parecido. Una bonificación o cancelación parcial (servicio) va a una
+    línea de producto de la factura, cada una a una distinta: cuenta 1 unidad (criterio aprobado por Finanzas en
+    Amazon). 'saldo' (saldo_so) se descuenta aquí: una línea de venta nunca queda con menos de 0 unidades facturadas;
+    si ya no alcanza, la línea de la NC se queda sin ligar. La línea de envío del CFDI, que la factura no liga a la SO,
+    tampoco se liga aquí, salvo que la NC sea solo del envío."""
     ligadas = [ln for ln in inv_lines if ln['sale_line_ids'] and ln['product_id']]
-    propias = {ln['product_id'][0]: ln['sale_line_ids'][0] for ln in reversed(ligadas)}
-    libres = [ln['sale_line_ids'][0] for ln in ligadas if ln['product_id'][0] != envio_id]
-    de_factura = {ln['product_id'][0] for ln in inv_lines if ln['product_id']}
-    out, sin_destino = {}, []
+    out, servicios = {}, []
     usadas = {ln['sale_line_ids'][0] for ln in nc_lines if ln['sale_line_ids']}
+
+    def tomar(ln, candidatas):
+        destino = next((c['sale_line_ids'][0] for c in candidatas if saldo.get(c['sale_line_ids'][0], 0) >= ln['quantity'] - 0.001), None)
+        if destino:
+            out[ln['id']] = destino
+            saldo[destino] -= ln['quantity']
+            usadas.add(destino)
+
     for ln in nc_lines:
-        pid = ln['product_id'][0] if ln['product_id'] else None
         if ln['sale_line_ids']:
             continue
-        if pid in propias:
-            # Mismo producto en dos líneas de la factura: primero una línea de venta que la NC no haya usado
-            iguales = [x['sale_line_ids'][0] for x in ligadas if x['product_id'][0] == pid]
-            out[ln['id']] = next((x for x in iguales if x not in usadas), propias[pid])
-            usadas.add(out[ln['id']])
+        pid = ln['product_id'][0] if ln['product_id'] else None
+        iguales = [c for c in ligadas if c['product_id'][0] == pid]
+        if iguales:
+            tomar(ln, sorted(iguales, key=lambda c: (abs(c['price_unit'] - ln['price_unit']), c['sale_line_ids'][0] in usadas)))
         else:
-            sin_destino.append((ln['id'], pid == envio_id and pid in de_factura))
-    for ln_id, es_envio in sin_destino:
-        if es_envio and usadas:
-            continue
-        libre = next((x for x in libres if x not in usadas), None)
-        if libre:
-            out[ln_id] = libre
-            usadas.add(libre)
+            servicios.append((ln, pid == envio_id))
+    for ln, es_envio in servicios:
+        if not (es_envio and usadas):
+            tomar(ln, [c for c in ligadas if c['product_id'][0] != envio_id and c['sale_line_ids'][0] not in usadas])
     return out
 
 
@@ -1125,16 +1137,18 @@ def ligar_nc_a_so(odoo, cfg, nc_id, inv_id):
     de publicar no: Odoo recalcularía el costo con la SO. Idempotente. Devuelve '' si quedó ligada, o el motivo."""
     if not LIGAR_SO:
         return ''
-    campos = ['id', 'product_id', 'sale_line_ids']
     prod = [('display_type', '=', 'product')]
     try:
-        nc_lines = odoo.read('account.move.line', [('move_id', '=', nc_id), *prod], campos)
-        inv_lines = odoo.read('account.move.line', [('move_id', '=', inv_id), *prod], campos)
+        nc_lines = odoo.read('account.move.line', [('move_id', '=', nc_id), *prod], LIGA_CAMPOS)
+        inv_lines = odoo.read('account.move.line', [('move_id', '=', inv_id), *prod], LIGA_CAMPOS)
         if not any(ln['sale_line_ids'] for ln in inv_lines):
             # F1 de una refactura: se carga sin línea de venta a propósito (la venta la lleva la F2)
             return "La factura no está ligada a la SO: la NC queda ligada solo a su factura"
-        for ln_id, sale_line in destinos_so(nc_lines, inv_lines, cfg.get('envio_product')).items():
+        destinos = destinos_so(nc_lines, inv_lines, cfg.get('envio_product'), saldo_so(odoo, inv_lines))
+        for ln_id, sale_line in destinos.items():
             odoo.call('account.move.line', 'write', [ln_id], {'sale_line_ids': [(4, sale_line)]})
+        if not destinos and not any(ln['sale_line_ids'] for ln in nc_lines):
+            return "La SO ya no tiene unidades facturadas por acreditar (otras NC las usaron): la NC queda ligada solo a su factura"
         if not odoo.call('account.move.line', 'search_count', [('move_id', '=', nc_id), ('sale_line_ids', '!=', False), *prod]):
             return f"{SIN_LIGA}: ninguna línea de la NC quedó ligada a la SO"
     except Exception as e:   # la NC ya está registrada y conciliada: no se marca como error, se reintenta la liga
@@ -1311,7 +1325,7 @@ def classify_error(e):
         return 'TOTAL_DIFF', False
     if any(s in msg.lower() for s in ("lock date", "fecha de bloqueo", "periodo bloqueado", "locked", "movió la fecha")):
         return 'PERIOD_LOCKED', False
-    if isinstance(e, (xmlrpc.client.ProtocolError, OSError)) or "502" in msg or "bad gateway" in msg.lower():
+    if isinstance(e, (xmlrpc.client.ProtocolError, OSError)) or re.search(r"\b50[234]\b", msg) or "bad gateway" in msg.lower():
         return 'ERROR_BG', False
     return 'ERROR', True
 

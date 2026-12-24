@@ -22,7 +22,7 @@ Rama: `feat/ml-credit-notes` · Actualizado: 2026-10-07
 
 ### 1.1 ¿Por qué ligar la NC a la SO reabre la orden para facturar? (respuesta al punto 2)
 
-> **Reemplazado el 24-dic-2026 (F-101 de Finanzas):** el 06 sí liga la NC a la línea de la SO, después de publicarla. La SO puede volver a "por facturar", pero ningún flujo la vuelve a facturar (ver el encabezado del 06). Lo de abajo queda como explicación del efecto en Odoo.
+> **Reemplazado el 24-dic-2026 (F-101 de Finanzas):** el 06 puede ligar la NC a la línea de la SO, después de publicarla (`LIGAR_SO`, apagado hasta que Tech confirme el portal y "Crear factura"). La SO puede volver a "por facturar", pero ningún flujo la vuelve a facturar (ver el encabezado del 06). Lo de abajo queda como explicación del efecto en Odoo.
 
 **Es comportamiento estándar de Odoo, no un bug.** En `sale.order.line`, `qty_invoiced` = cantidad facturada − cantidad acreditada en las líneas de factura ligadas por `sale_line_ids`. Con política de facturación **"cantidades ordenadas"**, `qty_to_invoice = ordenado − qty_invoiced`. Al ligar una NC, la línea vuelve a quedar "por facturar".
 

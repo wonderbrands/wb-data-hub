@@ -3,11 +3,11 @@
 # Este script los junta en un correo diario a Finanzas (CSV adjunto) para que nada se quede atorado sin verse.
 # Solo lee MySQL (tablas de control). Sin casos nuevos no escribe archivos y el correo no sale.
 #   Facturas : TOTAL_DIFF y ORDER_NEVER_IN_ODOO de los últimos DIAS días (la diferencia no es envío ni cupón); ERROR y
-#              PROCESSING mientras sigan abiertos; NEVER_BILLED_BY_ML cuando cumple los 30 días sin CFDI.
+#              PROCESSING y ERROR_BG (Odoo no respondió) con más de un día mientras sigan abiertos; NEVER_BILLED_BY_ML cuando cumple los 30 días sin CFDI.
 #   Cobros   : ERROR, tope al saldo (ODOO_PAID_CAPPED) e INVOICE_MISSING de los últimos DIAS días; MULTIPLE_INVOICES
 #              mientras siga abierto.
 #   NC       : estados que esperan a alguien (UUID_MISMATCH, REFACTURA_WAIT_F1, MANUAL_REVIEW, ERROR, doble egreso, tope,
-#              NC con saldo abierto, sustitución que espera al SAT, NC sin ligar a la SO, ...).
+#              NC con saldo abierto (salvo tipo R, que lo deja por diseño: Finanzas, 18-nov), sustitución que espera al SAT, NC sin ligar a la SO, ...).
 #   Envíos   : envío acordado sin SO, SO cancelada, en factura global, C-ENVIO dentro de la factura de MeLi, error.
 #   Sustituc.: relación 04 con la original vigente ante el SAT, total distinto, periodo cerrado, original fuera de Odoo o error.
 #   CFDI     : CFDI de MeLi sin orden en el flujo (listas de Finanzas, 10-dic), con la orden candidata si la hay.
@@ -31,7 +31,7 @@ CONSULTAS = [
                    WHERE marketplace IN ('MERCADO_LIBRE', 'MERCADO_LIBRE_OFICIALES') AND (
                      (status IN ('TOTAL_DIFF', 'ORDER_NEVER_IN_ODOO', 'ONLY_NC_IN_ML') AND processed_at >= UTC_TIMESTAMP() - INTERVAL {DIAS} DAY)
                      OR status = 'ERROR'
-                     OR (status = 'PROCESSING' AND created_at < UTC_TIMESTAMP() - INTERVAL 1 DAY)
+                     OR (status IN ('PROCESSING', 'ERROR_BG') AND created_at < UTC_TIMESTAMP() - INTERVAL 1 DAY)
                      OR (status = 'NEVER_BILLED_BY_ML' AND created_at >= UTC_TIMESTAMP() - INTERVAL {30 + DIAS} DAY))"""),
     ("Cobro", f"""SELECT marketplace, mkp_order_id, payment_id, status, LEFT(error_log, 300), processed_at FROM finance.mkp_payments_prod
                  WHERE marketplace IN ('MERCADO_LIBRE', 'MERCADO_LIBRE_OFICIALES') AND (
@@ -40,7 +40,8 @@ CONSULTAS = [
     ("NC", """SELECT marketplace, mkp_order_id, CONCAT(serie, '-', folio),
                      IF(status = 'ODOO_CREDITED', 'SIN_LIGA_SO', status), LEFT(error_log, 300), processed_at FROM finance.mkp_credit_notes_prod
               WHERE status IN ('UUID_MISMATCH', 'REFACTURA_WAIT_F1', 'MANUAL_REVIEW', 'ERROR', 'INVOICE_CANCELLED_IN_ODOO', 'NC_AS_INVOICE', 'TOTAL_DIFF',
-                               'MLREM_DOUBLE_EGRESS', 'AMOUNT_EXCEEDS_INVOICE', 'ODOO_CREDITED_CHECK', 'F1_VIGENTE_SAT', 'SAT_SIN_RESPUESTA')
+                               'MLREM_DOUBLE_EGRESS', 'AMOUNT_EXCEEDS_INVOICE', 'F1_VIGENTE_SAT', 'SAT_SIN_RESPUESTA')
+                 OR (status = 'ODOO_CREDITED_CHECK' AND IFNULL(operation_class, '') <> 'R')
                  OR (status = 'ODOO_CREDITED' AND error_log LIKE 'SIN_LIGA_SO%%')
                  OR (status = 'WAIT_INVOICE_IN_ODOO' AND fecha_timbrado < UTC_TIMESTAMP() - INTERVAL 15 DAY)"""),
     ("Envío acordado", """SELECT marketplace, mkp_order_id, odoo_so_name, status, LEFT(error_log, 300), processed_at FROM finance.mkp_billing_prod
@@ -57,6 +58,7 @@ SIGNIFICADO = {
     ("Factura", "TOTAL_DIFF"): "El total del CFDI de MeLi no coincide con la orden de venta y la diferencia no es envío ni cupón. Revisar el importe.",
     ("Factura", "ERROR"): "Odoo no aceptó la factura de MeLi. La venta sigue sin factura en Odoo; el detalle dice el motivo.",
     "PROCESSING": "La factura se quedó a la mitad de una corrida desde hace más de un día. Avisar a Data.",
+    "ERROR_BG": "Odoo no ha respondido al cargar la factura desde hace más de un día; el flujo la sigue intentando. Avisar a Data.",
     "NEVER_BILLED_BY_ML": "Pasaron 30 días y MeLi no emitió la factura. Decidir si se reclama a MeLi.",
     "ORDER_NEVER_IN_ODOO": "MeLi facturó la orden, pero en 10 días no apareció su orden de venta en Odoo.",
     "ONLY_NC_IN_ML": "Orden cancelada: MeLi entrega la nota de crédito, pero no la factura.",

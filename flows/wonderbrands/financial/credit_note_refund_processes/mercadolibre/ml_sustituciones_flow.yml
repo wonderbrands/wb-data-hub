@@ -46,10 +46,11 @@ tasks:
         username: "{{ secret('GIT_USER') }}"
         password: "{{ secret('GIT_TOKEN_WB') }}"
 
-      - id: sustituciones_mercado_libre
+      # Las dos tiendas en una tarea: si una falla, la otra corre igual y la ejecución termina en error (Slack)
+      - id: sustituciones
         type: io.kestra.plugin.scripts.shell.Commands
         containerImage: wonderbrands-python:v1
-        timeout: PT2H
+        timeout: PT4H
         taskRunner:
           type: io.kestra.plugin.scripts.runner.docker.Docker
           pullPolicy: NEVER
@@ -72,39 +73,14 @@ tasks:
           DB_USER: "{{ vars.db_user }}"
           DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
           DB_NAME: "{{ vars.db_name }}"
-          ML_SELLER_ID: "25523702"
         commands:
-          - python {{ vars.script_dir }}/sustituciones_relacion04.py
-
-      - id: sustituciones_oficiales
-        type: io.kestra.plugin.scripts.shell.Commands
-        containerImage: wonderbrands-python:v1
-        timeout: PT2H
-        taskRunner:
-          type: io.kestra.plugin.scripts.runner.docker.Docker
-          pullPolicy: NEVER
-          memory:
-            memory: "768MB"
-            memorySwap: "1024MB"
-        env:
-          MODO: "detectar"
-          EDADES: "{{ inputs.edades }}"
-          FECHAS_F1: "{{ inputs.fechas_f1 ?? '' }}"
-          MAX_CASOS: "{{ inputs.max_casos }}"
-          DRY_RUN: "{{ inputs.dry_run }}"
-          ODOO_TARGET: "prod"
-          CONFIRMAR_PROD: "SUSTITUIR"
-          ODOO_URL: "{{ vars.odoo_url }}"
-          ODOO_DB: "{{ vars.odoo_db }}"
-          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
-          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
-          DB_HOST: "{{ vars.db1_host }}"
-          DB_USER: "{{ vars.db_user }}"
-          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
-          DB_NAME: "{{ vars.db_name }}"
-          ML_SELLER_ID: "160190870"
-        commands:
-          - python {{ vars.script_dir }}/sustituciones_relacion04.py
+          - |
+            fail=0
+            for tienda in 25523702 160190870; do      # MeLi | MeLi Oficiales
+              echo "== Tienda $tienda"
+              ML_SELLER_ID=$tienda python "{{ vars.script_dir }}/sustituciones_relacion04.py" || fail=1
+            done
+            exit $fail
 
 triggers:
   - id: diario

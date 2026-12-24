@@ -380,14 +380,34 @@ def respaldos(ids=None):
     return out
 
 
+def respaldo_intacto(mid, r, en_destino):
+    """¿Un documento publicado conserva el costo del respaldo y, si no salió de su diario, todas sus conciliaciones? En
+    el diario destino pueden faltar conciliaciones: es el corte normal entre publicar y conciliar, y se completan."""
+    def por_cuenta(lineas):
+        out = {}
+        for ln in lineas:
+            out[ln["account_id"]] = round(out.get(ln["account_id"], 0) + ln["debit"] - ln["credit"], 2)
+        return {k: v for k, v in out.items() if abs(v) > 0.004}
+    if por_cuenta(cogs_lines(mid)) != por_cuenta(r["costo"]):
+        return False
+    hoy = counterparts(mid)
+    return en_destino or all(set(ids) <= hoy.get(int(acc), set()) for acc, ids in r["conciliaciones"].items())
+
+
 def terminar(mid, r, paso, lock):
     """Termina un traslado a medias con su respaldo. Devuelve el resultado en texto."""
     mv = sr("account.move", [("id", "=", mid)], ["name", "state", "journal_id", "date"])
     if not mv or mv[0]["state"] == "cancel":
         return "NO APLICA: el documento se canceló o ya no existe"
     mv = mv[0]
+    intacto = mv["state"] != "posted" or respaldo_intacto(mid, r, mv["journal_id"][0] == r["destino"])
+    if not intacto:   # alguien lo publicó a mano: trasladarlo ahora dejaría suelto el cobro y fijaría otro costo
+        return ("REVISAR: se publicó por fuera del traslado y su costo o sus conciliaciones ya no son los originales. No se toca; "
+                f"los datos originales siguen en el adjunto {RESPALDO}{mid}.json (borrarlo al resolverlo)")
     if mv["state"] == "draft" and lock and str(mv["date"]) <= lock:   # Odoo lo publicaría con otra fecha
         return f"PERIODO CERRADO: fecha {mv['date']} <= candado {lock}; se termina al reabrir"
+    if DRY_RUN and mv["state"] == "posted" and mv["journal_id"][0] != r["destino"]:
+        return "NO APLICA: nunca salió de su diario; el lote lo vuelve a tomar"
     if DRY_RUN:
         return f"SE TERMINARÍA: está en '{mv['state']}' -> {r['nombre_nuevo']}"
     if mv["state"] == "posted" and mv["journal_id"][0] != r["destino"]:
@@ -520,6 +540,7 @@ def main():
     if not DRY_RUN:
         signal.signal(signal.SIGINT, _pedir_alto)
     a_medias = terminar_a_medias(lock)   # lo que una corrida anterior dejó en borrador o sin conciliar
+    con_respaldo = set(respaldos()) if a_medias else set()   # siguen a medias o por revisar: el lote no los toma
 
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     base = f"Traslado_{LOCAL_ODOO}_{'seco_' if DRY_RUN else ''}{stamp}{'_parte' + PART.replace('/', 'de') if PART else ''}"
@@ -543,7 +564,7 @@ def main():
     cfdi = {}   # XML del tercero, se lee por bloques de 100 al llegar a ellos
     for m in moves:
         mid = m["id"]
-        if mid not in atts:
+        if mid not in atts or mid in con_respaldo:
             continue
         if BATCH_LIMIT and moved >= BATCH_LIMIT:
             stop_reason = f"tope de {BATCH_LIMIT} documentos"

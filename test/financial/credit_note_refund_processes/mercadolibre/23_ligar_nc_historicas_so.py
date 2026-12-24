@@ -1,10 +1,11 @@
 # ── Un solo uso: ligar a la línea de la SO las NC de MeLi que ya están en Odoo (F-101 de Finanzas) ──
-# El 06 liga las NC nuevas desde el 24-dic-2026. Este script hace lo mismo con las que cargó antes (~15,800: ref MLNC:<UUID>,
+# El 06 liga las NC nuevas cuando LIGAR_SO está encendido. Este script hace lo mismo con las que cargó antes (~15,800: ref MLNC:<UUID>,
 # diarios MLNC y MLONC) y usa la MISMA regla (destinos_so del 06). Solo escribe sale_line_ids en las líneas de la NC: no
 # toca el asiento, el costo, el nombre, la fecha ni la conciliación, y no regresa nada a borrador.
 # Efecto en Odoo: la SO baja su cantidad facturada; las que no están canceladas pueden quedar "por facturar". El CSV
 # trae ese efecto por NC ANTES de escribir ("SO queda por facturar").
 #
+# NO correr en real hasta que LIGAR_SO esté encendido en los flujos (Tech confirma antes el portal y "Crear factura").
 # Cómo se corre (una tienda a la vez, ML_SELLER_ID = 25523702 | 160190870):
 #   1. En seco (por defecto):  MAX_NC=0  -> CSV de todo el universo en finanzas/.
 #   2. Piloto:                 MAX_NC=10 DRY_RUN=false CONFIRMAR_PROD=LIGAR  -> Finanzas revisa las 10 en Odoo.
@@ -41,7 +42,7 @@ COLS = ["NC", "Fecha", "Factura", "SO", "Estado SO", "Líneas", "SO queda por fa
 def por_movimiento(odoo, move_ids):
     out = {}
     for ln in odoo.read('account.move.line', [('move_id', 'in', move_ids), ('display_type', '=', 'product')],
-                        ['id', 'move_id', 'product_id', 'quantity', 'sale_line_ids'], order='id'):
+                        ['move_id', *nc06.LIGA_CAMPOS], order='id'):
         out.setdefault(ln['move_id'][0], []).append(ln)
     return out
 
@@ -58,7 +59,7 @@ def main():
                     ['id', 'name', 'date', 'reversed_entry_id', 'invoice_origin'], order='date, id')
     log.info(f"=== Ligar NC históricas | {nc06.MKP_MARKETPLACE} {codigos} | {nc06.ODOO_URL} | {'EN SECO' if DRY_RUN else 'REAL'} | "
              f"candidatas {len(ncs)} | tope {MAX_NC or 'sin tope'} ===")
-    counts, tomadas = {}, 0
+    counts, tomadas, saldo = {}, 0, {}   # saldo: unidades por acreditar por línea de venta, entre todas las NC de la corrida
     path = os.path.join(_HERE, "finanzas", f"Ligar_NC_SO_{'seco_' if DRY_RUN else ''}{nc06.MKP_MARKETPLACE}_{datetime.now():%Y-%m-%d_%H%M%S}.csv")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
@@ -69,6 +70,8 @@ def main():
                 break
             lote = ncs[i:i + LOTE]
             lineas = por_movimiento(odoo, [n['id'] for n in lote] + [n['reversed_entry_id'][0] for n in lote if n['reversed_entry_id']])
+            nuevas = nc06.saldo_so(odoo, [ln for ls in lineas.values() for ln in ls])
+            saldo.update({k: v for k, v in nuevas.items() if k not in saldo})
             planes = []
             for nc in lote:
                 nc_lines = lineas.get(nc['id'], [])
@@ -78,8 +81,8 @@ def main():
                 elif not any(ln['sale_line_ids'] for ln in inv_lines):
                     planes.append((nc, nc_lines, {}, "FACTURA_SIN_LIGA"))   # F1 de refactura: se carga así a propósito
                 else:
-                    dest = nc06.destinos_so(nc_lines, inv_lines, envio)
-                    planes.append((nc, nc_lines, dest, "POR_LIGAR" if dest else "SIN_DESTINO"))
+                    dest = nc06.destinos_so(nc_lines, inv_lines, envio, saldo)
+                    planes.append((nc, nc_lines, dest, "POR_LIGAR" if dest else "SIN_UNIDADES"))   # otras NC de la SO ya usaron lo facturado
             ids = sorted({x for _, _, d, _ in planes for x in d.values()})
             sol = {s['id']: s for s in odoo.read('sale.order.line', [('id', 'in', ids)], ['id', 'order_id', 'product_uom_qty', 'qty_invoiced', 'state'])} if ids else {}
             for nc, nc_lines, dest, res in planes:
@@ -87,7 +90,7 @@ def main():
                     continue
                 if MAX_NC and tomadas >= MAX_NC:
                     break
-                tomadas += 1
+                tomadas += 1 if dest else 0   # las que no se pueden ligar no gastan el tope: saldrían primero en cada corrida
                 cant = {ln['id']: ln['quantity'] for ln in nc_lines}
                 baja = {}
                 for ln_id, s in dest.items():
@@ -107,7 +110,7 @@ def main():
                             "SO": nc['invoice_origin'], "Estado SO": next((sol[s]['state'] for s in baja if s in sol), ''),
                             "Líneas": f"{len(dest)}/{len(nc_lines)}", "SO queda por facturar": 'Sí' if reabre else 'No', "Resultado": res})
             f.flush()
-    log.info(f"=== Resumen: {tomadas} NC | {counts} | CSV: {path} ===")
+    log.info(f"=== Resumen: {tomadas} NC por ligar o ligadas | {counts} | CSV: {path} ===")
     return counts
 
 

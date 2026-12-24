@@ -508,9 +508,9 @@ class Mundo:
         import requests
         base = {'ML_SELLER_ID': self.seller, 'RUN_MODE': 'pending', 'ODOO_TARGET': 'prod', 'LOCAL_ODOO': 'prod', 'ODOO_URL': 'https://sim', 'ODOO_DB': 'sim', 'odoo_urlV18': 'https://sim',
                 'odoo_dbV18': 'sim', 'ODOO_USER': 'u', 'ODOO_PASSWORD': 'p', 'DB_HOST': 'sim', 'DB_USER': 'sim', 'DB_PASSWORD': 'sim', 'DB_NAME': 'sim', 'DOTENV_PATHS': 'no-existe',
-                'RECONSULTA': 'true', 'MAX_NC_PER_RUN': '100', 'PREFLIGHT_CSV': 'false', 'CORRIDAS_HECHAS_HASTA': dia(1)}
+                'RECONSULTA': 'true', 'MAX_NC_PER_RUN': '100', 'PREFLIGHT_CSV': 'false', 'CORRIDAS_HECHAS_HASTA': dia(1), 'LIGAR_SO': 'true'}
         for k in ('MODO', 'DRY_RUN', 'CONFIRMAR_PROD', 'FECHAS_F1', 'MAX_CASOS', 'EDADES', 'DOCUMENTOS', 'CONFIRMAR_RECUPERAR', 'PART', 'MOVE_IDS', 'LIGAR_SO', 'MAX_NC', 'NC_TABLE',
-                  'DATE_FROM', 'DATE_TO', 'BATCH_LIMIT', 'SERIES', 'JOURNAL_CODE_DEV', 'JOURNAL_CODE_BON'):
+                  'DATE_FROM', 'DATE_TO', 'BATCH_LIMIT', 'SERIES', 'JOURNAL_CODE_DEV', 'JOURNAL_CODE_BON', 'MAX_PENDIENTES', 'MAX_FALLAS'):
             os.environ.pop(k, None)
         os.environ.update({**base, **{k: str(x) for k, x in env.items()}})
         xmlrpc.client.ServerProxy = lambda *a, **k: self.o
@@ -715,8 +715,6 @@ def caso_sustituciones_tope_y_cortes():
         raise AssertionError('debió detenerse')
     except RuntimeError as e:
         assert 'MeLi no respondió' in str(e)
-    finally:
-        os.environ.pop('MAX_FALLAS', None)
     assert m.avance(3)['hasta'] == dia(4) and m.avance(3)['ultimo_id'] == ventas[2]['inv']
 
 
@@ -868,16 +866,159 @@ def caso_ligar_historicas():
         assert all(m.nc_status(u)[0] == 'ODOO_CREDITED' for u in us)
 
 
+# ── Hallazgos de la revisión del PR 108 (24-dic) ──
+def corte_a_medias(m):
+    """Una sustitución del 06 que se corta al publicar: F1 cancelada, F2 en borrador."""
+    v = m.venta()
+    f2 = m.sustituir_en_meli(v, '2026-12-12')
+    u = m.nc(v, [(1, 100.0, 'silla')], rel=f2)
+    m.o.falla = corte_en('action_post')
+    m.correr06()
+    m.o.falla = None
+    assert m.mv(v['inv'])['state'] == 'cancel' and m.control(v['orden'])[0] == 'ERROR'
+    return v, u
+
+
+def pendiente(m, v, status):
+    m.my.q("INSERT INTO finance.mkp_billing_prod (marketplace, mkp_order_id, status, error_log, processed_at) VALUES (?, ?, ?, 'x', '2026-12-01 00:00:00')",
+           m.mkp.replace('MERCADO_LIBRE', 'MERCADO_LIBRE_SUST', 1), v['orden'], status)
+
+
+def caso_rev_a_medias_no_se_cierra_si_meli_no_entrega_la_f2():
+    for t in TIENDAS:
+        m = Mundo(t)
+        v, _ = corte_a_medias(m)
+        bien = m.meli[v['orden']]
+        vieja = cfdi(v['uuid'], 'MELI', 1, '2026-12-10', [(1, 100.0, 'x')])
+        for respuesta in (404, 403, None, vieja):
+            m.meli[v['orden']] = respuesta
+            m.sust()
+            assert m.control(v['orden'])[0] == 'ERROR' and 'sin factura' in m.control(v['orden'])[1], (respuesta, m.control(v['orden']))
+        m.meli[v['orden']] = 500
+        m.sust()
+        assert m.control(v['orden'])[0] == 'MELI_SIN_RESPUESTA'
+        m.meli[v['orden']] = bien
+        m.sust()
+        assert m.control(v['orden'])[0] == 'SUSTITUIDA'
+
+
+def caso_rev_los_pendientes_rotan_y_lo_que_quedo_a_medias_va_primero():
+    m = Mundo()
+    for _ in range(5):
+        x = m.venta(fecha=dia(40))
+        m.sustituir_en_meli(x, dia(30), sat='Vigente')
+        pendiente(m, x, 'F1_VIGENTE_SAT')
+    v, _ = corte_a_medias(m)
+    ultimo = m.venta(fecha=dia(40))   # ya cancelada en el SAT, pero última de la fila
+    m.sustituir_en_meli(ultimo, dia(30))
+    pendiente(m, ultimo, 'F1_VIGENTE_SAT')
+    m.sust(MAX_PENDIENTES=5)
+    assert m.control(v['orden'])[0] == 'SUSTITUIDA' and m.control(ultimo['orden'])[0] == 'F1_VIGENTE_SAT'
+    m.sust(MAX_PENDIENTES=5)
+    assert m.control(ultimo['orden'])[0] == 'SUSTITUIDA'
+
+
+def caso_rev_pendientes_con_falla_fija_no_detienen_las_edades():
+    m = Mundo()
+    for _ in range(12):
+        x = m.venta(fecha=dia(20))
+        m.meli[x['orden']] = 500
+        pendiente(m, x, 'MELI_SIN_RESPUESTA')
+    hoy = m.venta(fecha=dia(3))
+    m.sust()
+    assert hoy['orden'] in m.consultas and m.avance(3)['hasta'] == dia(3) and len(m.consultas) == 11
+
+
+def caso_rev_liga_nunca_baja_de_cero_y_elige_por_precio():
+    def facturado(lineas, ncs, **k):
+        m = Mundo()
+        v = m.venta(lineas(m), **k)
+        us = [m.nc(v, c) for c in ncs]
+        m.correr06()
+        assert all(m.nc_status(u)[0] == 'ODOO_CREDITED' and 'SIN_LIGA_SO' not in (m.nc_status(u)[1] or '') for u in us), [m.nc_status(u) for u in us]
+        c = Mundo()   # la misma regla en el script 23
+        w = c.venta(lineas(c), **k)
+        for x in ncs:
+            c.nc(w, x)
+        c.correr06(LIGAR_SO='false')
+        c.cargar('23_ligar_nc_historicas_so.py', MAX_NC=0, DRY_RUN='false', CONFIRMAR_PROD='LIGAR').main()
+        assert sorted(c.facturado(w)) == sorted(m.facturado(v)), (c.facturado(w), m.facturado(v))
+        return m.facturado(v)
+    una = lambda m: [(m.prod, 1, 100.0)]
+    assert facturado(una, [[(1, 10.0, 'a')], [(1, 10.0, 'b')], [(1, 10.0, 'c')]]) == [0]
+    assert facturado(una, [[(1, 10.0, 'bonif')], [(1, 90.0, 'resto')]]) == [0]
+    assert facturado(lambda m: [(m.prod, 1, 100.0), (m.prod, 1, 100.0)], [[(1, 100.0, 'a')], [(1, 100.0, 'b')]]) == [0, 0]
+    assert facturado(lambda m: [(m.prod, 1, 100.0), (m.prod, 1, 70.0)], [[(1, 70.0, 'a')]]) == [1, 0]
+    assert facturado(lambda m: [(m.prod, 3, 100.0)], [[(2, 100.0, 'a')], [(1, 100.0, 'b')]]) == [0]
+
+
+def caso_rev_23_las_que_no_se_pueden_ligar_no_gastan_el_tope():
+    m = Mundo()
+    v = m.venta()
+    for c in 'abc':
+        m.nc(v, [(1, 10.0, c)], fecha='2026-12-11')
+    w = m.venta()
+    m.nc(w, [(1, 100.0, 'silla')], fecha='2026-12-15')
+    m.correr06(LIGAR_SO='false')
+    for _ in range(2):
+        m.cargar('23_ligar_nc_historicas_so.py', MAX_NC=1, DRY_RUN='false', CONFIRMAR_PROD='LIGAR').main()
+    assert m.facturado(v) == [0] and m.facturado(w) == [0]
+
+
+def caso_rev_documento_publicado_a_mano_conserva_su_respaldo():
+    for costo_hoy, ajeno in ((99.0, 'costo'), (60.0, 'conciliación')):
+        m = Mundo()
+        m.o.db['product.product'][m.prod]['costo_hoy'] = costo_hoy
+        v = m.venta(diario='INV', nombre='INV/2026/000001', fecha='2026-11-05')
+        m.o.falla = lambda mod, met, a: mod == 'account.move' and met == 'write' and a[1] == {'name': '/'}
+        m.traslado()
+        m.o.falla = None
+        m.o.execute_kw(0, 0, 0, 'account.move', 'action_post', [[v['inv']]], {})
+        antes, n = m.mv(v['inv']), m.o.escrituras
+        for dry in (True, False, False):
+            m.traslado(dry=dry)
+        assert m.o.escrituras == n and m.mv(v['inv']) == antes, ajeno
+        assert [a for a in m.o.db['ir.attachment'].values() if a['name'].startswith('TRASLADO-RESPALDO')], ajeno
+        if costo_hoy == 60.0:   # Finanzas vuelve a conciliar el cobro y la salida: ya está como al principio
+            m.o.conciliar([x['id'] for x in m.lineas(v['inv'], 'payment_term')] + [v['pay_line']])
+            m.o.conciliar([v['out_line']] + [x['id'] for x in m.lineas(v['inv'], 'cogs') if x['credit']])
+            m.traslado()
+            fin = m.mv(v['inv'])
+            assert fin['name'] == f"MELI-{v['folio']}" and fin['payment_state'] == 'paid', fin
+            assert not [a for a in m.o.db['ir.attachment'].values() if a['name'].startswith('TRASLADO-RESPALDO')]
+
+
+def caso_rev_error_502_no_se_confunde_con_un_numero_de_orden():
+    m = Mundo()
+    mod = m.cargar('06_loader_ml_credit_notes.py')
+    assert mod.classify_error(RuntimeError('Orden 2000016745028068 rechazada'))[0] == 'ERROR'
+    assert mod.classify_error(RuntimeError('502 Bad Gateway'))[0] == 'ERROR_BG'
+
+
+def caso_rev_liga_apagada_por_defecto():
+    m = Mundo()
+    v = m.venta()
+    m.nc(v, [(1, 100.0, 'silla')])
+    mod = m.cargar('06_loader_ml_credit_notes.py')
+    os.environ.pop('LIGAR_SO')
+    codigo = open(os.path.join(_HERE, '06_loader_ml_credit_notes.py'), encoding='utf-8').read()
+    assert mod.LIGAR_SO and 'os.getenv("LIGAR_SO", "false")' in codigo
+    flujos = os.path.abspath(os.path.join(_HERE, *['..'] * 4, 'flows', 'wonderbrands', 'financial', 'credit_note_refund_processes', 'mercadolibre'))
+    for f in ('ml_credit_notes_flow.yml', 'ml_oficiales_credit_notes_flow.yml'):
+        assert 'LIGAR_SO: "false"' in open(os.path.join(flujos, f), encoding='utf-8').read()
+
+
 def caso_alerta_incluye_los_estados_que_faltaban():
     m = Mundo()
     q = m.my.q
     viejo, nuevo = "datetime('now', '-40 days')", "datetime('now')"
-    for st, creado in (('ERROR', viejo), ('PROCESSING', viejo), ('PROCESSING', nuevo), ('NEVER_BILLED_BY_ML', "datetime('now', '-32 days')"), ('NEVER_BILLED_BY_ML', "datetime('now', '-90 days')"), ('ODOO_INVOICED', nuevo)):
+    for st, creado in (('ERROR', viejo), ('PROCESSING', viejo), ('PROCESSING', nuevo), ('ERROR_BG', viejo), ('ERROR_BG', nuevo), ('NEVER_BILLED_BY_ML', "datetime('now', '-32 days')"), ('NEVER_BILLED_BY_ML', "datetime('now', '-90 days')"), ('ODOO_INVOICED', nuevo)):
         m.n += 1
         q(f"INSERT INTO finance.mkp_billing_prod (marketplace, mkp_order_id, status, created_at) VALUES ('MERCADO_LIBRE_OFICIALES', ?, ?, {creado})", str(m.n), st)
     q(f"INSERT INTO finance.mkp_payments_prod (marketplace, mkp_order_id, payment_id, status, processed_at) VALUES ('MERCADO_LIBRE', '1', '1', 'MULTIPLE_INVOICES', {viejo})")
     for st, e in (('MLREM_DOUBLE_EGRESS', None), ('AMOUNT_EXCEEDS_INVOICE', None), ('ODOO_CREDITED_CHECK', None), ('F1_VIGENTE_SAT', None), ('ODOO_CREDITED', 'SIN_LIGA_SO: x'), ('ODOO_CREDITED', None)):
         q("INSERT INTO finance.mkp_credit_notes_prod (marketplace, mkp_order_id, serie, folio, status, error_log) VALUES ('MERCADO_LIBRE', '2', 'MELINC', '1', ?, ?)", st, e)
+    q("INSERT INTO finance.mkp_credit_notes_prod (marketplace, mkp_order_id, serie, folio, status, operation_class) VALUES ('MERCADO_LIBRE', '2', 'MELINC', '1', 'ODOO_CREDITED_CHECK', 'R')")
     for i, st in enumerate(('PERIODO_CERRADO', 'SUSTITUIDA', 'SIN_SUSTITUCION')):
         q("INSERT INTO finance.mkp_billing_prod (marketplace, mkp_order_id, status) VALUES ('MERCADO_LIBRE_SUST', ?, ?)", str(i), st)
     q("INSERT INTO finance.mkp_billing_prod (marketplace, mkp_order_id, status) VALUES ('MERCADO_LIBRE_REVSUST', 'EDAD:3', 'REVISADO_HASTA')")
@@ -887,7 +1028,7 @@ def caso_alerta_incluye_los_estados_que_faltaban():
     import csv
     rows = list(csv.DictReader(open(os.path.join(tmp, 'excepciones_ml.csv'), encoding='utf-8-sig')))
     got = sorted((r['Área'], r['Estado']) for r in rows)
-    assert got == sorted([('Factura', 'ERROR'), ('Factura', 'PROCESSING'), ('Factura', 'NEVER_BILLED_BY_ML'), ('Cobro', 'MULTIPLE_INVOICES'), ('NC', 'MLREM_DOUBLE_EGRESS'),
+    assert got == sorted([('Factura', 'ERROR'), ('Factura', 'PROCESSING'), ('Factura', 'ERROR_BG'), ('Factura', 'NEVER_BILLED_BY_ML'), ('Cobro', 'MULTIPLE_INVOICES'), ('NC', 'MLREM_DOUBLE_EGRESS'),
                           ('NC', 'AMOUNT_EXCEEDS_INVOICE'), ('NC', 'ODOO_CREDITED_CHECK'), ('NC', 'F1_VIGENTE_SAT'), ('NC', 'SIN_LIGA_SO'), ('Sustitución', 'PERIODO_CERRADO')]), got
     assert all(r['Qué significa'] and 'Revisar el detalle en' not in r['Qué significa'] for r in rows)
     assert 'mes cerrado' in open(os.path.join(tmp, 'email_body.html'), encoding='utf-8').read()

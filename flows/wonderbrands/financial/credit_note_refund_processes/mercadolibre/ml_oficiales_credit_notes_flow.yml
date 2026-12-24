@@ -107,8 +107,9 @@ tasks:
           ODOO_TARGET: "prod"
           # Reconsulta de la orden (sustituciones, refacturas, NC cargadas como factura): OK de Finanzas, 3-dic
           RECONSULTA: "true"
-          # NC ligada a la línea de la SO (F-101 de Finanzas); "false" la apaga
-          LIGAR_SO: "true"
+          # NC ligada a la línea de la SO (F-101). APAGADO hasta que Tech confirme que el portal de autofactura y "Crear
+          # factura" no ofrecen refacturar una SO de MeLi que vuelve a "por facturar". Encender con "true" por PR
+          LIGAR_SO: "false"
           NC_TABLE: "finance.mkp_credit_notes_prod"
           NC_SCAN_TABLE: "finance.mkp_credit_notes_scan"
           JOURNAL_CODE_DEV: "MLONC"

@@ -15,7 +15,9 @@
 #     hoy, en orden de fecha. Sin avance guardado, parte de CORRIDAS_HECHAS_HASTA: la última corrida buena anterior a este cambio.
 #   * PENDIENTES: PERIODO_CERRADO, F1_VIGENTE_SAT, SAT_SIN_RESPUESTA, MELI_SIN_RESPUESTA y ERROR se vuelven a evaluar en
 #     cada corrida. Antes de llamar a MeLi se descarta lo que sigue igual: periodo aún cerrado, F1 aún vigente en el SAT.
-#     Aquí se terminan también las sustituciones que quedaron a medias (F1 cancelada y F2 en borrador).
+#     Primero se terminan las sustituciones que quedaron a medias (F1 cancelada y F2 en borrador): mientras tanto la venta
+#     no tiene factura en Odoo, así que quedan en ERROR hasta que la F2 se publique. El resto rota: MAX_PENDIENTES por
+#     corrida, el que lleva más tiempo sin revisarse primero. Si MeLi falla en los pendientes, las edades se revisan igual.
 #   * TOPE: MAX_CASOS consultas a MeLi por corrida entre las dos cosas (lo normal es ~500: ~170 facturas por día x 3
 #     edades). Lo que no cabe sigue en la siguiente corrida. Si MeLi no responde MAX_FALLAS veces seguidas, se detiene.
 #
@@ -58,7 +60,7 @@ MAX_CASOS = int(os.getenv("MAX_CASOS", "1000"))
 F1_DESDE = os.getenv("F1_DESDE", "")   # opcional: solo F1 con fecha >= (p. ej. para no chocar con un traslado en curso)
 F1_HASTA = os.getenv("F1_HASTA", "")   # opcional: solo F1 con fecha <=
 FECHAS_F1 = os.getenv("FECHAS_F1", "").strip()   # repaso manual (modo detectar): fechas de la F1
-MAX_PENDIENTES = int(os.getenv("MAX_PENDIENTES", "200"))   # pendientes por corrida, el más antiguo primero
+MAX_PENDIENTES = int(os.getenv("MAX_PENDIENTES", "200"))   # pendientes por corrida que cuestan una consulta (SAT o MeLi)
 MAX_FALLAS = int(os.getenv("MAX_FALLAS", "10"))            # fallas seguidas de MeLi antes de detener la corrida
 CORRIDAS_HECHAS_HASTA = os.getenv("CORRIDAS_HECHAS_HASTA", "2026-12-24")   # hasta ese día revisó la versión sin avance
 MKP_SUST = nc06.MKP_MARKETPLACE.replace('MERCADO_LIBRE', 'MERCADO_LIBRE_SUST', 1)
@@ -128,33 +130,41 @@ def facturas_pg(odoo, cfg, fecha, desde_id=0):
 
 
 def pendientes(cur, odoo, cfg):
-    """[(orden, F1)] de las sustituciones que esperaban algo que ya cambió. Sin llamar a MeLi descarta las que siguen
+    """Dos listas [(orden, F1)] de sustituciones por retomar: las que quedaron a medias (F1 fuera de Odoo) y hasta
+    MAX_PENDIENTES del resto, el que lleva más tiempo sin revisarse primero. Sin llamar a MeLi descarta las que siguen
     igual. La F1 es la factura que la tabla de control tiene para la orden."""
     cur.execute(f"""SELECT s.mkp_order_id, s.status, IFNULL(s.error_log, ''), b.cfdi_uuid FROM finance.mkp_billing_prod s
                     JOIN finance.mkp_billing_prod b ON b.marketplace = %s AND b.mkp_order_id = s.mkp_order_id
                     WHERE s.marketplace = %s AND s.status IN ({','.join(['%s'] * len(RETOMAR))}) AND b.cfdi_uuid IS NOT NULL
-                    ORDER BY s.processed_at, s.id LIMIT %s""", (nc06.MKP_MARKETPLACE, MKP_SUST, *RETOMAR, MAX_PENDIENTES))
+                    ORDER BY s.processed_at, s.id""", (nc06.MKP_MARKETPLACE, MKP_SUST, *RETOMAR))
     rows = [(str(o), st, note, (u or '').upper()) for o, st, note, u in cur.fetchall()]
     f1s = {}
-    if rows:   # publicadas y canceladas: una cancelada con su F2 en borrador es una sustitución a medias
-        for f in odoo.read('account.move', [('move_type', '=', 'out_invoice'), ('l10n_mx_edi_cfdi_uuid', 'in', [r[3] for r in rows])], INV_FIELDS):
+    for i in range(0, len(rows), 500):   # publicadas y canceladas: una cancelada con su F2 en borrador está a medias
+        for f in odoo.read('account.move', [('move_type', '=', 'out_invoice'), ('l10n_mx_edi_cfdi_uuid', 'in', [r[3] for r in rows[i:i + 500]])], INV_FIELDS):
             u = (f['l10n_mx_edi_cfdi_uuid'] or '').upper()
             if u not in f1s or f['state'] == 'posted':
                 f1s[u] = f
-    out, igual = [], 0
+    medias, resto, cerrados = [], [], 0
     for order, st, note, u in rows:
         f1 = f1s.get(u)
-        if st == 'PERIODO_CERRADO' and f1:
+        if st == 'PERIODO_CERRADO' and f1:   # no cuesta ninguna consulta: no ocupa lugar en el tope
             fechas = re.findall(r'\d{4}-\d{2}-\d{2}', note.split('(')[0]) + [str(f1['date'])]
             if cfg['lock_date'] and min(fechas) <= cfg['lock_date']:
-                igual += 1
+                cerrados += 1
                 continue
-        if st == 'F1_VIGENTE_SAT' and f1 and f1['state'] == 'posted' and nc06.sat_state(odoo, f1) != 'Cancelado':
-            igual += 1
+        (medias if f1 and f1['state'] != 'posted' else resto).append((order, st, f1))
+    out, vigentes = [], 0
+    for order, st, f1 in resto[:MAX_PENDIENTES]:
+        if st == 'F1_VIGENTE_SAT' and f1 and nc06.sat_state(odoo, f1) != 'Cancelado':
+            vigentes += 1
+            if not DRY_RUN:   # se marca como revisada para que la siguiente corrida tome otras
+                ejecutar(cur, "UPDATE finance.mkp_billing_prod SET processed_at = UTC_TIMESTAMP() WHERE marketplace = %s AND mkp_order_id = %s",
+                         (MKP_SUST, order))
             continue
         out.append((order, f1))
-    log.info(f"Pendientes de corridas anteriores: {len(rows)} | siguen igual: {igual} | por revisar: {len(out)}")
-    return out
+    log.info(f"Pendientes de corridas anteriores: {len(rows)} | a medias: {len(medias)} | periodo aún cerrado: {cerrados} | "
+             f"original aún vigente en el SAT: {vigentes} | por revisar: {len(medias) + len(out)} | para otra corrida: {max(len(resto) - MAX_PENDIENTES, 0)}")
+    return [(o, f) for o, _, f in medias], out
 
 
 def revisar(odoo, cur, cfg, headers, order, f1, f2_uuid, row):
@@ -164,10 +174,14 @@ def revisar(odoo, cur, cfg, headers, order, f1, f2_uuid, row):
     fallas = []
     doc = nc06.fetch_sale_document(headers, order, fallas)
     time.sleep(0.25)
+    sin_f1 = f1['state'] != 'posted'   # sustitución a medias: la venta está sin factura hasta que entre la F2
     if not doc and fallas:
         return "MELI_SIN_RESPUESTA", f"MeLi no respondió ({fallas[-1]}); se vuelve a consultar en la siguiente corrida"
     f2 = nc06.parse_invoice_cfdi(doc) if doc else None
     f1u = (f1['l10n_mx_edi_cfdi_uuid'] or '').upper()
+    if sin_f1 and (not f2 or f2['uuid'] == f1u):
+        return "ERROR", (f"{f1['name']} ya no está publicada en Odoo ({f1['state']}) y MeLi no entrega la factura que la sustituye: "
+                         "la venta está sin factura. Se vuelve a consultar")
     if not f2 or f2['uuid'] == f1u:
         return "SIN_SUSTITUCION", "MeLi devuelve la misma factura (no hay F2)" if f2 else "MeLi no devolvió factura"
     row["UUID F2"] = f2['uuid']
@@ -176,7 +190,7 @@ def revisar(odoo, cur, cfg, headers, order, f1, f2_uuid, row):
     if f1u not in [u.upper() for u in f2['rels'].get('04', [])]:
         return "SIN_RELACION_04", f"La vigente {f2['serie']}-{f2['folio']} no sustituye a la F1: {f2['rels']}"
     nota_ok = f"Sustituida (relación 04): {f1['name']} {f1u} -> {f2['serie']}-{f2['folio']} {f2['uuid']}"
-    if f1['state'] != 'posted':
+    if sin_f1:
         f2_odoo = odoo.read('account.move', [('move_type', '=', 'out_invoice'), ('state', '!=', 'cancel'),
                                              ('l10n_mx_edi_cfdi_uuid', '=ilike', f2['uuid'])], ['id', 'state'], limit=1)
         if not f2_odoo:
@@ -248,7 +262,7 @@ def main():
         out.append(row)
         if status != "SIN_SUSTITUCION":
             log.info(f"{order} {row['F1']}: {status} {note}")
-        if estado["fallas"] >= MAX_FALLAS:
+        if estado["fallas"] >= MAX_FALLAS and not pendiente:
             raise RuntimeError(f"MeLi no respondió {MAX_FALLAS} consultas seguidas: se detiene; la siguiente corrida sigue desde aquí")
 
     log.info(f"=== Sustituciones relación 04 | modo {MODO} | {'EN SECO' if DRY_RUN else 'REAL'} | {nc06.ODOO_URL} | "
@@ -259,10 +273,13 @@ def main():
         elif FECHAS_F1:
             correr_fechas(odoo, cfg, procesar, estado, rango_fechas(FECHAS_F1))
         else:
-            for order, f1 in pendientes(cur, odoo, cfg):
-                if estado["consultas"] >= MAX_CASOS:
-                    break
-                procesar(order, f1, pendiente=True)
+            for grupo in pendientes(cur, odoo, cfg):
+                estado["fallas"] = 0
+                for order, f1 in grupo:
+                    if estado["consultas"] >= MAX_CASOS or estado["fallas"] >= MAX_FALLAS:
+                        break   # con MeLi fallando, los demás del grupo esperan; lo que sigue se revisa igual
+                    procesar(order, f1, pendiente=True)
+            estado["fallas"] = 0
             correr_edades(odoo, cur, cfg, procesar, estado)
     finally:   # aunque la corrida se detenga, lo hecho queda en el CSV y en el resumen
         path = os.path.join(_HERE, "finanzas", f"Sustituciones_rel04_{MODO}_{'seco_' if DRY_RUN else ''}{datetime.now():%Y-%m-%d_%H%M}.csv")
