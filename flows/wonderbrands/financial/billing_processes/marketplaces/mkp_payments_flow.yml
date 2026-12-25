@@ -1,0 +1,127 @@
+id: mkp_payments_flow
+namespace: wonderbrands.financial.billing_processes.marketplaces
+description: |
+  Aplicación de cobros de TikTok Shop y Coppel en Odoo, factura por factura.
+  Ver processes/wonderbrands/financial/billing_processes/marketplaces/README_COBROS.md
+
+  APAGADO: el trigger lleva disabled: true y dry_run arranca en true. Para
+  encenderlo falta que Finanzas fije la fecha de arranque. Sin fecha, los scripts
+  abortan: los depósitos anteriores ya están en global contra la cuenta por
+  cobrar y cobrarlos otra vez duplicaría el abono.
+
+# Dos corridas a la vez podrían pagar dos veces la misma factura.
+# FAIL: la ejecución nueva falla y avisa por Slack; no se encola.
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  # La fija Finanzas. Al encender el flujo se pone aquí como defaults, por PR.
+  # Es la fecha en que el marketplace PAGÓ, no la de la venta.
+  - id: desde_tiktok
+    type: STRING
+    required: false
+    displayName: "TikTok: primer día de pago que aplica el flujo (AAAA-MM-DD). Obligatoria"
+  - id: desde_coppel
+    type: STRING
+    required: false
+    displayName: "Coppel: primera fecha de corte que aplica el flujo (AAAA-MM-DD). Obligatoria"
+  - id: dry_run
+    type: BOOL
+    defaults: true
+    displayName: "En seco: dice qué haría (CSV en las salidas) sin escribir en Odoo ni en MySQL"
+  - id: max_cobros
+    type: STRING
+    defaults: "300"
+    displayName: "Tope de cobros aplicados POR FUENTE (300 = hasta 600 en total, unos 20 minutos)"
+  - id: cupon_facturado
+    type: SELECT
+    values: ["retener", "aplicar"]
+    defaults: "retener"
+    displayName: "TikTok: si la factura ya incluye el cupón, retener el cobro o aplicarlo completo (decide Finanzas)"
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  scripts: "processes/wonderbrands/financial/billing_processes/marketplaces"
+
+tasks:
+  - id: working_env_cobros
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      # Sin retry automático: un fallo se revisa a mano. La siguiente corrida
+      # busca en Odoo lo que haya quedado a medias antes de escribir.
+      - id: cobros
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT2H
+        # v2.0: trae google-auth, que usa la carga del reporte de Coppel.
+        containerImage: wonderbrands-python:v2.0
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          MKP_ENTORNO: "prod"
+          PYTHONUNBUFFERED: "1"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          KESTRA_EXECUTION_ID: "{{ execution.id }}"
+          # Cuenta de servicio con lectura en la carpeta "Coppel - Reporte de pagos".
+          GOOGLE_CREDS_JSON: "{{ secret('GOOGLE_CREDS_TIKTOK_JSON') }}"
+          MKP_COBROS_DRY_RUN: "{{ inputs.dry_run ? '1' : '0' }}"
+          MKP_COBROS_MAX: "{{ inputs.max_cobros }}"
+          MKP_CUPON_FACTURADO: "{{ inputs.cupon_facturado }}"
+          DESDE_TIKTOK: "{{ inputs.desde_tiktok ?? '' }}"
+          DESDE_COPPEL: "{{ inputs.desde_coppel ?? '' }}"
+        outputFiles:
+          - "cobros_*.csv"
+        commands:
+          # TikTok primero: no depende de que Finanzas haya dejado un archivo.
+          - MKP=TIKTOK MKP_COBROS_DESDE="$DESDE_TIKTOK" python {{ vars.scripts }}/03_mkp_miner_cobros.py
+          - MKP=TIKTOK MKP_COBROS_DESDE="$DESDE_TIKTOK" MKP_COBROS_CSV=cobros_tiktok.csv python {{ vars.scripts }}/04_mkp_loader_cobros.py
+          - python {{ vars.scripts }}/02_mkp_carga_pagos_coppel.py
+          - MKP=COPPEL MKP_COBROS_DESDE="$DESDE_COPPEL" python {{ vars.scripts }}/03_mkp_miner_cobros.py
+          - MKP=COPPEL MKP_COBROS_DESDE="$DESDE_COPPEL" MKP_COBROS_CSV=cobros_coppel.csv python {{ vars.scripts }}/04_mkp_loader_cobros.py
+
+triggers:
+  # 08:20 CDMX: mkp_billing_flow arranca a las 07:30 y tarda unos 25 minutos, así
+  # que las facturas del día ya existen. Con 300 cobros por fuente termina antes
+  # de ML Oficiales y del cierre de Amazon (09:00). A las 08:30 solo corre la
+  # alerta SAT de Amazon, que no escribe.
+  - id: corrida_diaria
+    type: io.kestra.plugin.core.trigger.Schedule
+    disabled: true
+    cron: "20 8 * * *"
+    timezone: America/Mexico_City
+    recoverMissedSchedules: LAST
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en los cobros de TikTok / Coppel* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecución sigue activa: NO relanzar a mano._"
+      }

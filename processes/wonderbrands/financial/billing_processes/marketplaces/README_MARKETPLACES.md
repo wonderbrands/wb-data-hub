@@ -112,6 +112,6 @@ El total es igual a lo pagado y los 192 UUID son distintos. Verificado en el reg
 
 - **SO de `Team_Muestras` con precio:** no la toma este proceso ni el 1a1. Sale en el aviso `SO_SIN_VENTA`. No hay ninguna desde noviembre.
 
-- **Cobros** de TikTok (diario TTK, 102.03.010, con el cupón a 403.01.004 + 208.01.001) y de Coppel (diario CPL, 102.03.009, reporte de pagos de Finanzas).
+- **Cobros** de TikTok y Coppel: construidos y apagados. Ver `README_COBROS.md`.
 - **Cierre del $0.01** de las muestras.
 - **NC** de TikTok y Coppel con reclasificación del retorno (AUTORET) y ajuste de costo (AUTOCOGS), como en Amazon.
