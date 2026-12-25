@@ -60,10 +60,14 @@ Clasificacion de la ORDEN:
 
 Las filas en estado final (facturadas, TOTAL_DIFF...) no se tocan. Las que
 siguen abiertas se reescriben en cada corrida; si la orden cambio de
-clasificacion, las que sobran pasan a DESCARTADA.
+clasificacion, las que sobran pasan a DESCARTADA. Un ERROR con menos de 3
+intentos cuenta como abierto: vuelve a su pendiente y conserva el contador.
 
 Variables:
   WM_START_DATE  AAAA-MM-DD. Vacio = dia 1 del mes anterior (CDMX).
+  WM_ABIERTAS_DESDE  AAAA-MM-DD (2026-11-01). Las ventas anteriores a la ventana
+                 y posteriores a esta fecha que sigan abiertas se reevaluan en
+                 cada corrida; las cerradas no. Lo mas viejo es del barrido.
   WM_END_DATE    AAAA-MM-DD exclusivo. Vacio = sin tope.
   WM_SOLO_PEDIDOS  lista de customer_order_id separada por comas: solo esos
                  pedidos, sin importar la fecha (reemplazos de CFDI, barrido).
@@ -86,6 +90,7 @@ from _wm_common import (configurar_log, log, banner, get_db_connection, notify_s
                         ST_ORDEN_MIXTA, ST_WM_REVISAR, ST_WM_EXCEDENTE, ST_DESCARTADA,
                         ST_MANUAL_SERIE, SKUS_FACTURA_MANUAL, USAR_CRAWLER, PRE_RECIBIDO,
                         ST_WM_CANCELADO, ST_WM_CANCELADO_PARCIAL, PRE_CON_ERROR,
+                        ST_ERROR, MAX_REINTENTOS, ST_WM_NO_VIGENTE,
                         precfdi_por_linea, cfdis_ligados_por_linea, recibidos_por_linea,
                         peticiones_por_orden, es_linea_propia, SUFIJO_RESTO,
                         inicio_de_mes, a_float, a_json, normalizar_uuid, lotes, a_datetime,
@@ -99,6 +104,8 @@ if not WM_START_DATE:
 WM_END_DATE = os.getenv('WM_END_DATE', '').strip() or None
 SOLO_PEDIDOS = sorted({p.strip() for p in os.getenv('WM_SOLO_PEDIDOS', '').split(',') if p.strip()})
 
+ABIERTAS_DESDE = os.getenv('WM_ABIERTAS_DESDE', '2026-11-01').strip()
+
 ESTADO_VIGENTE = 'CON_XML_PDF'
 
 
@@ -106,7 +113,24 @@ ESTADO_VIGENTE = 'CON_XML_PDF'
 # LECTURAS
 # =============================================================================
 
-def leer_ftm(cur):
+def pedidos_abiertos_viejos(cur):
+    """Pedidos con una fila abierta cuya venta ya salio de la ventana (el 1-ene las
+    de noviembre). Sin esto dejan de revisarse y no se facturan nunca. Cuenta
+    tambien el CFDI cancelado en el SAT: puede llegar su reemplazo."""
+    abiertos = REFRESCABLES + (ST_WM_NO_VIGENTE,)
+    cur.execute(f"""
+        SELECT DISTINCT SUBSTRING_INDEX(mkp_order_id, ':', 1) AS pedido FROM {TBL_BILLING}
+        WHERE marketplace = %s
+          AND (status IN ({','.join(['%s'] * len(abiertos))})
+               OR (status = %s AND COALESCE(retry_count_loader, 0) < %s))
+          AND JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.order_date')) >= %s
+          AND JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.order_date')) < %s
+    """, (MARKETPLACE, *abiertos, ST_ERROR, MAX_REINTENTOS, ABIERTAS_DESDE, WM_START_DATE))
+    return sorted(r['pedido'] for r in cur.fetchall())
+
+
+def leer_ftm(cur, pedidos=None):
+    pedidos = pedidos or SOLO_PEDIDOS
     sql = """
         SELECT customer_order_id, purchase_order_id, so_prime_line_sub_line_no AS iderp,
                so, sku, quantity, price_without_tax_amount, tax_amount, price_amount,
@@ -115,11 +139,11 @@ def leer_ftm(cur):
         WHERE type = 'Order' AND order_date >= %s
     """
     params = [WM_START_DATE]
-    if SOLO_PEDIDOS:
+    if pedidos:
         # Pedidos puntuales fuera de la ventana (reemplazos de CFDI, barrido).
         sql = sql.replace('AND order_date >= %s',
-                          f"AND customer_order_id IN ({','.join(['%s'] * len(SOLO_PEDIDOS))})")
-        params = list(SOLO_PEDIDOS)
+                          f"AND customer_order_id IN ({','.join(['%s'] * len(pedidos))})")
+        params = list(pedidos)
     elif WM_END_DATE:
         sql += " AND order_date < %s"
         params.append(WM_END_DATE)
@@ -221,12 +245,19 @@ def leer_sos(cur, pedidos, so_names, pos=()):
 
 
 def leer_filas_existentes(cur):
-    cur.execute(f"""SELECT id, mkp_order_id, status FROM {TBL_BILLING}
+    cur.execute(f"""SELECT id, mkp_order_id, status, retry_count_loader FROM {TBL_BILLING}
                     WHERE marketplace = %s""", (MARKETPLACE,))
     por_orden = defaultdict(list)
     for r in cur.fetchall():
         por_orden[r['mkp_order_id'].split(':', 1)[0]].append(r)
     return por_orden
+
+
+def es_refrescable(fila):
+    """La misma condicion que sql_upsert(): estados abiertos y ERROR con
+    reintentos disponibles. Un ERROR agotado se queda para revisarlo a mano."""
+    return fila['status'] in REFRESCABLES or (
+        fila['status'] == ST_ERROR and (fila['retry_count_loader'] or 0) < MAX_REINTENTOS)
 
 
 # =============================================================================
@@ -429,11 +460,12 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
     # sin CFDI vigente: espera todo el mes por si el cliente la corrige; con el
     # mes cerrado se factura a publico general como cualquier venta de WB (04
     # pone la fecha). Si Walmart timbra despues, 03 lo marca DOBLE_CFDI
-    # (Finanzas, 7-dic, punto 10).
+    # (Finanzas, 7-dic, punto 10). El crawler llama ERROR / NUEVO a lo mismo: si
+    # Data lo carga antes del cierre no debe volver a detener la orden.
     if tipos <= {'WB', 'REVISAR'} and 'REVISAR' in tipos:
         motivos = {m for v in clases.values() if v[0] == 'REVISAR' for m in v[1]}
-        if motivos <= {'API:CON_ERROR', 'API:NUEVO'} and \
-                a_datetime(lineas[0]['order_date']) < inicio_de_mes():
+        if motivos & {'API:CON_ERROR', 'API:NUEVO'} and mes_cerrado \
+                and motivos <= {'API:CON_ERROR', 'API:NUEVO', 'ERROR', 'NUEVO'}:
             return [fila_orden(ST_PENDING_WB, f"Peticion a Walmart sin CFDI ({', '.join(sorted(motivos))}) y "
                                               f"el mes ya cerro: se factura a publico general")]
 
@@ -456,7 +488,7 @@ def filas_deseadas(pedido, lineas, fenix, peticiones, por_ref, por_nombre, estad
 
 def sql_upsert():
     r = ', '.join(f"'{s}'" for s in REFRESCABLES)
-    cond = f"status IN ({r})"
+    cond = f"(status IN ({r}) OR (status = '{ST_ERROR}' AND COALESCE(retry_count_loader, 0) < {MAX_REINTENTOS}))"
     return f"""
         INSERT INTO {TBL_BILLING}
             (marketplace, mkp_order_id, odoo_so_name, cfdi_uuid, total_amount, raw_json,
@@ -485,6 +517,11 @@ def main():
     cur = db.cursor(dictionary=True)
 
     ordenes = leer_ftm(cur)
+    if not SOLO_PEDIDOS:
+        viejos = [p for p in pedidos_abiertos_viejos(cur) if p not in ordenes]
+        for chunk in lotes(viejos, 500):
+            ordenes.update(leer_ftm(cur, chunk))
+        log.info(f"Ventas anteriores a {WM_START_DATE} que siguen abiertas y se reevaluan: {len(viejos)}")
     pedidos = list(ordenes.keys())
     log.info(f"FTM: {sum(len(v) for v in ordenes.values())} lineas en {len(pedidos)} ordenes.")
     if not pedidos:
@@ -534,9 +571,9 @@ def main():
     # Filas abiertas de estas ordenes que ya no corresponden.
     claves = {f['mkp_order_id'] for f in deseadas}
     descartar = [r for p in pedidos for r in existentes.get(p, [])
-                 if r['mkp_order_id'] not in claves and r['status'] in REFRESCABLES]
+                 if r['mkp_order_id'] not in claves and es_refrescable(r)]
     cerradas_conflicto = [r for p in pedidos for r in existentes.get(p, [])
-                          if r['mkp_order_id'] not in claves and r['status'] not in REFRESCABLES
+                          if r['mkp_order_id'] not in claves and not es_refrescable(r)
                           and r['status'] != ST_DESCARTADA]
 
     resumen = Counter(f['status'] for f in deseadas)

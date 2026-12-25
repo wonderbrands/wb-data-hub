@@ -1,3 +1,4 @@
+import http.client
 import xmlrpc.client
 import mysql.connector
 import os
@@ -5,6 +6,7 @@ import logging
 import time
 import base64
 import xml.etree.ElementTree as ET
+from xml.parsers.expat import ExpatError
 import concurrent.futures
 import threading
 import sys
@@ -92,6 +94,8 @@ SLEEP_BETWEEN_BATCHES   = int(os.getenv("SLEEP_BETWEEN_BATCHES", "10"))  # Segun
 MAX_EMPTY_RUNS          = int(os.getenv("MAX_EMPTY_RUNS", "2"))          # Intentos vacíos antes de terminar
 SLEEP_SECONDS           = int(os.getenv("SLEEP_SECONDS", "15"))          # Espera entre intentos vacíos
 ODOO_TIMEOUT            = int(os.getenv("ODOO_TIMEOUT", "120"))          # Timeout XML-RPC en segundos
+WRITE_RECHECK_SECONDS   = int(os.getenv("WRITE_RECHECK_SECONDS", "10"))  # Espera antes de leer si una escritura incierta quedó
+MAX_ACTION_POST_RETRIES = 5                                              # Intentos de publicar el lote si falla la red
 # ----------------------------------------------------------------------------
 
 ERROR_502_COUNTER = 0
@@ -141,9 +145,25 @@ class TimeoutTransport(xmlrpc.client.SafeTransport):
         return conn
 
 
+class OdooWriteUncertain(Exception):
+    """Una escritura falló por red (502, timeout): no se sabe si Odoo hizo commit. No se repite a ciegas,
+    se reconcilia leyendo (CLAUDE.md, sección 6)."""
+
+
+def es_error_de_red(e):
+    """502, timeout, conexión cortada o respuesta que no es XML-RPC. Se decide por el tipo y no buscando "502" en el
+    texto: hay órdenes y SO con 502 en su número."""
+    if isinstance(e, xmlrpc.client.Fault):
+        return False
+    return isinstance(e, (OdooWriteUncertain, xmlrpc.client.Error, OSError, http.client.HTTPException, ExpatError))
+
+
+METODOS_LECTURA = ('search', 'search_read', 'search_count', 'read', 'fields_get')
+
+
 class OdooModelProxy:
     """
-    Proxy para envolver las llamadas a Odoo con reintentos automáticos,
+    Proxy para envolver las llamadas a Odoo con reintentos automáticos (solo lecturas),
     renovación de sesión TLS y un TIMEOUT estricto para evitar procesos colgados.
     """
     def __init__(self, url, db, user, pwd, timeout=ODOO_TIMEOUT, max_retries_init=3, delay_init=2):
@@ -196,10 +216,18 @@ class OdooModelProxy:
                     return self.models.execute_kw(self.db, self.uid, self.pwd, model, method, args, kwargs)
                 else:
                     return self.models.execute_kw(self.db, self.uid, self.pwd, model, method, args)
-            except xmlrpc.client.Fault as e:
-                # Errores de negocio de Odoo no se reintentan
+            except (xmlrpc.client.Fault, TypeError) as e:
+                # Errores de negocio de Odoo no se reintentan (TypeError: un valor que XML-RPC no puede enviar)
                 raise e
-            except (xmlrpc.client.ProtocolError, TimeoutError, OSError) as e:
+            except Exception as e:
+                if method not in METODOS_LECTURA:
+                    ERROR_502_COUNTER += 1
+                    log.warning(f"Escritura incierta en Odoo [{model}.{method}]: {e}. No se repite: se reconcilia leyendo.")
+                    try:
+                        self.reauthenticate()
+                    except Exception as auth_e:
+                        log.warning(f"Error al reautenticar con Odoo: {auth_e}")
+                    raise OdooWriteUncertain(f"Escritura incierta en {model}.{method}: {e}")
                 # Capturamos ProtocolError (502), TimeoutError y caídas de socket (OSError)
                 ERROR_502_COUNTER += 1
                 log.warning(f"Error de red/Timeout: {e.errcode if hasattr(e, 'errcode') else ''} / {e.errmsg if hasattr(e, 'errmsg') else ''}) en Odoo [{model}.{method}]: {str(e)}. Intento {attempt}/{max_retries}...")
@@ -210,16 +238,6 @@ class OdooModelProxy:
                     self.reauthenticate()
                 except Exception as auth_e:
                     log.warning(f"Error al reautenticar con Odoo: {str(auth_e)}")
-            except Exception as e:
-                log.warning(f"Error de comunicación en Odoo [{model}.{method}]. Intento {attempt}/{max_retries}: {str(e)}")
-                ERROR_502_COUNTER += 1
-                if attempt == max_retries:
-                    raise e
-                time.sleep(delay * attempt)
-                try:
-                    self.reauthenticate()
-                except Exception:
-                    pass
 
 
 def get_account_id(models, db, uid, pwd, code):
@@ -245,6 +263,131 @@ def validar_impuesto(models):
                         f"con transitoria {ACCOUNT_IVA_NO_COBRADO} (exigibilidad {t['tax_exigibility']}, "
                         f"transitoria {transitoria or 'ninguna'}). Revisar TAX_ID_MARKETPLACES.")
     return t
+
+
+def es_factura_envio(inv):
+    """Factura del envío acordado que emite el 07 (ref AUTOINV:<SO>:ENVIO). Lleva la SO en invoice_origin, pero
+    no es la factura del producto."""
+    return str(inv.get('ref') or '').endswith(':ENVIO')
+
+
+def es_producto_envio(product):
+    """product = [id, '[C-ENVIO] ...']. Por el código, no por el nombre: hay productos "... Envío Gratis"."""
+    code = str(product[1]).split(']')[0] if product and str(product[1]).startswith('[') else ''
+    return 'ENVIO' in code.upper()
+
+
+def ids_facturas_envio(models, invoices):
+    """Ids de las facturas que son solo del envío: la del 07 (por ref) y las hechas a mano, cuyas líneas de producto son
+    todas C-ENVIO."""
+    ids = {inv['id'] for inv in invoices if es_factura_envio(inv)}
+    others = [inv['id'] for inv in invoices if inv['id'] not in ids]
+    if others:
+        lines = models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.move.line', 'search_read',
+                                  [[('move_id', 'in', others), ('display_type', '=', 'product')]],
+                                  {'fields': ['move_id', 'product_id']})
+        by_move = {}
+        for line in lines:
+            by_move.setdefault(line['move_id'][0], []).append(es_producto_envio(line['product_id']))
+        ids.update(move_id for move_id, flags in by_move.items() if all(flags))
+    return ids
+
+
+def create_invoice(models, invoice_vals):
+    """Crea el borrador. Si la escritura queda incierta, lee si Odoo lo creó antes de darla por fallida: el lote ya
+    comprobó que la SO no tenía factura, así que un borrador nuevo con ese origen es este. Si no aparece, no se crea
+    otro: la orden queda en ERROR_BG y la siguiente corrida reanuda el borrador si llegó tarde."""
+    try:
+        return models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.move', 'create', [invoice_vals])
+    except OdooWriteUncertain:
+        time.sleep(WRITE_RECHECK_SECONDS)
+        found = models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.move', 'search_read',
+                                  [[('invoice_origin', '=', invoice_vals['invoice_origin']),
+                                    ('move_type', '=', 'out_invoice'), ('state', '=', 'draft')]],
+                                  {'fields': ['id', 'ref']})
+        envio_ids = ids_facturas_envio(models, found)
+        found = [inv for inv in found if inv['id'] not in envio_ids]
+        if len(found) != 1:
+            raise
+        return found[0]['id']
+
+
+def facturas_publicadas(models, inv_ids):
+    rows = models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.move', 'read', [inv_ids], {'fields': ['state']})
+    return {r['id'] for r in rows if r['state'] == 'posted'}
+
+
+def post_invoices(models, inv_ids):
+    """Publica el lote en una sola llamada. Devuelve {inv_id: None si quedó publicada, o (status, motivo)}.
+      - Red (502, timeout): antes de volver a intentar se lee cuáles ya quedaron publicadas.
+      - Rechazo de Odoo (la transacción se revierte completa) o intentos de red agotados: se publica una por una, para que
+        una sola factura no detenga a las demás. La rechazada queda en ERROR con su motivo; la que falla por red, en ERROR_BG.
+      - Lote de varias en el que no se publicó ninguna: la causa es común (permiso, periodo, configuración), no de cada
+        factura. Queda en ERROR_BG, que no gasta reintentos, y entra sola cuando la causa se resuelve."""
+    result, pending, error, verify = {}, list(inv_ids), '', False
+    for attempt in range(1, MAX_ACTION_POST_RETRIES + 1):
+        try:
+            if verify:
+                posted = facturas_publicadas(models, pending)
+                result.update({i: None for i in posted})
+                pending = [i for i in pending if i not in posted]
+                verify = False
+                if not pending:
+                    return result
+            models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.move', 'action_post', [pending])
+            result.update({i: None for i in pending})
+            return result
+        except xmlrpc.client.Fault as ex:
+            if "cannot marshal None" in str(ex):   # Odoo sí publicó; solo falla al responder
+                result.update({i: None for i in pending})
+                return result
+            error = str(ex)
+            break
+        except Exception as ex:
+            error, verify = str(ex), True
+            wait = min(5 * attempt, 60)
+            log.warning(f"Error de red en action_post (intento {attempt}/{MAX_ACTION_POST_RETRIES}). "
+                        f"Se revisa qué quedó publicado en {wait}s...")
+            time.sleep(wait)
+
+    if verify:   # se agotaron los intentos por red: solo se sigue si Odoo responde y sobre las que no quedaron
+        try:
+            posted = facturas_publicadas(models, pending)
+        except Exception:
+            result.update({i: ('ERROR_BG', f"Error de red en action_post() por lote: {error}") for i in pending})
+            return result
+        result.update({i: None for i in posted})
+        pending = [i for i in pending if i not in posted]
+        if not pending:
+            return result
+
+    log.warning(f"El lote de {len(pending)} factura(s) no se publicó; se publican una por una. Motivo: {error[:300]}")
+    network_errors = 0
+    for inv_id in pending:
+        if network_errors >= 3:   # Odoo no responde: no se insiste con el resto
+            result[inv_id] = ('ERROR_BG', "Sin intentar: Odoo dejó de responder al publicar una por una")
+            continue
+        try:
+            models.execute_kw(ODOO_DB, models.uid, ODOO_PASSWORD, 'account.move', 'action_post', [[inv_id]])
+            result[inv_id] = None
+            continue
+        except xmlrpc.client.Fault as ex:
+            if "cannot marshal None" in str(ex):
+                result[inv_id] = None
+                continue
+            failure = ('ERROR', f"Odoo rechazó la publicación: {ex}")
+        except Exception as ex:
+            network_errors += 1
+            failure = ('ERROR_BG', f"Error de red en action_post(): {ex}")
+            time.sleep(WRITE_RECHECK_SECONDS)
+        try:
+            result[inv_id] = None if facturas_publicadas(models, [inv_id]) else failure
+        except Exception:
+            result[inv_id] = failure
+    if len(inv_ids) > 1 and all(result.values()):
+        result = {i: ('ERROR_BG', f"No se publicó ninguna de las {len(inv_ids)} del lote (causa común probable). {reason}")
+                  for i, (_, reason) in result.items()}
+    return result
 
 
 # -------------------------------------------------------------------------------
@@ -277,6 +420,44 @@ def reset_stuck_processing_records(marketplace=MKP_MARKETPLACE):
     except Exception as e:
         log.error(f"No se pudo ejecutar la limpieza de registros 'PROCESSING': {e}")
 # -------------------------------------------------------------------------------
+
+
+def leer_cashback(cursor, order_ids):
+    """{orden: cashback} que MeLi paga al comprador, por pieza x piezas. Solo el que paga MeLi: lo que pone el
+    vendedor sí baja el precio del CFDI. cursor de diccionario."""
+    out = {}
+    ids = [str(o) for o in order_ids]
+    for i in range(0, len(ids), 500):
+        ch = ids[i:i + 500]
+        cursor.execute(f"""SELECT order_id, SUM(amount_meli * quantity) AS cashback FROM somos_reyes.ml_order_discounts
+                           WHERE type = 'cashback' AND amount_meli > 0 AND IFNULL(amount_seller, 0) = 0
+                             AND order_id IN ({','.join(['%s'] * len(ch))}) GROUP BY order_id""", tuple(ch))
+        out.update({str(r['order_id']): float(r['cashback']) for r in cursor.fetchall()})
+    return out
+
+
+def reabrir_total_diff_cashback(marketplace=MKP_MARKETPLACE):
+    """TOTAL_DIFF no se reintenta. Vuelven a PENDING, una sola vez, las que tienen cashback de MeLi y se detuvieron sin
+    tomarlo en cuenta: las anteriores a esta regla y las que llegaron antes que su dato (la tabla de descuentos se
+    carga aparte). Si aun así no cuadran, su nota nombra el cashback y ya no se abren. Se ejecuta al arrancar."""
+    try:
+        db = get_db_connection()
+        cursor = db.cursor(dictionary=True)
+        cursor.execute(f"""SELECT id, mkp_order_id FROM {BILLING_TABLE} WHERE marketplace = %s AND status = 'TOTAL_DIFF'
+                           AND IFNULL(error_log, '') NOT LIKE '%%cashback%%'""", (marketplace,))
+        rows = cursor.fetchall()
+        cashback = leer_cashback(cursor, [r['mkp_order_id'] for r in rows]) if rows else {}
+        ids = [r['id'] for r in rows if cashback.get(str(r['mkp_order_id']))]
+        for i in range(0, len(ids), 500):
+            ch = ids[i:i + 500]
+            cursor.execute(f"""UPDATE {BILLING_TABLE} SET status = 'PENDING'
+                               WHERE status = 'TOTAL_DIFF' AND id IN ({','.join(['%s'] * len(ch))})""", tuple(ch))
+        db.commit()
+        db.close()
+        if ids:
+            log.info(f"{len(ids)} orden(es) en TOTAL_DIFF con cashback de MeLi vuelven a PENDING.")
+    except Exception as e:
+        log.warning(f"No se pudieron reabrir las TOTAL_DIFF con cashback: {e}")
 
 
 def process_single_invoice(record, context):
@@ -411,6 +592,8 @@ def process_single_invoice(record, context):
             partner_invoice_id = so_data['partner_id'][0]
             if rfc_receptor and rfc_receptor == 'XAXX010101000':
                 partner_invoice_id = PARTNER_ID_PUBLICO_GENERAL
+            elif rfc_receptor in context.get('uncertain_rfcs', ()):
+                raise OdooWriteUncertain(f"Alta del cliente {rfc_receptor} sin confirmar en Odoo")
             else:
                 partner_invoice_id = partner_map.get(rfc_receptor, partner_invoice_id)
 
@@ -452,12 +635,13 @@ def process_single_invoice(record, context):
             #   - CUPÓN DEL VENDEDOR (coupon_amount < 0 en la fila SETTLEMENT): MeLi factura el producto neto del
             #     cupón -> las líneas de producto se ajustan en proporción para quedar con los importes del CFDI.
             #     El cobro se aplica con tope al saldo, así que queda aplicado el neto del cupón.
+            #   - CASHBACK que MeLi le regala al comprador (24-dic): desde el 18-dic la SO llega con ese importe sumado
+            #     al precio (casi siempre $15). El CFDI y el cobro van sin él: se quita de las líneas igual que el cupón.
             ship_base, ship_total = xml_parsed.get('ship_base', 0.0), xml_parsed.get('ship_total', 0.0)
             # La SO ya trae envío si tiene el producto C-ENVIO o un producto con ENVIO en su código ([C-ENVIO] ...);
             # no por el nombre: hay productos "... Envío Gratis" (Finanzas 10-dic, combo de punzones)
             def _es_envio(pid):
-                code = str(pid[1]).split(']')[0] if pid and str(pid[1]).startswith('[') else ''
-                return bool(pid) and (pid[0] == envio_pid or 'ENVIO' in code.upper())
+                return bool(pid) and (pid[0] == envio_pid or es_producto_envio(pid))
             so_has_ship = any(_es_envio(lines_map[i].get('product_id')) for i in so_data['order_line'] if lines_map.get(i))
             # Cupón del vendedor (negativo): el de la orden y, en carritos, el de todo el paquete (Finanzas 10-dic:
             # el CFDI del carrito descuenta los cupones de todas sus órdenes)
@@ -467,20 +651,43 @@ def process_single_invoice(record, context):
                 c = round(float(c or 0.0), 2)
                 if c < 0 and c not in coupons:
                     coupons.append(c)
+            # (importe, nota) que se resta de la SO: cupón, cashback o los dos
+            cashbacks = []
+            for c in (context.get('cashback_map', {}).get(record['mkp_order_id'], 0.0),
+                      context.get('pack_cashback_map', {}).get(record['mkp_order_id'], 0.0)):
+                c = round(float(c or 0.0), 2)
+                if c > 0 and c not in cashbacks:
+                    cashbacks.append(c)
+            ajustes = [(c, f"cupón del vendedor ${-c:,.2f}") for c in coupons]
+            ajustes += [(-b, f"cashback de MeLi ${b:,.2f} sumado en la SO") for b in cashbacks]
+            ajustes += [(c - b, f"cupón del vendedor ${-c:,.2f}; cashback de MeLi ${b:,.2f} sumado en la SO")
+                        for c in coupons for b in cashbacks]
             can_ship = ship_base > 0 and not so_has_ship and bool(envio_pid)
+            # ENVÍO ACORDADO (playbook 4.1.2, situación D): la SO trae una C-ENVIO sin facturar que el CFDI de MeLi no
+            # cubre. Si sin ella el total cuadra (solo o con el cupón), se importa el producto y la C-ENVIO se queda
+            # en la SO para el 07. La nota no lleva "(C-ENVIO)": con esa marca el 03 registra cobros de envío.
+            # Solo en la tienda donde corre el 07; en las demás nadie facturaría ese envío y debe seguir en la alerta.
+            if STORE.get('envio_acordado') and total_xml > 0 and abs(total_odoo - total_xml) > 1.0 and ship_base <= 0 and so_has_ship:
+                ship_pids = {lines_map[i]['product_id'][0] for i in so_data['order_line']
+                             if lines_map.get(i) and _es_envio(lines_map[i].get('product_id'))}
+                product_lines = [cmd for cmd in invoice_lines if cmd[2]['product_id'] not in ship_pids]
+                product_total = sum(cmd[2]['quantity'] * cmd[2]['price_unit'] for cmd in product_lines) * 1.16
+                if product_lines and len(product_lines) < len(invoice_lines) and any(
+                        abs(product_total + c - total_xml) <= 1.0 for c in [0.0] + [a for a, _ in ajustes]):
+                    invoice_lines, total_odoo = product_lines, product_total
+                    envio_note = "línea C-ENVIO de la SO sin incluir: el CFDI de MeLi no trae el envío"
             if abs(total_odoo - total_xml) > 1.0:
-                for add_ship, coupon in [(True, 0.0)] + [(s_, c_) for c_ in coupons for s_ in (False, True)]:
-                    add_coupon = coupon < 0
+                for add_ship, ajuste, nota in [(True, 0.0, '')] + [(s_, a_, n_) for a_, n_ in ajustes for s_ in (False, True)]:
                     if add_ship and not can_ship:
                         continue
-                    if abs(total_odoo + (ship_total if add_ship else 0) + (coupon if add_coupon else 0) - total_xml) <= 1.0:
-                        notes = []
-                        if add_coupon and total_odoo > 0:
-                            factor = (total_odoo + coupon) / total_odoo
+                    if abs(total_odoo + (ship_total if add_ship else 0) + ajuste - total_xml) <= 1.0:
+                        notes = [envio_note] if envio_note else []
+                        if ajuste and total_odoo > 0:
+                            factor = (total_odoo + ajuste) / total_odoo
                             for cmd in invoice_lines:
                                 cmd[2]['price_unit'] = round(cmd[2]['price_unit'] * factor, 6)
-                            total_odoo += coupon
-                            notes.append(f"cupón del vendedor ${-coupon:,.2f}")
+                            total_odoo += ajuste
+                            notes.append(nota)
                         if add_ship:
                             invoice_lines.append((0, 0, {'display_type': 'product', 'product_id': context['envio_product_id'],
                                                          'quantity': 1, 'price_unit': ship_base,
@@ -498,6 +705,8 @@ def process_single_invoice(record, context):
                     f"Odoo sin envío (${total_odoo:,.2f}). "
                     f"Diferencia: ${total_odoo - total_xml:,.2f}"
                 )
+                if cashbacks:   # con esta marca no se vuelve a abrir sola (reabrir_total_diff_cashback)
+                    mensaje_log += f". No la explica el cashback de MeLi (${max(cashbacks):,.2f})"
 
                 # Actualizamos al estado TOTAL_DIFF sin tocar retry_count_loader
                 cursor.execute(f"""
@@ -551,14 +760,16 @@ def process_single_invoice(record, context):
             # vigente en Odoo (documentación oficial de mail.thread, Odoo 18/19).
             # MODIFICACIÓN: Se retira tracking_disable en la creación (create) para
             # permitir el mensaje inicial en el chatter, y se agrega un mensaje custom.
-            inv_id = models.execute_kw(
-                odoo_db, uid, odoo_pwd, 'account.move', 'create', [invoice_vals],
-            )
+            inv_id = create_invoice(models, invoice_vals)
 
             # ---------------------------------------------------------------------------------
         # Buscar líneas para CxC (se ejecuta SIEMPRE: factura nueva O reanudada)
         move_lines = models.execute_kw(odoo_db, uid, odoo_pwd, 'account.move.line', 'search_read',
-                                       [[('move_id', '=', inv_id)]], {'fields': ['id', 'account_type']})
+                                       [[('move_id', '=', inv_id)]], {'fields': ['id', 'account_type', 'product_id']})
+        # Borrador reanudado con el envío del CFDI: se repone la nota que usa el 03 para registrar el cobro del envío
+        if resuming_draft and xml_parsed.get('ship_base', 0.0) > 0 and any(
+                m['product_id'] and m['product_id'][0] == context.get('envio_product_id') for m in move_lines):
+            envio_note = f"envío ${xml_parsed['ship_total']:,.2f} del CFDI (C-ENVIO)"
 
         # Consolidamos la escritura de CxC, UUID y narration en una sola llamada a account.move
         lines_to_update = [(1, m_line['id'], {'account_id': acc_cxc_ml}) for m_line in move_lines if m_line['account_type'] == 'asset_receivable']
@@ -601,6 +812,8 @@ def process_single_invoice(record, context):
             models.execute_kw(odoo_db, uid, odoo_pwd, 'account.edi.document', 'create', [{
                 'move_id': inv_id, 'edi_format_id': 2, 'attachment_id': attachment_id, 'state': 'sent'
             }])
+        except OdooWriteUncertain:
+            raise
         except Exception:
             pass  # Aviso EDI no bloqueante
 
@@ -621,8 +834,9 @@ def process_single_invoice(record, context):
         db.rollback()
         error_str = str(e)
 
-        # 1.1 ERROR BAD GATEWAY (Captura el fallo tras haber agotado los 3 reintentos en caliente del proxy)
-        if "502" in error_str or "bad gateway" in error_str.lower() or "<html" in error_str.lower() or "doctype" in error_str.lower() or "protocolerror" in error_str.lower():
+        # 1.1 ERROR DE RED (lectura con reintentos agotados o escritura incierta): no gasta reintentos ni se repite en esta
+        # corrida. El borrador, si quedó, se reanuda en la siguiente.
+        if es_error_de_red(e):
             ERROR_502_COUNTER += 1
 
             cursor.execute(f"""
@@ -771,7 +985,8 @@ def process_batch_concurrently():
     """, tuple(query_params))
     records = cursor_main.fetchall()
     # Cupón del vendedor por orden (fila SETTLEMENT de la tabla financiera, negativo): regla de TOTAL_DIFF
-    coupon_map, pack_coupon_map = {}, {}
+    # y cashback que MeLi paga al comprador (positivo), que la SO trae sumado al precio
+    coupon_map, pack_coupon_map, cashback_map, pack_cashback_map = {}, {}, {}, {}
     if records:
         try:
             ids = [r['mkp_order_id'] for r in records]
@@ -781,6 +996,7 @@ def process_batch_concurrently():
                   AND order_id IN ({','.join(['%s'] * len(ids))}) GROUP BY order_id
             """, tuple(ids))
             coupon_map = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
+            cashback_map = leer_cashback(cursor_main, ids)
             # Carritos: cupón de todas las órdenes del paquete, por orden del lote
             cursor_main.execute(f"""SELECT DISTINCT order_id, pack_id FROM somos_reyes.ml_order_update
                                     WHERE order_id IN ({','.join(['%s'] * len(ids))}) AND pack_id IS NOT NULL
@@ -799,8 +1015,10 @@ def process_batch_concurrently():
                                           AND order_id IN ({','.join(['%s'] * len(all_orders))}) GROUP BY order_id""", tuple(all_orders))
                 by_order = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
                 pack_coupon_map = {o: sum(by_order.get(m, 0.0) for m in members.get(p, ())) for o, p in pack_of.items()}
+                by_order = leer_cashback(cursor_main, all_orders)
+                pack_cashback_map = {o: sum(by_order.get(m, 0.0) for m in members.get(p, ())) for o, p in pack_of.items()}
         except Exception as e:
-            log.warning(f"No se pudo leer el cupón del vendedor: {e}")
+            log.warning(f"No se pudo leer el cupón del vendedor o el cashback: {e}")
     # ---------------------------------------------------------------------------------------
 
     if not records:
@@ -856,8 +1074,14 @@ def process_batch_concurrently():
                                           [[('invoice_origin', 'in', so_names),
                                             ('move_type', '=', 'out_invoice'),
                                             ('state', '!=', 'cancel')]],
-                                          {'fields': ['id', 'name', 'invoice_origin', 'state']})
-        invoice_map = {inv['invoice_origin']: inv for inv in existing_inv_search}
+                                          {'fields': ['id', 'name', 'invoice_origin', 'state', 'ref']})
+        envio_ids = ids_facturas_envio(models, existing_inv_search)
+        for inv in existing_inv_search:
+            if inv['id'] in envio_ids:   # la del envío acordado (07 o a mano) no es la factura del producto
+                continue
+            # Con varias, manda la publicada: nunca se reanuda un borrador si la SO ya tiene su factura
+            if invoice_map.get(inv['invoice_origin'], {}).get('state') != 'posted':
+                invoice_map[inv['invoice_origin']] = inv
 
     # ------------------- Registros PARTNER en map --------------------------------------------------
     # Parseamos el XML de cada registro del lote UNA vez, aquí (es trabajo local, no
@@ -922,6 +1146,7 @@ def process_batch_concurrently():
     partner_map = {}
     partners_created = 0
     partners_failed = 0
+    uncertain_rfcs = set()
     if rfcs_needed:
         partner_search = models.execute_kw(odoo_db, uid, odoo_pwd, 'res.partner', 'search_read',
                                             [[('vat', 'in', list(rfcs_needed))]], {'fields': ['id', 'vat']})
@@ -943,6 +1168,18 @@ def process_batch_concurrently():
                                             {'context': {'tracking_disable': True}})
                 partner_map[rfc] = new_id
                 partners_created += 1
+            except OdooWriteUncertain:
+                # Se lee si el cliente quedó; si no se confirma, sus facturas esperan a la siguiente corrida (ERROR_BG)
+                time.sleep(WRITE_RECHECK_SECONDS)
+                try:
+                    found = models.execute_kw(odoo_db, uid, odoo_pwd, 'res.partner', 'search', [[('vat', '=', rfc)]], {'limit': 1})
+                except Exception:
+                    found = []
+                if found:
+                    partner_map[rfc] = found[0]
+                    partners_created += 1
+                else:
+                    uncertain_rfcs.add(rfc)
             except Exception as e:
                 partners_failed += 1
                 log.warning(f"No se pudo crear el cliente {rfc}. Error: {e}")
@@ -955,12 +1192,14 @@ def process_batch_concurrently():
         'acc_cxc_ml': acc_cxc_ml,
         'models': models,
         'so_map': so_map, 'lines_map': lines_map, 'invoice_map': invoice_map,
-        'partner_map': partner_map, 'xml_parsed_map': xml_parsed_map,
+        'partner_map': partner_map, 'uncertain_rfcs': uncertain_rfcs, 'xml_parsed_map': xml_parsed_map,
         'payment_methods_cache': payment_methods_cache,
         'invoice_journal_id': invoice_journal_id,
         'envio_product_id': envio_product_id,
         'coupon_map': coupon_map,
         'pack_coupon_map': pack_coupon_map,
+        'cashback_map': cashback_map,
+        'pack_cashback_map': pack_cashback_map,
     }
 
     ready_to_post_list = []
@@ -980,72 +1219,38 @@ def process_batch_concurrently():
 
     # 3. OPTIMIZACIÓN EL ACTION_POST() Y MANEJO DE ERRORES POR LOTE
     if ready_to_post_list:
-        inv_ids = [item['inv_id'] for item in ready_to_post_list]
-
-        MAX_ACTION_POST_RETRIES = 5
-        post_success = False
-        attempt = 0
-        error_str = ""
-        while not post_success and attempt < MAX_ACTION_POST_RETRIES:
-            attempt += 1
-            try:
-                models.execute_kw(odoo_db, uid, odoo_pwd, 'account.move', 'action_post', [inv_ids])
-                post_success = True
-            except Exception as ex:
-                error_str = str(ex)
-                if "502" in error_str or "bad gateway" in error_str.lower() or "<html" in error_str.lower() or "protocolerror" in error_str.lower():
-                    ERROR_502_COUNTER += 1
-                    wait = min(5 * attempt, 60)  # backoff creciente, tope 60s
-                    log.warning(f"Error 502 en action_post (intento {attempt}/{MAX_ACTION_POST_RETRIES}). Esperando {wait}s antes de reintentar...")
-                    time.sleep(wait)
-                    try:
-                        models.reauthenticate()
-                    except Exception:
-                        pass
-                    continue
-                elif "cannot marshal None" in error_str:
-                    post_success = True
-                    break
-                else:
-                    log.error(f"Error (no 502) en action_post() por lote: {ex}")
-                    break
-
-        if not post_success and attempt >= MAX_ACTION_POST_RETRIES:
-            log.error(f"action_post agotó {MAX_ACTION_POST_RETRIES} reintentos por 502 persistente. Marcando lote como ERROR para reintento en próxima corrida.")
-            # Al fallar la transacción por lote, Odoo hace rollback de todas. Se actualiza la BD local a ERROR:
-            try:
-                db_err = get_db_connection()
-                cursor_err = db_err.cursor()
-                err_msg = f"Error en action_post() por lote: {error_str}"
-                for item in ready_to_post_list:
-                    cursor_err.execute(f"""
-                        UPDATE {BILLING_TABLE}
-                        SET status = 'ERROR', error_log = %s, retry_count_loader = retry_count_loader + 1, processed_at = NOW()
-                        WHERE id = %s
-                    """, (err_msg, item['record_id']))
-                db_err.commit()
-                cursor_err.close()
-                db_err.close()
-            except Exception as db_ex:
-                log.error(f"Error actualizando BD tras fallo de action_post en lote: {db_ex}")
-
-        if post_success:
-            # Confirmar estado final ODOO_INVOICED para todos los registros del lote exitoso
-            try:
-                db_ok = get_db_connection()
-                cursor_ok = db_ok.cursor()
-                for item in ready_to_post_list:
-                    cursor_ok.execute(f"""
+        post_result = post_invoices(models, [item['inv_id'] for item in ready_to_post_list])
+        # ODOO_INVOICED a las publicadas; a cada una que no se publicó, su motivo (sin arrastrar al resto del lote)
+        try:
+            db_post = get_db_connection()
+            cursor_post = db_post.cursor()
+            for item in ready_to_post_list:
+                failure = post_result[item['inv_id']]
+                if failure is None:
+                    cursor_post.execute(f"""
                         UPDATE {BILLING_TABLE}
                         SET status = 'ODOO_INVOICED', odoo_so_name = %s, processed_at = NOW(),
                             error_log = COALESCE(%s, error_log)
                         WHERE id = %s
                     """, (item['so_name'], item.get('envio_note'), item['record_id']))
-                db_ok.commit()
-                cursor_ok.close()
-                db_ok.close()
-            except Exception as db_ex:
-                log.error(f"Error guardando éxito de action_post() en BD: {db_ex}")
+                    continue
+                status, reason = failure
+                log.error(f"Factura sin publicar: orden {item['mkp_order']} ({item['so_name']}, borrador {item['inv_id']}) "
+                          f"-> {status}: {reason[:300]}")
+                # El borrador se conserva: la siguiente corrida lo reanuda (no se repite dentro de esta)
+                cursor_post.execute(f"""
+                    UPDATE {BILLING_TABLE}
+                    SET status = %s, odoo_so_name = %s, error_log = %s,
+                        retry_count_loader = IFNULL(retry_count_loader, 0) + %s, processed_at = NOW()
+                    WHERE id = %s
+                """, (status, item['so_name'], reason[:2000], 1 if status == 'ERROR' else 0, item['record_id']))
+                with retried_lock:
+                    retried_special_ids.add(item['record_id'])
+            db_post.commit()
+            cursor_post.close()
+            db_post.close()
+        except Exception as db_ex:
+            log.error(f"Error guardando en BD el resultado de action_post(): {db_ex}")
 
     # --- Resumen de estados del lote ---
     try:
@@ -1104,6 +1309,7 @@ if __name__ == "__main__":
 
     # --- Limpieza de registros trabados de una corrida anterior ---
     reset_stuck_processing_records()
+    reabrir_total_diff_cashback()
 
     try:
         empty_runs = 0
