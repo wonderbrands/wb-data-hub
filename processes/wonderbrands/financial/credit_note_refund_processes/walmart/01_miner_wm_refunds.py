@@ -5,7 +5,8 @@ MINER DE DEVOLUCIONES DE WALMART. Solo MySQL; no toca Odoo.
 
 ENTRADA
   somos_reyes.wm_return_order_line   lineas RETURN_COMPLETED (API de Walmart)
-  somos_reyes.wm_order_line          lineas canceladas por Walmart
+  somos_reyes.wm_order_line          lineas canceladas por Walmart, y la linea de
+                                     venta de cada devolucion
   somos_reyes.odoo_new_sale_order_live   SO con factura de esas canceladas
   somos_reyes.wm_payments_report     cobro de la venta y egreso de la devolucion
 SALIDA
@@ -20,6 +21,15 @@ IMPORTE
 CANCELADAS
   Walmart cancelo la linea y la SO tiene factura: se revierte siempre (Jero,
   9-dic-2026). Son pocas (4 entre abril y diciembre).
+
+PAGOS (raw_json.pagos, lo que usa 04)
+  Van por LINEA de venta, no por pedido: en 129 devoluciones el pedido tenia pago
+  y la linea devuelta no. La linea sale de wm_order_line por pedido, orden de
+  compra y SKU (unica en 977 de 977, igual a la del descuento en 644 de 644). El
+  numero de linea que trae la devolucion NO es el de la venta.
+    venta_pagada   ultimo corte en que Walmart pago la linea
+    egreso         descuento de toda la devolucion; egreso_fecha, su corte
+    descontado     la parte del descuento que toca a esta pieza, en positivo
 
 RELECTURA
   Corre completo en cada ejecucion (desde WM_NC_MINAR_DESDE). Una fila que ya
@@ -103,9 +113,25 @@ def leer_canceladas(db):
             for l in lineas if l['customer_order_id'] in facturadas and a_float(l['unit_price_amount']) > 0]
 
 
+def linea_de(numero):
+    """'600000108726581-2-1' -> '600000108726581-2'."""
+    return '-'.join(str(numero).split('-')[:2])
+
+
+def lineas_de_venta(db, filas):
+    """{(pedido, orden de compra, SKU): {lineas de venta}}."""
+    lineas = defaultdict(set)
+    for l in leer_en_lotes(db, """
+            SELECT customer_order_id, purchase_order_id, sku, so_prime_line_sub_line_no
+            FROM somos_reyes.wm_order_line WHERE customer_order_id IN ({marcas})""", {f['orden'] for f in filas}):
+        lineas[(l['customer_order_id'], str(l['purchase_order_id']), l['sku'])].add(
+            linea_de(l['so_prime_line_sub_line_no']))
+    return lineas
+
+
 def leer_pagos(db, filas):
-    """Agrega a cada fila raw.pagos: cuando pago Walmart la venta (por pedido) y
-    cuando desconto la devolucion (por numero de devolucion)."""
+    """Agrega a cada fila raw.pagos: cuando pago Walmart la linea vendida y cuanto y
+    cuando desconto por la devolucion."""
     ventas, egresos = defaultdict(list), defaultdict(lambda: [0.0, None])
     desde = min(str(f['raw'].get('solicitada') or f['fecha'])[:10] for f in filas)
     for p in leer(db, """
@@ -113,18 +139,23 @@ def leer_pagos(db, filas):
             FROM somos_reyes.wm_payments_report
             WHERE concept = 'Venta' AND payment_date >= %s - INTERVAL 120 DAY""", (desde,)):
         if p['income_outcome'] == 'Ingreso':
-            ventas[(p['order_line_number'] or '').split('-')[0]].append(p['payment_date'])
+            for clave in (linea_de(p['order_line_number']), (p['order_line_number'] or '').split('-')[0]):
+                ventas[clave].append(p['payment_date'])
         elif p['return_number']:
             e = egresos[p['return_number']]
             e[0], e[1] = round(e[0] + a_float(p['amount']), 2), p['payment_date']
     total = defaultdict(float)
     for f in filas:
         total[f['devolucion']] += f['importe']
-    no_cuadran = set()
+    no_cuadran, lineas = set(), lineas_de_venta(db, filas)
     for f in filas:
         egreso, fecha = egresos.get(f['devolucion'], [None, None])
-        f['raw']['pagos'] = {'venta_pagada': max(ventas[f['orden']], default=None),
-                             'egreso': egreso, 'egreso_fecha': fecha}
+        # Sin linea de venta se toma el pago del pedido: 04 no debe creer que no hubo.
+        suyas = lineas.get((f['orden'], str(f['raw']['orden_compra']), f['raw']['sku'])) or {f['orden']}
+        f['raw']['pagos'] = {'venta_pagada': max((d for l in suyas for d in ventas[l]), default=None),
+                             'egreso': egreso, 'egreso_fecha': fecha,
+                             'descontado': None if egreso is None else
+                             round(-egreso * f['importe'] / total[f['devolucion']], 2)}
         if egreso is not None and abs(egreso + total[f['devolucion']]) > 0.02:
             no_cuadran.add(f['devolucion'])
     return no_cuadran

@@ -20,6 +20,9 @@ ESTADOS
     DETECTED              la dejo 01; falta clasificar
     CLASSIFIED            tipo asignado; la toma 03
     PROCESSING            tomada por una corrida de 03
+    NC_POR_COMPLETAR      la red se corto mientras se escribia en Odoo: la NC puede
+                          existir a medias. 03 la busca por ref y la termina al
+                          empezar la siguiente corrida (72 h para timbrar)
     NO_SO                 sin SO en Odoo 18. Nunca creamos la SO
     NO_INVOICE            la SO no tiene factura publicada (o sin CFDI)
     ON_HOLD               retenida; error_log empieza con la causa
@@ -78,6 +81,14 @@ def leer_en_lotes(db, sql, valores, extra=(), lote=500):
         parte = valores[i:i + lote]
         filas += leer(db, sql.format(marcas=','.join(['%s'] * len(parte))), list(extra) + parte)
     return filas
+
+
+def fecha_bloqueo(odoo):
+    """Ultimo dia bloqueado de la contabilidad ('' si no hay). Con una fecha
+    bloqueada Odoo no rechaza el asiento: lo registra con fecha de hoy."""
+    campos = ['fiscalyear_lock_date', 'tax_lock_date', 'hard_lock_date']
+    c = odoo.execute_kw('res.company', 'search_read', [[]], {'fields': campos, 'limit': 1})[0]
+    return max(str(c[x] or '') for x in campos)
 
 
 def causa_corta(causa):
