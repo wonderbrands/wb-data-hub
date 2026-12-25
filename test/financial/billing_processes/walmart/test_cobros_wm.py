@@ -66,6 +66,7 @@ class OdooFalso:
     def _pago(self, memo, monto, lineas, estado, fecha):
         self.sig += 1
         self.pagos[self.sig] = {'id': self.sig, 'name': f'PWMT/{self.sig}', 'memo': memo, 'amount': monto, 'date': fecha,
+                                'payment_type': 'inbound',
                                 'state': estado, 'move_id': [self.sig * 10, ''], 'lineas': lineas,
                                 'conciliado': False, 'publicado': estado != 'draft'}
         return self.pagos[self.sig]
@@ -154,7 +155,8 @@ class OdooFalso:
                 return [dict(self.pagos[args[0][0]])]
             como = re.compile('.*'.join(re.escape(x) for x in args[0][0][2].split('%')) + '$')
             return [dict(p) for p in self.pagos.values()
-                    if como.match(p['memo']) and p['state'] not in loader.PAGO_CANCELADO]
+                    if como.match(p['memo']) and p['state'] not in loader.PAGO_CANCELADO
+                    and (('payment_type', '=', 'inbound') not in args[0] or p['payment_type'] == 'inbound')]
         if modelo == 'account.move':
             if metodo == 'read' and args[0][0] not in self.facturas:       # asiento de un pago
                 pago = next(p for p in self.pagos.values() if p['move_id'][0] == args[0][0])
@@ -567,6 +569,13 @@ class PruebasLoader(unittest.TestCase):
         sql, parametros = db.cursor().execute.call_args[0]
         self.assertIn('processed_at, NULL), date_released', ' '.join(sql.split()))
         self.assertEqual(sql.count('%s'), len(parametros))
+
+    def test_reverso_de_una_nc_no_cuenta_como_cobro(self):
+        self.odoo.factura('INV/1', 500.0)
+        self.facturacion = [publico_general((LINEA, 500.0))]
+        for memo in ('WMT 2026-12-16 / 600 / REV RDEV/1', 'WMT 2026-12-16 / 600-1 / REV RDEV/1'):
+            self.odoo._pago(memo, 500.0, {}, 'paid', '2026-12-16')['payment_type'] = 'outbound'
+        self.assertEqual(self.cobrar(500.0)['status'], 'ODOO_PAID')
 
     def test_en_seco_no_escribe(self):
         self.odoo.factura('FI-1', 1359.16, 'U1')

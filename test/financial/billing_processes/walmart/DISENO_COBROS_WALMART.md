@@ -99,7 +99,7 @@ Copia `somosreyes-test-7-12-2026-43498578`, tablas `_staging`, corte del 2-dic. 
 - **Revisión posterior con lecturas aparte:** memos sin repetir, facturas en cero, y el IVA trasladado igual al de la factura en las 18 con impuesto al cobro.
 - **Corte completo del 2-dic, solo lectura, con las reglas actuales:** 1,350 cobros aplicables (3,236,180.67), 44 en espera de factura (98,094.31), ninguno fuera de 105.01.007 y ninguno rechazado por las validaciones de importe.
 - **08 en `mkp_payments_staging`:** 1,452 filas en 3 s. Una segunda corrida no cambió ninguna.
-- **`test_cobros_wm.py`:** 56 pruebas con Odoo simulado, corregido según lo que hizo el Odoo real. Se quitaron 30 protecciones, una por una, y las pruebas detectaron las 30.
+- **`test_cobros_wm.py`:** 57 pruebas con Odoo simulado, corregido según lo que hizo el Odoo real. Se quitaron 31 protecciones, una por una, y las pruebas detectaron las 31.
 
 **Lo que las pruebas cambiaron**
 1. Odoo 18 publica el pago con descuento pero deja su asiento en borrador: 09 publica también el asiento.
@@ -119,4 +119,4 @@ Copia `somosreyes-test-7-12-2026-43498578`, tablas `_staging`, corte del 2-dic. 
 - **Factura ya cobrada:** la NC queda en `COBRO_POR_REVERSAR` para siempre. Falta el reverso: Dr 105.01.007 / Cr 102.03.008, conciliado con la NC.
 - **Venta reversada antes de cobrarse:** 09 retiene el cobro (`CON_REVERSO`) y 04 espera un cobro que no va a llegar. Se destraba con la decisión 3.
 - **NC conciliada con la factura antes del cobro:** 09 la ve revertida y no cobra (`FACTURA_REVISAR`).
-- Un reverso en el diario WMT **no debe llevar un memo que empiece con `WMT `**: 09 lo tomaría por un cobro.
+- **Los reversos comparten diario y memo** (`WMT <fecha> / <pedido> / REV <NC>`, rama `feat/walmart-nc-piloto`). 09 no los confunde: solo cuenta pagos recibidos.

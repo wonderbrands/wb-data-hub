@@ -99,6 +99,9 @@ SOLO_PEDIDOS = [p.strip() for p in os.getenv('WM_COBROS_PEDIDOS', '').split(',')
 HORAS_INCIERTO = 2       # antes de resolver un cobro del que no se sabe el resultado
 HORAS_ESPERA = 12        # antes de volver a evaluar una fila en espera
 PAGO_CANCELADO = ('canceled', 'cancel', 'rejected')
+# Cobros vivos. 'inbound' deja fuera los reversos que registra el flujo de NC en el
+# mismo diario ('WMT <fecha> / <pedido> / REV <NC>'), que son salidas.
+COBRO_VIVO = [('payment_type', '=', 'inbound'), ('state', 'not in', list(PAGO_CANCELADO))]
 CENTAVO = 0.005
 
 REPORTE_DIR = os.getenv('WM_REPORTE_DIR', os.path.dirname(os.path.abspath(__file__)))
@@ -447,7 +450,7 @@ def validar_destinos(odoo, ctx, destinos):
 def pagos_de_linea(odoo, iderp):
     """Pagos vivos de la linea en cualquier corte: 'WMT <corte> / <linea> / ...'."""
     pagos = odoo.execute_kw('account.payment', 'search_read',
-                            [[('memo', '=like', f'WMT % / {iderp} / %'), ('state', 'not in', list(PAGO_CANCELADO))]],
+                            [[('memo', '=like', f'WMT % / {iderp} / %')] + COBRO_VIVO],
                             {'fields': ['id', 'name', 'memo', 'amount', 'state', 'date', 'move_id']})
     return [p for p in pagos if (p['memo'] or '')[14:].startswith(f' / {iderp} / ')]
 
@@ -455,7 +458,7 @@ def pagos_de_linea(odoo, iderp):
 def pagos_con_memo(odoo, prefijo):
     """Pagos vivos cuyo memo empieza asi. El 'like' solo acerca; decide startswith."""
     pagos = odoo.execute_kw('account.payment', 'search_read',
-                            [[('memo', '=like', f'{prefijo}%'), ('state', 'not in', list(PAGO_CANCELADO))]],
+                            [[('memo', '=like', f'{prefijo}%')] + COBRO_VIVO],
                             {'fields': ['id', 'name', 'memo', 'amount', 'state', 'date', 'move_id']})
     return [p for p in pagos if (p['memo'] or '').startswith(prefijo)]
 
