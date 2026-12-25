@@ -4,7 +4,7 @@
 - **Pull:** los CFDI de Walmart se importan desde noviembre.
 - **Push a público general:** ventas desde el 1-dic (`WM_PUSH_DESDE`) tras 7 días de gracia; una venta anterior sin factura sale con fecha del día (desde el 9-dic). Las primeras 5 se timbraron el 8-dic.
 - **Dobles CFDI de 2026:** los cancela 07 solo hasta el 31-dic (ver § 14-dic).
-- **Notas de crédito:** construidas y apagadas; ver `credit_note_refund_processes/walmart/README_NC_WALMART.md`. **Cobros:** sin flujo en `main`.
+- **Notas de crédito:** construidas y apagadas; ver `credit_note_refund_processes/walmart/README_NC_WALMART.md`. **Cobros:** construidos y apagados (08, 09 y `wm_payments_flow`); ver "Cobros".
 
 Las secciones con fecha son bitácora de ese día. Lo vigente está en "Scripts", "Tabla de control", "Blindajes" y "Pendientes vigentes".
 
@@ -49,6 +49,9 @@ Con los 232 CFDI de octubre: **203 ligados (87 %), los 203 iguales al crawler, 0
 | `04_wm_billing_push.py` | Factura a público general por SO y la timbra (solo en prod) | Odoo + MySQL |
 | `05_wm_control.py` | Conteos, alertas, CFDI de Walmart sin ligar, cruce contra el CSV de Finanzas | CSV + Slack |
 | `07_cancelar_dobles_pg.py` | **Saneamiento de dobles 2026** (desde el 14-dic): si una factura a público general duplica CFDI de Walmart y se cumplen las validaciones a)–e) de Finanzas, la cancela ante el SAT con motivo 02 e importa los CFDI de Walmart en la misma corrida (`03.procesar`). Escribe el correo para Finanzas. Vigente hasta `WM_DOBLES_AUTO_HASTA` (31-dic-2026); después solo reporta | Odoo + MySQL + correo |
+| `_wm_cobros_common.py` | Cobros: estados, tolerancia, primer corte | — |
+| `08_miner_wm_payments.py` | **Apagado.** Un cobro por línea y corte desde `wm_payments_report`; aparta reversos y pagos repetidos | MySQL |
+| `09_loader_wm_payments.py` | **Apagado.** Aplica cada cobro a su factura en el diario WMT | Odoo + MySQL |
 
 Uso único, solo en `test/`: `06_traslado_walm.py` (traslado de un mes al diario WALM, ver abajo) y `06b_corregir_cogs_traslado.py` (regresa la cuenta y el importe del costo que Odoo regenera al volver a publicar; correr siempre después de 06, ver § 14-dic). `kestra/diag_fenix_403.yml` (diagnóstico de los secrets de Fénix: se pega en la UI de Kestra y se borra de ahí; el 9-dic ya se borró).
 
@@ -595,57 +598,77 @@ Solo se compara contra los CFDI de la **misma SO** (un pedido puede repartirse e
 - `07_cancelar_dobles_pg.py` reescrito como proceso diario (antes uso único con lista).
 - `_sat_descarga._post`: una caída de conexión con el SAT (`WinError 10060`) ahora es `ErrorSAT`, y 02 deja de pedir solicitudes en esa corrida sin gastar intentos (el SAT acepta 2 con los mismos parámetros). Antes abortaba todo 02 y no llegaba a ligar ni a cargar.
 
-## Cobros (sin flujo todavía)
+## Cobros (construidos y apagados, 24-dic-2026)
 
-Este flujo **solo factura**. Walmart no tiene cobros automáticos (CLAUDE.md §7). Mientras tanto Finanzas los sigue aplicando como hoy. En Odoo una factura queda pagada cuando su línea de CxC (105.01.007) se concilia con un pago (`account.payment.register`): `payment_state` pasa a `paid`, o a `partial`. Así lo hacen ML (04) y Amazon (03).
+08 → 09 en `wm_payments_flow`, con el trigger desactivado, `dry_run` en `true` y sin primer corte. Mientras tanto Finanzas los registra como hoy. Perfil de los datos, pruebas y preguntas: `test/.../walmart/DISENO_COBROS_WALMART.md`.
 
-**Cuentas ya creadas por Finanzas (25-nov):** 102.03.008 Walmart (transitoria de cobros) y diario **WMT**. Al cobrar, el IVA pasa solo de la 209 a la 208, porque el impuesto es al cobro.
+**Asiento:** Dr 102.03.008 / Cr 105.01.007, diario **WMT**, fecha del corte de Walmart, factura por factura.
+- **Descuento de Walmart (F-91):** la diferencia, en el mismo asiento, a 401.01.001 y su IVA a 208.01.001.
+- **Centavos:** hasta $0.15 por factura, a 704.23.001.
+- **Otra diferencia:** no se aplica nada (`NO_CUADRA`). Un pago parcial solo vale si faltan piezas u otras líneas por liberar.
+- **IVA:** Odoo lo pasa de la 209 a la 208. Las 5,456 facturas de noviembre a público general no llevan ese traslado (F-119). 09 comprueba los dos casos.
 
-**Qué pide Finanzas** (`6. flujo_facturacion_walmart.html`, §6):
-1. Tomar las órdenes cuya fecha de liberación cae en el periodo.
-2. Registrar un pago por factura, por el total con IVA (`price_amount`), que salde la CxC.
-3. Asiento: Dr 102.03.008 (transitoria de Walmart) / Cr 105.01.007. La cuenta puente se concilia después contra el banco, igual que en Amazon.
-4. Las retenciones de IVA e ISR quedan para una fase 2.
+**A qué factura:** a los CFDI de Walmart de la línea y, si no cubren todas las piezas, a la factura a público general de la SO.
 
-**Qué trae FTM** (`wm_financial_transactions_master`, por línea, `type='Order'`):
-- `fecha_pago_venta` / `venta`.
-- `fecha_pago_comision` / `comision` y `costo_de_envio`.
-- `killer` / `killercomision`, `penalty`, `reclamo` y los cargos de WFS (inventario extraviado, almacenaje, envío, manejo), cada uno con su fecha de pago.
-- `withholding_iva_amount`, `withholding_isr_amount`, `refund_amount`.
-- Las devoluciones van en filas `type='Refund'`.
-- No hay id de depósito ni de liquidación.
-- **De dónde salen:** del reporte de pagos de Walmart, `somos_reyes.wm_payments_report`. Tiene un renglón por línea y concepto:
-  - **Conceptos:** Venta, Comision, Killer, Costo de envio, Retencion IVA/ISR, WFS, Penalty, Reclamo, Publicidad.
-  - **Último pago:** 18-nov, cargado el 21-nov.
-  - **Retenciones:** el reporte las trae como egreso, así que el depósito llega neto de retenciones.
-  - **Para cuadrar contra el banco** conviene usar este reporte directo, no FTM.
+**Contra el doble cobro:** memo `WMT <corte> / <línea> / <factura>`, que 09 busca en Odoo antes de cada escritura. Los pagos de una línea, en todos los cortes, no pueden sumar más que su precio. Un cobro sin respuesta, o que falla con un pago ya escrito, queda en `COBRO_INCIERTO` y se retoma a las 2 h. **No cambiar el memo de un pago WMT a mano.**
 
-**Perfil de sep–oct-2026** (solo lectura, 24-nov; 4,197 líneas de 4,141 órdenes):
+**Si Data recarga el reporte:** 08 compara cada corrida contra lo guardado. Lo no aplicado que desaparece se retira. Si desaparece o cambia de importe algo ya aplicado, avisa por Slack y detiene lo nuevo de esa línea.
 
-| Dato | Resultado |
+**Corte sospechoso:** 08 no toca ninguna de sus filas y avisa si pasa algo de esto:
+- cambió hace menos de 2 h;
+- faltan más de 5 renglones seguidos;
+- las ventas y las comisiones difieren en más de 5;
+- trae piezas repetidas.
+
+**Si el corte apartado es legítimo** (Walmart pagó ventas de otro corte, como el 23 y el 30-sep), correr una vez con `solo_corte` y `deposito`. Si el neto cuadra con el banco, 08 lo acepta y aparta solo las líneas con piezas repetidas. Queda aceptado mientras Data no agregue ni quite líneas. La espera de 2 h se respeta siempre.
+
+Los renglones sueltos que faltan (de 4 a 20 por corte) son normales. Una carga cortada al final no se nota con esto: solo la detecta el neto contra el depósito (input `deposito`).
+
+**Avisos:** cada corrida que escribe manda a Slack lo aplicado y lo que falta, por estado, con importe y antigüedad. El detalle queda en Outputs (`cobros_walmart_pendientes_*.csv`).
+
+| Estado (`mkp_payments_*`, `marketplace='WALMART'`) | Qué hacer |
 |---|---|
-| Líneas con `fecha_pago_venta` | 4,108, repartidas en **11 fechas** (9-sep a 18-nov): Walmart libera por lotes |
-| `venta` contra `price_amount` | Iguales en 3,979 de 4,035 órdenes de una línea. `venta` es el total con IVA sin restar retenciones. Las 56 restantes no se han revisado |
-| `venta` repetido por orden (advertencia del Playbook) | No aparece en esta ventana: en las 55 órdenes de varias líneas, la suma de `venta` es igual a la de `price_amount`. Revisar otros meses |
-| `comision` | En las 4,108 líneas pagadas, siempre con la misma fecha que la venta: el depósito llega neto |
-| Otros cargos | `killer` en 1,764 líneas, `costo_de_envio` en 1,809, envío WFS en 167, `penalty` en 0 |
+| `PENDING`, `PROCESSING`, `COBRO_INCIERTO`, `ERROR`, `ESPERA_FACTURA` | Nada: 09 los retoma |
+| `ODOO_PAID` | Aplicado y comprobado |
+| `ALREADY_PAID` | La factura ya no tenía saldo. Revisar quién la cobró |
+| `CON_REVERSO` | Walmart pagó y reversó. Retenido hasta que exista el reverso en el flujo de NC |
+| `EXCEDE_ORDEN` | Walmart liberó más de lo que vale la línea, o repitió una pieza. Si en ese corte también hay piezas nuevas de la línea, la nota dice cuánto dinero legítimo quedó retenido |
+| `CORTE_CAMBIO` | Un cobro ya aplicado de la línea desapareció del reporte. Detiene todo lo nuevo de esa línea. Ver "Resolver un `CORTE_CAMBIO`" |
+| `RETIRADO` | El renglón salió del reporte antes de aplicarse. Si vuelve, se reabre |
+| `SIN_ORDEN` | Falta en `wm_order_line` (Data) |
+| `CXC_INCORRECTA` | La factura no está en 105.01.007: Contabilidad la corrige |
+| `PERIODO_CERRADO` | El corte cae en un periodo bloqueado. Odoo no lo rechazaría: lo pondría con fecha de hoy |
+| `NO_CUADRA`, `FACTURA_REVISAR` | Leer la causa en `error_log` |
+| `COBRO_REVISAR` | Se escribió y no quedó como se esperaba, o el importe del corte subió después de cobrarlo. Revisar en Odoo; no se reintenta |
 
-**Antes de diseñar:**
-1. **Cuadrar contra el banco** (regla 6). La suma de todos los conceptos de una `payment_date` de `wm_payments_report` (ingresos menos egresos, retenciones incluidas) tiene que igualar el depósito del estado de cuenta. Hasta que cuadre, FTM no sirve como fuente de cobro.
-2. **Preguntas a Finanzas:**
-   - ¿Qué cuentas llevan comisión, envío, killers, cargos de WFS y retenciones? El HTML solo cubre el cobro bruto.
-   - ¿Cómo aplican hoy los cobros de Walmart, y contra qué CxC? Las cargas manuales usaban la 105.01.001; este flujo usa la 105.01.007.
-   - ¿Cómo se cobra una orden con doble CFDI o con NC?
-3. **Datos:** ¿las fechas de pago de FTM se llenan después, sobre líneas ya cargadas? Eso decide cada cuánto relee el miner.
+**Resolver un `CORTE_CAMBIO`.** El pago en Odoo tiene la fecha vieja y el reporte trae la venta con otra. Primero confirmar en el reporte que es la misma venta. Después:
+- **El pago de Odoo se queda como está:** cambiar **las dos filas juntas**, la vieja a `RETIRADO` y la nueva a `ODOO_PAID`. Las piezas que Walmart pague después se liberan solas en la siguiente corrida.
+- **El pago debe llevar la fecha nueva:** Finanzas cancela el pago WMT y la fila vieja se pasa a `RETIRADO`. La nueva se cobra sola.
 
-**Propuesta** (patrón de Amazon 02 → 03, ver `README_AMAZON.md`), en su rama `feat/cobros-walmart` desde `main`:
-- **Miner:** una fila por orden liberada en `finance.mkp_payments_{entorno}`, con `payment_id = '<fecha_pago_venta>:<customer_order_id>'` porque no hay id de depósito.
-- **Loader:**
-  - `account.payment.register` contra cada factura de la orden (`AUTOINV:<SO>` y las `AUTOINV:<SO>:<UUID>`; una orden puede tener varias), en el diario de la cuenta puente.
-  - Solo si la factura está en la 105.01.007 (`CXC_INCORRECTA`).
-  - Redondeo hasta $0.15 por factura contra 704.23.001.
-  - Las escrituras con `OdooWriteUncertain` se confirman leyendo.
-- No se aplica cobro a una orden en `DOBLE_CFDI`, porque una de sus facturas se va a cancelar (CLAUDE.md §8).
+```sql
+UPDATE finance.mkp_payments_prod
+SET error_log = 'CORTE_CAMBIO resuelto a mano: misma venta con otra fecha',
+    status = IF(payment_id = '<corte viejo>:<línea>', 'RETIRADO', 'ODOO_PAID')
+WHERE marketplace = 'WALMART'
+  AND payment_id IN ('<corte viejo>:<línea>', '<corte nuevo>:<línea>');
+```
+
+Si alguien marca solo la fila vieja, 09 no cobra la nueva: la deja en `NO_CUADRA`, porque Odoo tiene un pago de la línea que la tabla no reconoce.
+
+**Si sube el importe de un cobro ya aplicado,** 08 avisa por Slack y no lo toca. Al regresar la fila a `PENDING`, 09 aplica solo lo que falta si va a otra factura de la línea. Si va a la misma factura queda en `COBRO_REVISAR` y el resto se registra a mano.
+
+Si Finanzas cancela un pago WMT, regresar la fila a `PENDING` para que se vuelva a aplicar.
+
+**Para encenderlo:**
+1. Finanzas confirma el **primer corte** y que su depósito no esté registrado contra 105.01.007. Desde ese corte, el depósito **y las comisiones y retenciones** van contra 102.03.008.
+2. Corrida en seco en Kestra con `primer_corte` y `solo_corte` en esa fecha, `deposito` con el importe del banco y **`max_cobros=600`** (el corte del 16-dic trae 481; con 200 quedaría a medias). Si el neto y el depósito difieren más de $1, se detiene.
+3. Piloto: los mismos inputs, `dry_run=false` y `max_cobros=20`. Finanzas revisa los asientos.
+4. El resto del corte, con `max_cobros=600`. **Tarda entre 30 minutos y 4.2 horas** (de 3 a 25 s por cobro, medido en la copia de Odoo; en producción no se ha medido). El límite del flujo es de 6 h. Conviene lanzarlo cuando no se encime con Amazon (02:30 y 15:00).
+5. Por PR: `disabled: false`, `primer_corte` con la fecha y `dry_run: false` en el trigger. Los cortes de fin de año traen hasta 2,000 cobros. Mantener `max_cobros` en 600 como máximo y dejar que se apliquen en varias corridas.
+
+El código no acepta un primer corte anterior al 16-dic-2026 en producción (`CORTE_MINIMO`).
+
+**Orden con las NC:** `wm_credit_notes_flow` también arranca al terminar `wm_billing_flow`. Con los dos encendidos, las NC tienen que depender de `wm_payments_flow` (`dependsOn`), no correr a la vez: necesitan saber qué facturas ya se cobraron y los dos escriben en WMT.
 
 ## Pendientes vigentes (24-dic-2026)
 
@@ -662,7 +685,7 @@ Respuestas a Finanzas en `test/.../walmart/finanzas/` (carpeta ignorada por git)
 
 **Will / Demian:** cancelar las 66 SO de pedidos cancelados.
 
-**Desarrollo:** cobros (ver "Cobros"). Las NC ya están construidas; para encenderlas, ver `README_NC_WALMART.md`.
+**Desarrollo:** encender los cobros (ver "Cobros > Para encenderlo") y, en el flujo de NC, el reverso del cobro. Las NC ya están construidas; para encenderlas, ver `README_NC_WALMART.md`.
 
 **Data:**
 - Cargar FTM y `wm_order_line` todos los días antes de las 10:30, con aviso si una carga falla.
