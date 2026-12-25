@@ -45,6 +45,10 @@ El corte del 2-sep, que no aparece en el reporte, está dentro del del 9-sep.
 
 Una carga cortada al final no deja huella en ninguna de las cuatro. Solo la detecta el neto contra el depósito.
 
+Al revés, un corte legítimo puede parecer malo. El del 23-sep se acepta con `deposito`: 419 cobros listos, 49 con reverso y 11 líneas repetidas aparte.
+
+Data carga cada corte una sola vez, de 3 a 8 días después del pago, en menos de un minuto.
+
 ## 2. Arranque
 
 El playbook (3.4) lo resuelve: antes del primer cobro del flujo, el depósito global contra 105.01.007 es correcto; desde ese cobro va contra 102.03.008. El arranque es hacia adelante. Cobrar las facturas de un corte ya depositado contra 105.01.007 abonaría la cuenta dos veces, y el saldo de la factura no lo delata.
@@ -99,7 +103,7 @@ Copia `somosreyes-test-7-12-2026-43498578`, tablas `_staging`, corte del 2-dic. 
 - **Revisión posterior con lecturas aparte:** memos sin repetir, facturas en cero, y el IVA trasladado igual al de la factura en las 18 con impuesto al cobro.
 - **Corte completo del 2-dic, solo lectura, con las reglas actuales:** 1,350 cobros aplicables (3,236,180.67), 44 en espera de factura (98,094.31), ninguno fuera de 105.01.007 y ninguno rechazado por las validaciones de importe.
 - **08 en `mkp_payments_staging`:** 1,452 filas en 3 s. Una segunda corrida no cambió ninguna.
-- **`test_cobros_wm.py`:** 57 pruebas con Odoo simulado, corregido según lo que hizo el Odoo real. Se quitaron 31 protecciones, una por una, y las pruebas detectaron las 31.
+- **`test_cobros_wm.py`:** 67 pruebas con Odoo simulado, corregido según lo que hizo el Odoo real. Se quitaron 40 protecciones, una por una, y las pruebas detectaron las 40.
 
 **Lo que las pruebas cambiaron**
 1. Odoo 18 publica el pago con descuento pero deja su asiento en borrador: 09 publica también el asiento.

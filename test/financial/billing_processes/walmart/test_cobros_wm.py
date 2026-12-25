@@ -202,16 +202,25 @@ class PruebasLoader(unittest.TestCase):
     def setUp(self):
         self.odoo, self.facturacion, self.cola, self.pendientes = OdooFalso(), [], [], []
         self.ganar = True
+        self.tabla = {}        # payment_id -> (estado, importe): lo que 09 va dejando en MySQL
         for nombre, falso in {
                 'validar_entorno': lambda: None, 'get_db_connection': mock.Mock,
                 'OdooModelProxy': lambda: self.odoo, 'notify_slack': lambda t: None,
                 'leer_cola': lambda db: self.cola, 'tomar': lambda db, f: self.ganar,
                 'leer_facturacion': lambda db, p: self.facturacion,
                 'leer_pendientes': lambda db: self.pendientes,
-                'cerrar': lambda db, f, e, n: f.update(status=e, nota=n)}.items():
+                'cerrar': self.cerrar, 'aplicado_en_tabla': self.aplicado_en_tabla}.items():
             p = mock.patch.object(loader, nombre, falso)
             p.start()
             self.addCleanup(p.stop)
+
+    def cerrar(self, db, fila, estado, nota):
+        fila.update(status=estado, nota=nota)
+        self.tabla[fila['payment_id']] = (estado, fila['amount'])
+
+    def aplicado_en_tabla(self, db, iderp, payment_id):
+        return sum(monto for clave, (estado, monto) in self.tabla.items() if clave.endswith(f':{iderp}')
+                   and clave != payment_id and estado in ('ODOO_PAID', 'COBRO_INCIERTO', 'COBRO_REVISAR'))
 
     def cobrar(self, importe=None, linea=LINEA, seco=False, corte=CORTE):
         """Agrega una fila (si trae importe) y corre 09 completo."""
@@ -577,6 +586,65 @@ class PruebasLoader(unittest.TestCase):
             self.odoo._pago(memo, 500.0, {}, 'paid', '2026-12-16')['payment_type'] = 'outbound'
         self.assertEqual(self.cobrar(500.0)['status'], 'ODOO_PAID')
 
+    # --- segunda revision del PR 111 (25-dic-2026) ---
+    def test_s2_pago_viejo_sin_su_fila_no_se_cobra_otra_vez(self):
+        """El corte 16 se corrigio a 17 y alguien solo marco RETIRADO la fila vieja."""
+        self.odoo.factura('INV/1', 1000.0)
+        self.facturacion = [publico_general((LINEA, 1000.0), piezas=2)]
+        d17, d23 = date(2026, 12, 17), date(2026, 12, 23)
+        self.assertEqual(self.cobrar(500.0)['status'], 'ODOO_PAID')
+        self.tabla[f'{CORTE}:{LINEA}'] = ('RETIRADO', 500.0)
+        fila = self.cobrar(500.0, corte=d17)
+        self.assertEqual((fila['status'], len(self.odoo.pagos)), ('NO_CUADRA', 1))
+        self.assertIn('sin su fila', fila['nota'])
+        # La salida correcta: la nueva queda ODOO_PAID y la segunda pieza se cobra.
+        self.tabla[f'{d17}:{LINEA}'] = ('ODOO_PAID', 500.0)
+        self.assertEqual((self.cobrar(500.0, corte=d23)['status'], len(self.odoo.pagos)), ('ODOO_PAID', 2))
+
+    def test_s2_pago_viejo_cancelado_en_odoo_libera_la_fila_nueva(self):
+        f = self.odoo.factura('INV/1', 1000.0)
+        self.facturacion = [publico_general((LINEA, 1000.0), piezas=2)]
+        self.cobrar(500.0)
+        self.tabla[f'{CORTE}:{LINEA}'] = ('RETIRADO', 500.0)
+        self.unico_pago()['state'], f['amount_residual'] = 'canceled', 1000.0
+        self.assertEqual(self.cobrar(500.0, corte=date(2026, 12, 17))['status'], 'ODOO_PAID')
+
+    def test_s3_importe_del_corte_sube_despues_de_cobrar(self):
+        f = self.odoo.factura('INV/1', 1000.0)
+        self.facturacion = [publico_general((LINEA, 1000.0), piezas=2)]
+        self.assertEqual(self.cobrar(500.0)['status'], 'ODOO_PAID')
+        fila = self.cobrar(1000.0)
+        self.assertEqual((fila['status'], f['amount_residual'], len(self.odoo.pagos)), ('COBRO_REVISAR', 500.0, 1))
+        self.assertIn('500.00 que faltan', fila['nota'])
+
+    def test_s3_lo_que_no_se_arregla_solo_no_queda_incierto(self):
+        for i in range(2):
+            self.odoo.factura(f'FI-{i}', 500.0, f'U{i}')
+        self.facturacion = [cfdi_walmart(f'U{i}', 500.0, piezas=2) for i in range(2)]
+        aplicar = loader.aplicar
+
+        def aplica_y_cambia_cuenta(odoo, *a):
+            texto = aplicar(odoo, *a)
+            raise loader.NoAplicar('CXC_INCORRECTA', 'otra cuenta')
+        with mock.patch.object(loader, 'aplicar', aplica_y_cambia_cuenta):
+            self.assertEqual(self.cobrar(1000.0)['status'], 'COBRO_REVISAR')
+
+    def test_s5_con_fila_resto_manda_esa(self):
+        completa = publico_general((LINEA, 2000.0), piezas=4)
+        resto = dict(publico_general((LINEA, 1500.0), piezas=3), mkp_order_id=f'{PEDIDO}:RESTO')
+        for orden in ([completa, resto], [resto, completa]):
+            self.odoo = OdooFalso()
+            self.odoo.factura('FI-1', 500.0, 'U1')
+            self.odoo.factura('INV/2', 1500.0)
+            self.facturacion = [cfdi_walmart('U1', 500.0, piezas=4, precio=2000.0)] + orden
+            self.tabla = {}
+            self.assertEqual(self.cobrar(2000.0)['status'], 'ODOO_PAID')
+            self.assertEqual({f['amount_residual'] for f in self.odoo.facturas.values()}, {0})
+
+    def test_s5_resto_de_otra_orden_de_compra_no_la_quita(self):
+        filas = [{'mkp_order_id': m} for m in ('600:PO1', '600:PO1:RESTO', '600:PO2')]
+        self.assertEqual([f['mkp_order_id'] for f in loader.quitar_reemplazadas(filas)], ['600:PO1:RESTO', '600:PO2'])
+
     def test_en_seco_no_escribe(self):
         self.odoo.factura('FI-1', 1359.16, 'U1')
         self.facturacion = [cfdi_walmart('U1', 1359.16, 239.84)]
@@ -682,8 +750,9 @@ class PruebasMiner(unittest.TestCase):
         self.assertIsNone(miner.revisar_corte(dict(bien, n_comisiones=541), 0))
         for cambio in ({'minutos': 5}, {'mayor_bloque': 500}, {'n_ventas': 300}):
             self.assertIsNotNone(miner.revisar_corte(dict(bien, **cambio), 0), cambio)
-        mismo, _ = miner.piezas_repetidas([self.venta(16, '600-1', 500, 'E1')] * 2)
-        self.assertIsNotNone(miner.revisar_corte(bien, mismo[date(2026, 12, 16)]))
+        self.assertIsNotNone(miner.revisar_corte(bien, 1))
+        self.assertEqual(miner.piezas_repetidas([self.venta(16, '600-1', 500, 'E1')] * 2),
+                         {('600-1', date(2026, 12, 16)): [date(2026, 12, 16), 500.0]})
 
     def correr_miner(self, ventas, existentes, **corte):
         """miner.run() completo con una base simulada: (filas guardadas, retiradas, avisos)."""
@@ -714,6 +783,42 @@ class PruebasMiner(unittest.TestCase):
         self.assertIn('ya no esta en el reporte', avisos[0])
         self.assertEqual(miner.decidir_cambio({'status': 'ODOO_PAID', 'amount': 1000},
                                               {'importe': 2000, 'estado': 'PENDING'}), 'avisar')
+
+    # --- segunda revision del PR 111 ---
+    def test_s1_deposito_que_cuadra_acepta_el_corte(self):
+        ventas = [self.venta(16, '600-1', 500, 'E1'), self.venta(16, '700-1', 9, 'E2'), self.venta(16, '700-1', 9, 'E2')]
+        malo = {'n_ventas': 1700, 'n_comisiones': 1672, 'mayor_bloque': 40}
+        self.assertEqual(self.correr_miner(ventas, [], **malo)[0], [])
+        with mock.patch.object(miner, 'COBROS_CORTE', '2026-12-16'), mock.patch.object(miner, 'DEPOSITO', '1,000.00'):
+            filas, _, avisos = self.correr_miner(ventas, [], **malo)
+            self.assertEqual([f['estado'] for f in filas], ['PENDING', 'EXCEDE_ORDEN'])   # la repetida, aparte
+            self.assertEqual(avisos, [])
+            self.assertEqual(self.correr_miner(ventas, [], minutos=5)[0], [])      # recien cargado, se espera
+
+    def test_s1_corte_aceptado_sigue_aceptado_mientras_no_cambie(self):
+        ventas = [self.venta(16, '600-1', 500, 'E1'), self.venta(16, '700-1', 9, 'E2')]
+        malo = {'n_ventas': 1700, 'n_comisiones': 1672}
+        tabla = [self.escrita(16, '600-1', 500.0), self.escrita(16, '700-1', 9.0, 'PENDING')]
+        filas, _, avisos = self.correr_miner(ventas, tabla, **malo)
+        self.assertEqual((len(filas), avisos), (2, []))
+        for cambio in (ventas[:1], ventas + [self.venta(16, '800-1', 9, 'E3')]):     # falta o sobra una linea
+            filas, retirar, avisos = self.correr_miner(cambio, tabla, **malo)
+            self.assertEqual((filas, retirar), ([], []))
+            self.assertIn('SIN TOMAR', avisos[0])
+
+    def test_s4_la_nota_dice_lo_legitimo_retenido(self):
+        ventas = [self.venta(16, '600-1', 500, 'E1'), self.venta(23, '600-1', 500, 'E1'),
+                  self.venta(23, '600-1', 700, 'E2')]
+        nota = miner.clasificar(ventas, {'600-1': 9999}, date(2026, 12, 16))[1]['nota']
+        self.assertIn('repetido por 500.00', nota)
+        self.assertIn('Otros 700.00', nota)
+        self.assertNotIn('Otros', miner.clasificar(ventas[:2], {'600-1': 9999}, date(2026, 12, 16))[1]['nota'])
+
+    def test_s7_formatos_del_deposito(self):
+        for texto in ('747431.76', '747,431.76', '$747,431.76', ' 747431.76 '):
+            self.assertEqual(miner.leer_deposito(texto), 747431.76)
+        with self.assertRaisesRegex(Exception, 'no es un importe'):
+            miner.leer_deposito('pendiente')
 
     def test_r2_neto_contra_deposito(self):
         ventas = [self.venta(16, '600-1', 500, 'E1')]

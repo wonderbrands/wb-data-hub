@@ -43,9 +43,11 @@ CONTRA EL DOBLE COBRO
   4. El saldo y el periodo bloqueado se vuelven a leer justo antes de cada pago.
   5. Solo se reintentan lecturas (OdooModelProxy).
   6. Los pagos de la linea en TODOS los cortes no pueden sumar mas que su precio,
-     aunque el corte cambie de fecha.
-  7. Si algo falla cuando ya hay un pago escrito, la fila queda en COBRO_INCIERTO,
-     nunca en ERROR: 08 no la toca y se retoma por el paso 2.
+     aunque el corte cambie de fecha. Tampoco puede haber en Odoo mas dinero de la
+     linea que el que la tabla da por aplicado: seria un pago sin su fila.
+  7. Si algo falla cuando ya hay un pago escrito, la fila nunca vuelve a la cola
+     normal: COBRO_INCIERTO si es pasajero (se retoma por el paso 2) o
+     COBRO_REVISAR si no se arregla solo. 08 no toca ninguna de las dos.
 
 PERIODO CERRADO. Odoo no rechaza un pago con fecha bloqueada: lo registra con
 fecha de hoy. 09 no lo intenta (PERIODO_CERRADO) y despues de cada pago compara
@@ -74,7 +76,7 @@ from datetime import date
 
 from _wm_common import (
     ACCOUNT_IVA_NO_COBRADO, ACCOUNT_WALMART_CXC, ENTORNO, IDEMPOTENCY_PREFIX, IVA_TASA, KESTRA_EXECUTION_ID,
-    MARKETPLACE, PAYMENT_METHOD_TRANSFERENCIA, ST_ALREADY, ST_DESCARTADA, ST_DOBLE_CFDI,
+    MARKETPLACE, PAYMENT_METHOD_TRANSFERENCIA, SUFIJO_RESTO, ST_ALREADY, ST_DESCARTADA, ST_DOBLE_CFDI,
     ST_WB_INVOICED, ST_WM_BACKLOG, ST_WM_LINKED, ST_WM_NO_VIGENTE, TBL_BILLING, OdooModelProxy, OdooWriteUncertain, a_float,
     ahora_cdmx, banner,
     buscar_so, configurar_log, descuento_con_iva, ejecutar_sin_retorno, facturas_existentes,
@@ -235,6 +237,19 @@ def leer_facturacion(db, pedido):
     return filas
 
 
+def aplicado_en_tabla(db, iderp, payment_id):
+    """Lo que la tabla da por cobrado de la linea en los demas cortes."""
+    cursor = db.cursor(dictionary=True)
+    cursor.execute(f"""
+        SELECT COALESCE(SUM(amount), 0) AS total FROM {TBL_PAYMENTS}
+        WHERE marketplace = %s AND payment_id LIKE %s AND payment_id <> %s
+          AND status IN (%s, %s, %s, %s)
+    """, (MARKETPLACE, f'%:{iderp}', payment_id, ST_PAID, ST_PROCESSING, ST_INCIERTO, ST_COBRO_REVISAR))
+    total = a_float(cursor.fetchone()['total'])
+    cursor.close()
+    return total
+
+
 # =============================================================================
 # A QUE FACTURA VA EL DINERO (sin Odoo: es lo que prueba test_cobros_wm.py)
 # =============================================================================
@@ -247,6 +262,14 @@ def lineas_de_la_fila(fila):
     if es_cfdi_de_walmart(fila):
         return [fila['raw']['linea'].get('iderp')]
     return [l.get('iderp') for l in fila['raw'].get('lineas') or []]
+
+
+def quitar_reemplazadas(facturacion):
+    """Si existe '<clave>:RESTO' (las piezas que Walmart no facturo), la fila
+    '<clave>' de la orden completa ya no dice lo que ampara la factura."""
+    con_resto = {f['mkp_order_id'][:-len(SUFIJO_RESTO)] for f in facturacion
+                 if f['mkp_order_id'].endswith(SUFIJO_RESTO)}
+    return [f for f in facturacion if f['mkp_order_id'] not in con_resto]
 
 
 def piezas_del_cfdi(fila):
@@ -632,7 +655,7 @@ def procesar(odoo, db, ctx, fila):
     if not previos:
         exigir_periodo_abierto(odoo, ctx, fecha)
 
-    facturacion = leer_facturacion(db, fila['mkp_order_id'])
+    facturacion = quitar_reemplazadas(leer_facturacion(db, fila['mkp_order_id']))
     try:
         so_name, filas = ubicar_linea(facturacion, iderp)
         destinos = elegir_destinos(so_name, filas, facturacion, leer_facturas(odoo, so_name))
@@ -646,6 +669,13 @@ def procesar(odoo, db, ctx, fila):
         raise NoAplicar(ST_NO_CUADRA, f"La linea vale {precio:.2f} y ya tiene "
                                       f"{', '.join(p['name'] + ' (' + p['memo'][4:14] + ')' for p in otros)}: "
                                       f"este cobro de {importe:.2f} la pagaria dos veces.")
+    if otros:
+        # Un pago cuya fila alguien marco RETIRADO sin pasar la nueva a ODOO_PAID.
+        en_odoo, en_tabla = sum(a_float(p['amount']) for p in otros), aplicado_en_tabla(db, iderp, fila['payment_id'])
+        if en_odoo > en_tabla + CENTAVO:
+            raise NoAplicar(ST_NO_CUADRA, f"Odoo tiene {en_odoo:.2f} cobrados de la linea "
+                                          f"({', '.join(p['memo'][4:14] + ' ' + p['name'] for p in otros)}) y la tabla "
+                                          f"{en_tabla:.2f}: hay un pago sin su fila. README, Cobros.")
     por_nombre = {d['name']: d for d in destinos}
 
     notas = []
@@ -670,7 +700,9 @@ def procesar(odoo, db, ctx, fila):
     con_saldo = [d for d in pendientes if a_float(d['amount_residual']) > CENTAVO]
     if not con_saldo:
         if previos:
-            raise NoAplicar(ST_NO_CUADRA, f"Falta aplicar {resto:.2f} y no queda factura con saldo.")
+            raise CobroRevisar(f"Walmart libero {importe:.2f}, ya hay {importe - resto:.2f} cobrados de este corte "
+                               f"({', '.join(p['name'] for p in previos)}) y los {resto:.2f} que faltan no tienen "
+                               f"otra factura. Si el importe del corte subio, el resto se registra a mano.")
         return ST_ALREADY_PAID, f"Sin saldo antes de cobrar: {', '.join(por_nombre)}."
 
     validar_importes(importe, so_name, filas, facturacion, destinos, iderp)
@@ -738,7 +770,8 @@ def run():
             # Pudo fallar una lectura despues de escribir: se trata como incierto.
             estado, nota = ST_INCIERTO, f"Error no controlado: {e}"
         if ctx['escrito'] and estado not in (ST_PAID, ST_COBRO_REVISAR, ST_INCIERTO):
-            estado, nota = ST_INCIERTO, f"Hay un pago en Odoo y no se pudo terminar. {estado}: {nota}"
+            nota = f"Hay un pago en Odoo y no se pudo terminar. {estado}: {nota}"
+            estado = ST_INCIERTO if estado in (ST_ERROR, ST_PERIODO) else ST_COBRO_REVISAR
         if not DRY_RUN:
             cerrar(db, fila, estado, nota)
         resultados.append((fila, estado, nota))

@@ -620,6 +620,8 @@ Solo se compara contra los CFDI de la **misma SO** (un pedido puede repartirse e
 - las ventas y las comisiones difieren en más de 5;
 - trae piezas repetidas.
 
+**Si el corte apartado es legítimo** (Walmart pagó ventas de otro corte, como el 23 y el 30-sep), correr una vez con `solo_corte` y `deposito`. Si el neto cuadra con el banco, 08 lo acepta y aparta solo las líneas con piezas repetidas. Queda aceptado mientras Data no agregue ni quite líneas. La espera de 2 h se respeta siempre.
+
 Los renglones sueltos que faltan (de 4 a 20 por corte) son normales. Una carga cortada al final no se nota con esto: solo la detecta el neto contra el depósito (input `deposito`).
 
 **Avisos:** cada corrida que escribe manda a Slack lo aplicado y lo que falta, por estado, con importe y antigüedad. El detalle queda en Outputs (`cobros_walmart_pendientes_*.csv`).
@@ -630,14 +632,30 @@ Los renglones sueltos que faltan (de 4 a 20 por corte) son normales. Una carga c
 | `ODOO_PAID` | Aplicado y comprobado |
 | `ALREADY_PAID` | La factura ya no tenía saldo. Revisar quién la cobró |
 | `CON_REVERSO` | Walmart pagó y reversó. Retenido hasta que exista el reverso en el flujo de NC |
-| `EXCEDE_ORDEN` | Walmart liberó más de lo que vale la línea, o la misma pieza en dos cortes |
-| `CORTE_CAMBIO` | Un cobro ya aplicado de la línea desapareció del reporte. Revisar si es la misma venta con otra fecha |
+| `EXCEDE_ORDEN` | Walmart liberó más de lo que vale la línea, o repitió una pieza. Si en ese corte también hay piezas nuevas de la línea, la nota dice cuánto dinero legítimo quedó retenido |
+| `CORTE_CAMBIO` | Un cobro ya aplicado de la línea desapareció del reporte. Detiene todo lo nuevo de esa línea. Ver "Resolver un `CORTE_CAMBIO`" |
 | `RETIRADO` | El renglón salió del reporte antes de aplicarse. Si vuelve, se reabre |
 | `SIN_ORDEN` | Falta en `wm_order_line` (Data) |
 | `CXC_INCORRECTA` | La factura no está en 105.01.007: Contabilidad la corrige |
 | `PERIODO_CERRADO` | El corte cae en un periodo bloqueado. Odoo no lo rechazaría: lo pondría con fecha de hoy |
 | `NO_CUADRA`, `FACTURA_REVISAR` | Leer la causa en `error_log` |
-| `COBRO_REVISAR` | Se escribió y no quedó como se esperaba. Revisar en Odoo; no se reintenta |
+| `COBRO_REVISAR` | Se escribió y no quedó como se esperaba, o el importe del corte subió después de cobrarlo. Revisar en Odoo; no se reintenta |
+
+**Resolver un `CORTE_CAMBIO`.** El pago en Odoo tiene la fecha vieja y el reporte trae la venta con otra. Primero confirmar en el reporte que es la misma venta. Después:
+- **El pago de Odoo se queda como está:** cambiar **las dos filas juntas**, la vieja a `RETIRADO` y la nueva a `ODOO_PAID`. Las piezas que Walmart pague después se liberan solas en la siguiente corrida.
+- **El pago debe llevar la fecha nueva:** Finanzas cancela el pago WMT y la fila vieja se pasa a `RETIRADO`. La nueva se cobra sola.
+
+```sql
+UPDATE finance.mkp_payments_prod
+SET error_log = 'CORTE_CAMBIO resuelto a mano: misma venta con otra fecha',
+    status = IF(payment_id = '<corte viejo>:<línea>', 'RETIRADO', 'ODOO_PAID')
+WHERE marketplace = 'WALMART'
+  AND payment_id IN ('<corte viejo>:<línea>', '<corte nuevo>:<línea>');
+```
+
+Si alguien marca solo la fila vieja, 09 no cobra la nueva: la deja en `NO_CUADRA`, porque Odoo tiene un pago de la línea que la tabla no reconoce.
+
+**Si sube el importe de un cobro ya aplicado,** 08 avisa por Slack y no lo toca. Al regresar la fila a `PENDING`, 09 aplica solo lo que falta si va a otra factura de la línea. Si va a la misma factura queda en `COBRO_REVISAR` y el resto se registra a mano.
 
 Si Finanzas cancela un pago WMT, regresar la fila a `PENDING` para que se vuelva a aplicar.
 
@@ -645,8 +663,8 @@ Si Finanzas cancela un pago WMT, regresar la fila a `PENDING` para que se vuelva
 1. Finanzas confirma el **primer corte** y que su depósito no esté registrado contra 105.01.007. Desde ese corte, el depósito **y las comisiones y retenciones** van contra 102.03.008.
 2. Corrida en seco en Kestra con `primer_corte` y `solo_corte` en esa fecha, `deposito` con el importe del banco y **`max_cobros=600`** (el corte del 16-dic trae 481; con 200 quedaría a medias). Si el neto y el depósito difieren más de $1, se detiene.
 3. Piloto: los mismos inputs, `dry_run=false` y `max_cobros=20`. Finanzas revisa los asientos.
-4. El resto del corte, con `max_cobros=600`.
-5. Por PR: `disabled: false`, `primer_corte` con la fecha y `dry_run: false` en el trigger. Los cortes de fin de año traen hasta 2,000 cobros: ajustar `max_cobros`.
+4. El resto del corte, con `max_cobros=600`. **Tarda entre 30 minutos y 4.2 horas** (de 3 a 25 s por cobro, medido en la copia de Odoo; en producción no se ha medido). El límite del flujo es de 6 h. Conviene lanzarlo cuando no se encime con Amazon (02:30 y 15:00).
+5. Por PR: `disabled: false`, `primer_corte` con la fecha y `dry_run: false` en el trigger. Los cortes de fin de año traen hasta 2,000 cobros. Mantener `max_cobros` en 600 como máximo y dejar que se apliquen en varias corridas.
 
 El código no acepta un primer corte anterior al 16-dic-2026 en producción (`CORTE_MINIMO`).
 

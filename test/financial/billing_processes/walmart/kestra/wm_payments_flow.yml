@@ -40,7 +40,7 @@ inputs:
   - id: deposito
     type: STRING
     required: false
-    displayName: "Con solo_corte: importe del deposito en el banco. Si no cuadra con el neto (+-$1), se detiene"
+    displayName: "Con solo_corte: importe del deposito en el banco. Si no cuadra con el neto (+-$1), se detiene; si cuadra, acepta un corte que 08 habia apartado"
   - id: pedidos
     type: STRING
     required: false
@@ -75,7 +75,9 @@ tasks:
       # los pagos que hayan quedado a medias antes de escribir.
       - id: cobros
         type: io.kestra.plugin.scripts.shell.Commands
-        timeout: PT3H
+        # Cada cobro tardo de 3 a 25 s en la copia de Odoo: 600 cobros, de 30 min a
+        # 4.2 h. Si se corta a medias, la siguiente corrida retoma sin repetir pagos.
+        timeout: PT6H
         containerImage: wonderbrands-python:v2.0
         taskRunner:
           type: io.kestra.plugin.scripts.runner.docker.Docker

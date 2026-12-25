@@ -30,6 +30,9 @@ SI EL REPORTE CAMBIA (Data recarga cortes: el 21-nov recargo siete)
   - Cobro ya aplicado cuyo importe cambia: se avisa por Slack.
 
 CORTE SOSPECHOSO: no se toca ninguna de sus filas y se avisa. Ver revisar_corte().
+Si es legitimo, se corre una vez con WM_COBROS_CORTE y WM_COBROS_DEPOSITO: cuando
+el neto cuadra con el banco el corte se acepta, y queda aceptado mientras sus
+lineas no cambien.
 Los renglones sueltos que faltan (de 4 a 20 por corte) son normales: cortes con
 faltantes sueltos cuadran con el banco al centavo.
 
@@ -56,7 +59,7 @@ from _wm_cobros_common import (
 
 log = logging.getLogger(__name__)
 
-DEPOSITO = os.getenv('WM_COBROS_DEPOSITO', '').strip()
+DEPOSITO = os.getenv('WM_COBROS_DEPOSITO', '').strip()      # acepta 747,431.76 y $747,431.76
 
 # Corte sospechoso. En los 15 cortes de sep a dic solo faltan renglones sueltos, y
 # cada venta trae su comision (difieren en 1 como mucho), salvo el 23 y el 30-sep:
@@ -86,7 +89,7 @@ QUERY_CORTES = """
            MAX(fila_reporte - anterior - 1) AS mayor_bloque,
            SUM(concept = 'Venta' AND amount > 0) AS n_ventas,
            SUM(concept = 'Comision' AND amount < 0) AS n_comisiones,
-           TIMESTAMPDIFF(MINUTE, MAX(GREATEST(inserted_at, updated_at)), NOW()) AS minutos
+           TIMESTAMPDIFF(MINUTE, MAX(COALESCE(updated_at, inserted_at)), NOW()) AS minutos
     FROM (SELECT payment_date, fila_reporte, concept, amount, inserted_at, updated_at,
                  LAG(fila_reporte, 1, 0) OVER (PARTITION BY payment_date ORDER BY fila_reporte) AS anterior
           FROM somos_reyes.wm_payments_report
@@ -115,31 +118,51 @@ def pieza_de(v):
 
 
 def piezas_repetidas(ventas):
-    """(en el mismo corte {corte: n}, en otro corte {(linea, corte): primer corte})."""
-    primera, vistas, mismo, otro = {}, set(), defaultdict(int), {}
+    """{(linea, corte): [corte en que salio antes, importe repetido]}. Si se repite
+    dentro del mismo corte, el corte anterior es el propio."""
+    primera, repetidas = {}, {}
     for v in ventas:
         pieza, fecha = pieza_de(v), v['payment_date']
         if pieza is None or a_float(v['amount']) <= 0:
             continue
-        if (pieza, fecha) in vistas:
-            mismo[fecha] += 1
-        vistas.add((pieza, fecha))
-        if primera.setdefault(pieza, fecha) != fecha:
-            otro[(pieza[0], fecha)] = primera[pieza]
-    return mismo, otro
+        if pieza in primera:
+            r = repetidas.setdefault((pieza[0], fecha), [primera[pieza], 0.0])
+            r[1] = round(r[1] + a_float(v['amount']), 2)
+        else:
+            primera[pieza] = fecha
+    return repetidas
 
 
-def revisar_corte(c, repetidas):
-    """Por que no confiar todavia en un corte; None si esta bien."""
+def revisar_corte(c, repetidas, aceptado=False):
+    """Por que no confiar todavia en un corte; None si esta bien.
+
+    aceptado: su neto cuadro con el deposito. Entonces esta completo aunque falle
+    otra senal, y las piezas repetidas las aparta clasificar() linea por linea."""
     if int(c['minutos'] or 0) < MINUTOS_REPOSO:
         return f"se cargo o cambio hace {c['minutos']} min; se espera a que quede estable"
+    if aceptado:
+        return None
     if int(c['mayor_bloque'] or 0) > MAX_BLOQUE_FALTANTE:
         return f"faltan {c['mayor_bloque']} renglones seguidos: carga incompleta"
     if abs(int(c['n_ventas'] or 0) - int(c['n_comisiones'] or 0)) > MAX_VENTAS_SIN_COMISION:
         return f"trae {c['n_ventas']} ventas y {c['n_comisiones']} comisiones: carga incompleta o ventas de otro corte"
     if repetidas:
-        return f"{repetidas} pieza(s) repetida(s): carga duplicada"
+        return f"{repetidas} linea(s) con piezas repetidas: carga duplicada"
     return None
+
+
+def corte_ya_tomado(fecha, existentes, publicadas):
+    """True si la tabla ya tiene exactamente las lineas que el reporte trae de ese
+    corte: ya se acepto y no ha cambiado. Con una linea de mas o de menos, no."""
+    en_tabla = {i for i, r in existentes.items() if fecha_de_payment_id(i) == fecha and r['status'] != ST_RETIRADO}
+    return bool(en_tabla) and en_tabla == {i for i in publicadas if fecha_de_payment_id(i) == fecha}
+
+
+def leer_deposito(texto):
+    try:
+        return float(texto.replace(',', '').replace('$', '').strip())
+    except ValueError:
+        raise Exception(f"WM_COBROS_DEPOSITO='{texto}' no es un importe. Ejemplo: 747,431.76")
 
 
 def cobros_perdidos(existentes, publicadas, desde):
@@ -162,7 +185,7 @@ def clasificar(ventas, ordenes, desde, corte=None, escritas=()):
     ordenes   {linea: total de la linea en wm_order_line}
     escritas  cobros con pago en Odoo que el reporte ya no trae
     """
-    _, repetidas = piezas_repetidas(ventas)
+    repetidas = piezas_repetidas(ventas)
     perdidos = {linea_de_payment_id(r['payment_id']): r['payment_id'] for r in escritas}
     liberado = defaultdict(lambda: defaultdict(float))   # linea -> corte -> importe
     reversado = defaultdict(float)
@@ -186,10 +209,13 @@ def clasificar(ventas, ordenes, desde, corte=None, escritas=()):
             if linea in perdidos:
                 estado = ST_CORTE_CAMBIO
                 nota = (f"El cobro {perdidos[linea]} ya se aplico y el reporte ya no lo trae: puede ser "
-                        f"la misma venta con otra fecha.")
+                        f"la misma venta con otra fecha. Como resolverlo: README, Cobros.")
             elif (linea, fecha) in repetidas:
                 estado = ST_EXCEDE_ORDEN
-                nota = f"La misma pieza ya se libero en el corte {repetidas[(linea, fecha)]}: pago repetido."
+                antes, repetido = repetidas[(linea, fecha)]
+                nota = f"Pago repetido por {repetido:.2f}: la misma pieza ya salio en el corte {antes}."
+                if importe - repetido > 0.005:
+                    nota += f" Otros {importe - repetido:.2f} son de piezas nuevas y quedan retenidos."
             elif reversado[linea]:
                 estado = ST_CON_REVERSO
                 nota = (f"Walmart libero {sum(liberado[linea].values()):.2f} y reverso "
@@ -352,16 +378,22 @@ def run():
     existentes = leer_existentes(cursor)
     cursor.close()
 
-    mismo_corte, _ = piezas_repetidas(ventas)
-    sospechosos = {c['payment_date']: motivo for c in cortes
-                   if (motivo := revisar_corte(c, mismo_corte[c['payment_date']]))}
-    cortes = [c for c in cortes if not corte or c['payment_date'] == corte]
-    if DEPOSITO:
-        neto = a_float(cortes[0]['neto']) if cortes else 0.0
-        if abs(neto - float(DEPOSITO)) > 1:
-            raise Exception(f"El neto del corte {corte} es {neto:,.2f} y el deposito {float(DEPOSITO):,.2f}.")
     publicadas = {armar_payment_id(v['payment_date'], linea_de(v['order_line_number'])) for v in ventas
                   if a_float(v['amount']) > 0}
+    if DEPOSITO:
+        deposito = leer_deposito(DEPOSITO)
+        neto = sum(a_float(c['neto']) for c in cortes if c['payment_date'] == corte)
+        if abs(neto - deposito) > 1:
+            raise Exception(f"El neto del corte {corte} es {neto:,.2f} y el deposito {deposito:,.2f}.")
+    en_el_mismo = [fecha for (_, fecha), (antes, _) in piezas_repetidas(ventas).items() if antes == fecha]
+    sospechosos = {}
+    for c in cortes:
+        fecha = c['payment_date']
+        aceptado = bool(DEPOSITO and fecha == corte) or corte_ya_tomado(fecha, existentes, publicadas)
+        motivo = revisar_corte(c, en_el_mismo.count(fecha), aceptado)
+        if motivo:
+            sospechosos[fecha] = motivo
+    cortes = [c for c in cortes if not corte or c['payment_date'] == corte]
     retirar, escritas = cobros_perdidos(existentes, publicadas, desde)
     filas = [f for f in clasificar(ventas, ordenes, desde, corte, escritas) if f['fecha'] not in sospechosos]
     # De un corte sospechoso no se deduce que un renglon desaparecio.
