@@ -21,9 +21,12 @@ factura corresponde el dinero.
 """
 
 import os
-from datetime import datetime
+import logging
+from datetime import date, datetime
 
 from _wm_common import ENTORNO
+
+log = logging.getLogger(__name__)
 
 TBL_PAYMENTS = f'finance.mkp_payments_{ENTORNO}'
 
@@ -35,6 +38,9 @@ DRY_RUN = os.getenv('WM_COBROS_DRY_RUN', '1').strip().lower() not in ('0', 'fals
 # sin conciliar factura por factura; cobrar otra vez esos cortes abonaria la
 # cuenta por cobrar dos veces, y el saldo de la factura no lo delata.
 COBROS_DESDE = os.getenv('WM_COBROS_DESDE', '').strip()
+# Tope contra una fecha mal tecleada (2026-01-06 por 2027-01-06): en produccion
+# no se aplica ningun corte anterior a este, diga lo que diga la variable.
+CORTE_MINIMO = date(2026, 12, 16)
 # Opcional: un solo corte (AAAA-MM-DD), para arrancar con uno ya revisado.
 COBROS_CORTE = os.getenv('WM_COBROS_CORTE', '').strip()
 
@@ -45,7 +51,9 @@ ST_PENDING = 'PENDING'
 ST_CON_REVERSO = 'CON_REVERSO'      # Walmart libero la venta y tambien la reverso
 ST_EXCEDE_ORDEN = 'EXCEDE_ORDEN'    # con este corte la linea suma mas de lo que vale
 ST_SIN_ORDEN = 'SIN_ORDEN'          # la linea no existe en wm_order_line
-ESTADOS_MINER = (ST_PENDING, ST_CON_REVERSO, ST_EXCEDE_ORDEN, ST_SIN_ORDEN)
+ST_CORTE_CAMBIO = 'CORTE_CAMBIO'    # un cobro ya aplicado de la linea desaparecio del reporte
+ST_RETIRADO = 'RETIRADO'            # Data quito el renglon antes de aplicarlo. Si vuelve, se reabre
+ESTADOS_MINER = (ST_PENDING, ST_CON_REVERSO, ST_EXCEDE_ORDEN, ST_SIN_ORDEN, ST_CORTE_CAMBIO, ST_RETIRADO)
 
 # --- Estados que pone 09 ---
 ST_PROCESSING = 'PROCESSING'
@@ -63,6 +71,9 @@ ST_COBRO_REVISAR = 'COBRO_REVISAR'      # se escribio y no quedo como se esperab
 # 09 los vuelve a evaluar; no se ha escrito nada en Odoo por ellos.
 ESTADOS_ESPERA = (ST_ERROR, ST_ESPERA, ST_CXC, ST_NO_CUADRA, ST_FACTURA_REVISAR, ST_PERIODO)
 
+# Puede haber un pago en Odoo: 08 nunca los cambia.
+ESTADOS_ESCRITOS = (ST_PAID, ST_ALREADY_PAID, ST_PROCESSING, ST_INCIERTO, ST_COBRO_REVISAR)
+
 
 def validar_fecha(valor, nombre):
     try:
@@ -76,7 +87,13 @@ def primer_corte():
     if not COBROS_DESDE:
         raise Exception("Falta WM_COBROS_DESDE (primer corte que aplica el flujo). Lo decide "
                         "Finanzas: los depositos anteriores ya estan contra 105.01.007.")
-    return validar_fecha(COBROS_DESDE, 'WM_COBROS_DESDE')
+    desde = validar_fecha(COBROS_DESDE, 'WM_COBROS_DESDE')
+    if desde < CORTE_MINIMO:
+        if ENTORNO == 'prod':
+            raise Exception(f"WM_COBROS_DESDE={desde} es anterior al {CORTE_MINIMO}: esos depositos "
+                            f"ya estan contra 105.01.007. Revisar el ano.")
+        log.warning(f"WM_COBROS_DESDE={desde} es anterior al {CORTE_MINIMO}: solo se permite en pruebas.")
+    return desde
 
 
 def linea_de(order_line_number):
@@ -87,6 +104,10 @@ def linea_de(order_line_number):
 
 def armar_payment_id(fecha, iderp):
     return f"{fecha}:{iderp}"
+
+
+def fecha_de_payment_id(payment_id):
+    return date.fromisoformat(payment_id.split(':', 1)[0])
 
 
 def linea_de_payment_id(payment_id):

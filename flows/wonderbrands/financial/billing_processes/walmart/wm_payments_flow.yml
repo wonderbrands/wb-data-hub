@@ -37,6 +37,10 @@ inputs:
     type: STRING
     required: false
     displayName: "Solo este corte (AAAA-MM-DD). Vacio = todos desde el primero"
+  - id: deposito
+    type: STRING
+    required: false
+    displayName: "Con solo_corte: importe del deposito en el banco. Si no cuadra con el neto (+-$1), se detiene"
   - id: pedidos
     type: STRING
     required: false
@@ -44,7 +48,7 @@ inputs:
   - id: max_cobros
     type: STRING
     defaults: "200"
-    displayName: "Tope de cobros por corrida de 09"
+    displayName: "Tope de cobros por corrida de 09 (un corte trae de 480 a 2,000)"
 
 variables:
   repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
@@ -91,14 +95,21 @@ tasks:
           KESTRA_EXECUTION_ID: "{{ execution.id }}"
           WM_COBROS_DESDE: "{{ inputs.primer_corte }}"
           WM_COBROS_CORTE: "{{ inputs.solo_corte ?? '' }}"
+          WM_COBROS_DEPOSITO: "{{ inputs.deposito ?? '' }}"
           WM_COBROS_PEDIDOS: "{{ inputs.pedidos ?? '' }}"
           WM_COBROS_MAX: "{{ inputs.max_cobros }}"
           WM_COBROS_DRY_RUN: "{{ inputs.dry_run }}"
+          WM_REPORTE_DIR: "."
+        outputFiles:
+          - "cobros_walmart_pendientes_*.csv"
         commands:
           - WM_COBROS_DRY_RUN=false python {{ vars.scripts }}/08_miner_wm_payments.py
           - python {{ vars.scripts }}/09_loader_wm_payments.py
 
 triggers:
+  # Las NC (wm_credit_notes_flow) tambien arrancan al terminar wm_billing_flow.
+  # Con los dos encendidos, las NC deben depender de ESTE flujo, no de aquel:
+  # necesitan ver que facturas ya estan cobradas, y los dos escriben en WMT.
   # Al encenderlo: poner la fecha que decida Finanzas y dry_run en false. Con
   # DEFINIR los scripts abortan, aunque alguien encienda el trigger por error.
   - id: despues_de_wm_billing

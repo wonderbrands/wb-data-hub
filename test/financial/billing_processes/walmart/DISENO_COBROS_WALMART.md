@@ -34,6 +34,17 @@ El corte del 2-sep, que no aparece en el reporte, está dentro del del 9-sep.
 
 **De noviembre en adelante no se pudo comparar:** la copia no tiene esos depósitos. Finanzas los captura a principios del mes siguiente (los de septiembre el 2-oct, los de octubre el 3-nov).
 
+### Cómo se reconoce un corte malo
+
+| Señal | En los cortes reales |
+|---|---|
+| Renglones sueltos que faltan | De 0 a 20 por corte. No indican nada: el 21 y el 28-oct tienen 4 y 2, y cuadran con el banco a $0.09 |
+| Bloque de renglones seguidos | Ninguno desde el 18-nov: el mayor hueco es de 1 |
+| Una comisión por venta | Difieren en 1 como mucho, salvo el 23 y el 30-sep (28 de diferencia): los dos cortes con ventas viejas pagadas otra vez |
+| Pieza (línea + envío + renglón del envío) | Nunca se repite dentro de un corte. Entre cortes, 53 veces: los 53 pagos repetidos |
+
+Una carga cortada al final no deja huella en ninguna de las cuatro. Solo la detecta el neto contra el depósito.
+
 ## 2. Arranque
 
 El playbook (3.4) lo resuelve: antes del primer cobro del flujo, el depósito global contra 105.01.007 es correcto; desde ese cobro va contra 102.03.008. El arranque es hacia adelante. Cobrar las facturas de un corte ya depositado contra 105.01.007 abonaría la cuenta dos veces, y el saldo de la factura no lo delata.
@@ -66,7 +77,7 @@ La tolerancia queda en $0.15 (playbook 3.4 y 4.4).
 
 ## 4. Pruebas en Odoo
 
-Copia `somosreyes-test-7-12-2026-43498578`, tablas `_staging`, corte del 2-dic. 24 pagos en WMT (PWMT/2026/00001 a 00029, menos el 00022 al 00026, que son de la sesión de NC).
+Copia `somosreyes-test-7-12-2026-43498578`, tablas `_staging`, corte del 2-dic. 31 pagos en WMT: 24 en la primera ronda (PWMT/2026/00001 a 00029, menos el 00022 al 00026, que son de la sesión de NC) y 7 tras la revisión del PR (00030 a 00036).
 
 | Prueba | Resultado |
 |---|---|
@@ -80,17 +91,21 @@ Copia `somosreyes-test-7-12-2026-43498578`, tablas `_staging`, corte del 2-dic. 
 | Respuesta perdida | 00019 y 00020: la siguiente corrida los reconoció sin repetirlos |
 | Proceso matado a medio cobro | 00021 se reconoció; en un pedido con dos facturas (00028 y 00029) siguió solo con la que faltaba |
 | Periodo cerrado | 00018: Odoo puso el asiento con fecha de hoy. Desde entonces 09 no lo intenta |
+| Rechazo de Odoo con el pago ya creado | 00030 sobre FI-4864: quedó `COBRO_INCIERTO` y la siguiente corrida lo terminó |
+| Cuatro facturas con descuento en un cobro | 00033 a 00036, 1,996.00 |
+| La misma línea con otra fecha de corte | No se cobró (`NO_CUADRA`), 0 pagos nuevos |
 | NC sobre una factura ya cobrada | RDEV/2026/01153 sobre FI-4666: `04_conciliacion_wm_nc` la deja abierta como `COBRO_POR_REVERSAR` |
 
 - **Revisión posterior con lecturas aparte:** memos sin repetir, facturas en cero, y el IVA trasladado igual al de la factura en las 18 con impuesto al cobro.
-- **Corte completo del 2-dic, solo lectura:** 1,352 cobros aplicables (3,242,417.67), 44 en espera de factura (98,094.31) y ninguno fuera de 105.01.007.
+- **Corte completo del 2-dic, solo lectura, con las reglas actuales:** 1,350 cobros aplicables (3,236,180.67), 44 en espera de factura (98,094.31), ninguno fuera de 105.01.007 y ninguno rechazado por las validaciones de importe.
 - **08 en `mkp_payments_staging`:** 1,452 filas en 3 s. Una segunda corrida no cambió ninguna.
-- **`test_cobros_wm.py`:** 34 pruebas con Odoo simulado, corregido según lo que hizo el Odoo real.
+- **`test_cobros_wm.py`:** 56 pruebas con Odoo simulado, corregido según lo que hizo el Odoo real. Se quitaron 30 protecciones, una por una, y las pruebas detectaron las 30.
 
 **Lo que las pruebas cambiaron**
 1. Odoo 18 publica el pago con descuento pero deja su asiento en borrador: 09 publica también el asiento.
 2. El estado `PERIODO_CERRADO`.
 3. 08 inserta por lotes: fila por fila no terminaba en 80 s.
+4. Un "descuento" de $0.01 a $0.03 en el XML (10 CFDI) son centavos: van a 704.23.001.
 
 **Sin probar**
 - El flujo en Kestra: solo se validó que el YAML se lea.

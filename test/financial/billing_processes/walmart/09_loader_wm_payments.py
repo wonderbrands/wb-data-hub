@@ -18,7 +18,8 @@ ASIENTOS (playbook de Finanzas 4.4)
                          Cr 208.01.001     33.08   su IVA
 
   Cualquier otra diferencia NO se aplica: la fila queda en NO_CUADRA con su
-  causa. O se explica el importe completo, o no se registra nada.
+  causa. O se explica el importe completo, o no se registra nada. Un pago parcial
+  solo vale si faltan piezas u otras lineas por liberar (validar_importes).
 
 IVA. Lo mueve Odoo al conciliar, segun el impuesto de la factura:
   - al cobro (209.01.001): Odoo crea el asiento CBMX que lo pasa a 208.01.001.
@@ -39,12 +40,20 @@ CONTRA EL DOBLE COBRO
      la misma corrida (Odoo puede seguir guardando el pago) sino pasadas
      HORAS_INCIERTO, y siempre por el paso 2. Lo mismo una fila en PROCESSING de
      una corrida que murio.
-  4. El saldo se vuelve a leer justo antes de cada pago.
+  4. El saldo y el periodo bloqueado se vuelven a leer justo antes de cada pago.
   5. Solo se reintentan lecturas (OdooModelProxy).
+  6. Los pagos de la linea en TODOS los cortes no pueden sumar mas que su precio,
+     aunque el corte cambie de fecha.
+  7. Si algo falla cuando ya hay un pago escrito, la fila queda en COBRO_INCIERTO,
+     nunca en ERROR: 08 no la toca y se retoma por el paso 2.
 
 PERIODO CERRADO. Odoo no rechaza un pago con fecha bloqueada: lo registra con
 fecha de hoy. 09 no lo intenta (PERIODO_CERRADO) y despues de cada pago compara
 la fecha del asiento con la del corte.
+
+SALIDA
+  cobros_walmart_pendientes_<fecha>.csv: todo lo que no esta aplicado, con su
+  causa y antiguedad. El resumen por estado va a Slack en cada corrida que escribe.
 
 VARIABLES
   WM_COBROS_DESDE=AAAA-MM-DD   primer corte (obligatoria, la decide Finanzas)
@@ -55,23 +64,26 @@ VARIABLES
 """
 
 import os
+import csv
 import sys
 import json
 import logging
 import xmlrpc.client
 from collections import Counter
+from datetime import date
 
 from _wm_common import (
-    ACCOUNT_IVA_NO_COBRADO, ACCOUNT_WALMART_CXC, IDEMPOTENCY_PREFIX, IVA_TASA, KESTRA_EXECUTION_ID,
+    ACCOUNT_IVA_NO_COBRADO, ACCOUNT_WALMART_CXC, ENTORNO, IDEMPOTENCY_PREFIX, IVA_TASA, KESTRA_EXECUTION_ID,
     MARKETPLACE, PAYMENT_METHOD_TRANSFERENCIA, ST_ALREADY, ST_DESCARTADA, ST_DOBLE_CFDI,
-    ST_WB_INVOICED, ST_WM_LINKED, TBL_BILLING, OdooModelProxy, OdooWriteUncertain, a_float, banner,
+    ST_WB_INVOICED, ST_WM_BACKLOG, ST_WM_LINKED, ST_WM_NO_VIGENTE, TBL_BILLING, OdooModelProxy, OdooWriteUncertain, a_float,
+    ahora_cdmx, banner,
     buscar_so, configurar_log, descuento_con_iva, ejecutar_sin_retorno, facturas_existentes,
     get_account_id, get_db_connection, leer_cfdi_b64, normalizar_uuid, notify_slack, postear_chatter,
     validar_entorno)
 from _wm_cobros_common import (
     COBROS_CORTE, DRY_RUN, ESTADOS_ESPERA, ST_ALREADY_PAID, ST_COBRO_REVISAR, ST_CXC, ST_ERROR,
     ST_ESPERA, ST_FACTURA_REVISAR, ST_INCIERTO, ST_NO_CUADRA, ST_PAID, ST_PENDING,
-    ST_PERIODO, ST_PROCESSING,
+    ST_PERIODO, ST_PROCESSING, ST_RETIRADO,
     TBL_PAYMENTS, TOLERANCIA_CENTAVOS, linea_de_payment_id, primer_corte, validar_fecha)
 
 log = logging.getLogger(__name__)
@@ -89,8 +101,13 @@ HORAS_ESPERA = 12        # antes de volver a evaluar una fila en espera
 PAGO_CANCELADO = ('canceled', 'cancel', 'rejected')
 CENTAVO = 0.005
 
+REPORTE_DIR = os.getenv('WM_REPORTE_DIR', os.path.dirname(os.path.abspath(__file__)))
+PARCIAL_MINIMO = 1.00    # un pago parcial que deja menos que esto no es parcial: es una diferencia
+
 # Con estos estados en la tabla de facturacion la linea ya tiene su factura.
 FACTURADA = (ST_WB_INVOICED, ST_WM_LINKED, ST_ALREADY)
+# CFDI de Walmart que el SAT da por cancelado: no cuenta si la linea tiene otra factura.
+CFDI_CANCELADO = (ST_WM_NO_VIGENTE, ST_WM_BACKLOG)
 
 
 class NoAplicar(Exception):
@@ -131,12 +148,19 @@ def cargar_contexto(odoo):
     if not metodos:
         raise Exception(f"El diario {JOURNAL_COBROS} no tiene un pago entrante con la cuenta {ACCOUNT_PUENTE}.")
     ctx['diario'], ctx['metodo'] = diario['id'], metodos[0]['id']
-    # Con una fecha bloqueada Odoo NO rechaza el pago: lo registra con fecha de
-    # hoy sin avisar (visto en pruebas el 24-dic). Se revisa antes de escribir.
-    bloqueos = odoo.execute_kw('res.company', 'read', [[diario['company_id'][0]]],
-                               {'fields': ['fiscalyear_lock_date', 'tax_lock_date', 'hard_lock_date']})[0]
-    ctx['bloqueo'] = max(str(bloqueos[c] or '') for c in ('fiscalyear_lock_date', 'tax_lock_date', 'hard_lock_date'))
+    ctx['compania'], ctx['escrito'] = diario['company_id'][0], False
     return ctx
+
+
+def exigir_periodo_abierto(odoo, ctx, fecha):
+    """Con una fecha bloqueada Odoo NO rechaza el pago: lo registra con fecha de
+    hoy sin avisar (visto en pruebas el 24-dic). Se lee justo antes de cada
+    escritura: Finanzas puede cerrar el periodo durante la corrida."""
+    campos = ['fiscalyear_lock_date', 'tax_lock_date', 'hard_lock_date']
+    c = odoo.execute_kw('res.company', 'read', [[ctx['compania']]], {'fields': campos})[0]
+    bloqueo = max(str(c[x] or '') for x in campos)
+    if fecha <= bloqueo:
+        raise NoAplicar(ST_PERIODO, f"El corte {fecha} cae en un periodo bloqueado (hasta {bloqueo}).")
 
 
 # =============================================================================
@@ -157,11 +181,13 @@ def leer_cola(db):
                OR (status IN (%s, %s) AND processed_at < NOW() - INTERVAL %s HOUR)
                OR (status IN ({esperas})
                    AND (processed_at IS NULL OR processed_at < NOW() - INTERVAL %s HOUR)))
-        ORDER BY FIELD(status, %s, %s, %s) DESC, date_released, payment_id
+        ORDER BY FIELD(status, %s, %s, %s) DESC,
+                 -- entre las que esperan, la que lleva mas tiempo sin evaluarse
+                 IF(status IN ({esperas}), processed_at, NULL), date_released, payment_id
         LIMIT %s
     """, (MARKETPLACE, primer_corte(), COBROS_CORTE, COBROS_CORTE or None, *SOLO_PEDIDOS, ST_PENDING,
           ST_INCIERTO, ST_PROCESSING, HORAS_INCIERTO, *ESTADOS_ESPERA, HORAS_ESPERA,
-          ST_PENDING, ST_PROCESSING, ST_INCIERTO, MAX_COBROS))
+          ST_PENDING, ST_PROCESSING, ST_INCIERTO, *ESTADOS_ESPERA, MAX_COBROS))
     filas = cursor.fetchall()
     cursor.close()
     return filas
@@ -220,14 +246,21 @@ def lineas_de_la_fila(fila):
     return [l.get('iderp') for l in fila['raw'].get('lineas') or []]
 
 
+def piezas_del_cfdi(fila):
+    return a_float((fila['raw'].get('fenix') or {}).get('cantidad')) or 1.0
+
+
 def descuento_del_cfdi(fila):
     """Descuento de Walmart con IVA: lo que nos paga por encima del CFDI."""
-    resultado = fila['raw'].get('resultado') or {}
-    if resultado.get('descuento_walmart') is not None:
-        return a_float(resultado['descuento_walmart'])
+    # 03 guarda 0 cuando el descuento es menor a $1 (su tolerancia): ahi manda el XML.
+    guardado = a_float((fila['raw'].get('resultado') or {}).get('descuento_walmart'))
+    if guardado:
+        return guardado
     if fila.get('xml_data'):
-        return descuento_con_iva(leer_cfdi_b64(fila['xml_data'])['descuento'])
-    return 0.0
+        descuento = descuento_con_iva(leer_cfdi_b64(fila['xml_data'])['descuento'])
+        if descuento > TOLERANCIA_CENTAVOS:
+            return descuento
+    return 0.0       # un "descuento" de $0.01 (10 CFDI del 2-dic) son centavos: van a 704.23.001
 
 
 def ubicar_linea(facturacion, iderp):
@@ -235,6 +268,9 @@ def ubicar_linea(facturacion, iderp):
     filas = [f for f in facturacion if iderp in lineas_de_la_fila(f)]
     if not filas:
         raise NoAplicar(ST_ESPERA, 'La linea no esta en la tabla de facturacion.')
+    vigentes = [f for f in filas if f['status'] not in CFDI_CANCELADO]
+    if any(f['status'] in FACTURADA for f in vigentes):
+        filas = vigentes          # el CFDI cancelado ya tiene quien lo reemplace
     abiertas = sorted({f['status'] for f in filas if f['status'] not in FACTURADA})
     if abiertas:
         raise NoAplicar(ST_ESPERA, f"Facturacion sin terminar: {', '.join(abiertas)}.")
@@ -262,13 +298,15 @@ def elegir_destinos(so_name, filas, facturacion, facturas):
             destinos.append(dict(inv, descuento=descuento_del_cfdi(wm_linea[uuid])))
         elif uuid not in wm_pedido:
             otras.append(dict(inv, descuento=0.0))
-    if len(destinos) != len(wm_linea):
+    # Piezas que cubren los CFDI que SI estan en Odoo. Uno ligado que ya no esta
+    # (se cancelo y Walmart emitio otro) no detiene el cobro si los demas alcanzan.
+    en_odoo = {normalizar_uuid(d['l10n_mx_edi_cfdi_uuid']) for d in destinos}
+    piezas = max([a_float(f['raw']['linea'].get('quantity')) for f in wm_linea.values()] or [1.0])
+    con_cfdi = sum(piezas_del_cfdi(wm_linea[u]) for u in en_odoo)
+    if con_cfdi < piezas and len(en_odoo) < len(wm_linea):
         raise NoAplicar(ST_ESPERA, f"{so_name}: {len(wm_linea)} CFDI de Walmart en la linea y "
                                    f"{len(destinos)} factura(s) en Odoo.")
-
-    piezas = max([a_float((f['raw'].get('linea') or {}).get('quantity')) for f in wm_linea.values()] or [1.0])
-    con_cfdi = sum(a_float((f['raw'].get('fenix') or {}).get('cantidad')) or 1.0 for f in wm_linea.values())
-    if not wm_linea or con_cfdi < piezas:
+    if con_cfdi < piezas:
         destinos += otras
         if len(otras) > 1:
             raise NoAplicar(ST_FACTURA_REVISAR, f"{so_name} tiene {len(otras)} facturas vivas a publico "
@@ -282,54 +320,85 @@ def elegir_destinos(so_name, filas, facturacion, facturas):
     borradores = [str(d['name']) for d in destinos if d['state'] != 'posted']
     if borradores:
         raise NoAplicar(ST_ESPERA, f"Factura en borrador: {', '.join(borradores)}.")
+    # En pruebas el timbrado va apagado. En produccion, sin UUID no hay CFDI.
+    sin_timbre = [str(d['name']) for d in destinos if not normalizar_uuid(d.get('l10n_mx_edi_cfdi_uuid'))]
+    if sin_timbre and ENTORNO == 'prod':
+        raise NoAplicar(ST_ESPERA, f"Factura sin timbrar: {', '.join(sin_timbre)}.")
     return destinos
 
 
-def libero_todo(importe, filas, iderp):
-    """True si Walmart libero el precio completo de la linea y ninguna de sus
-    facturas incluye otras lineas: entonces un pago parcial no tiene sentido."""
-    if any(len(lineas_de_la_fila(f)) != 1 for f in filas):
-        return False
-    precios = [a_float((f['raw'].get('linea') or f['raw']['lineas'][0]).get('price_amount')) for f in filas]
-    return importe >= max(precios) - TOLERANCIA_CENTAVOS
+def precio_de_linea(filas, iderp):
+    """(precio con IVA, piezas) de la linea, segun la tabla de facturacion."""
+    lineas = [f['raw']['linea'] if es_cfdi_de_walmart(f)
+              else next(l for l in f['raw']['lineas'] if l.get('iderp') == iderp) for f in filas]
+    mayor = max(lineas, key=lambda l: a_float(l.get('price_amount')))
+    return a_float(mayor.get('price_amount')), a_float(mayor.get('quantity')) or 1.0
 
 
-def repartir(importe, destinos, linea_completa=False):
+def validar_importes(importe, so_name, filas, facturacion, destinos, iderp):
+    """NoAplicar si un importe no es lo que deberia: sin esto, una diferencia se
+    registraba como pago parcial y la factura quedaba abierta sin aviso."""
+    precio, piezas = precio_de_linea(filas, iderp)
+    unitario = precio / piezas
+    n = round(importe / unitario) if unitario else 0
+    if not 1 <= n <= piezas or abs(importe - n * unitario) > TOLERANCIA_CENTAVOS + CENTAVO:
+        raise NoAplicar(ST_NO_CUADRA, f"Walmart libero {importe:.2f} y la linea son {piezas:.0f} pieza(s) "
+                                      f"de {unitario:.2f}.")
+    cfdis = {normalizar_uuid(f['cfdi_uuid']): f for f in filas if es_cfdi_de_walmart(f)}
+    # Lo que ampara la factura a publico general: todas las lineas de sus filas.
+    de_pg = {l['iderp']: a_float(l.get('price_amount')) for f in facturacion
+             if f['odoo_so_name'] == so_name and not es_cfdi_de_walmart(f) for l in f['raw'].get('lineas') or []}
+    for d in destinos:
+        cfdi = cfdis.get(normalizar_uuid(d.get('l10n_mx_edi_cfdi_uuid')))
+        vale = piezas_del_cfdi(cfdi) * unitario if cfdi else sum(de_pg.values())
+        total = a_float(d['amount_total']) + d['descuento']
+        if abs(total - vale) > TOLERANCIA_CENTAVOS + CENTAVO:
+            raise NoAplicar(ST_NO_CUADRA, f"{d['name']} vale {total:.2f} y Walmart paga {vale:.2f} por lo mismo.")
+
+
+def meta_de(d):
+    """(lo que cierra la factura, descuento). El descuento va con el primer pago."""
+    saldo = a_float(d['amount_residual'])
+    intacta = abs(saldo - a_float(d['amount_total'])) <= CENTAVO
+    descuento = d['descuento'] if intacta else 0.0
+    return round(saldo + descuento, 2), descuento
+
+
+def repartir(importe, destinos):
     """[{factura, pago, descuento, centavos}] que explica el importe completo.
 
     centavos > 0: Walmart pago de mas; < 0: de menos. Siempre
     pago = saldo que se salda + descuento + centavos."""
-    pagos, resto = [], round(importe, 2)
-    for d in destinos:
-        if resto <= CENTAVO:
-            break
-        saldo = a_float(d['amount_residual'])
-        # El descuento se registra una vez, con el primer pago de la factura.
-        intacta = abs(saldo - a_float(d['amount_total'])) <= CENTAVO
-        descuento = d['descuento'] if intacta else 0.0
-        meta = round(saldo + descuento, 2)
-        if resto >= meta - TOLERANCIA_CENTAVOS - CENTAVO:
-            pago = min(resto, meta)
-            pagos.append({'factura': d, 'pago': pago, 'descuento': descuento,
-                          'centavos': round(pago - meta, 2)})
-        elif descuento or linea_completa:
+    importe = round(importe, 2)
+    metas = [meta_de(d) for d in destinos]
+
+    # Las primeras n facturas se cierran con el importe completo: la diferencia se
+    # reparte por igual, sin pasar del tope por documento.
+    for n in range(1, len(destinos) + 1):
+        diferencia = round(importe - sum(m for m, _ in metas[:n]), 2)
+        if abs(diferencia) <= TOLERANCIA_CENTAVOS * n + CENTAVO:
+            pagos = []
+            for i, (d, (meta, descuento)) in enumerate(zip(destinos[:n], metas)):
+                centavos = round(diferencia / (n - i), 2)
+                diferencia = round(diferencia - centavos, 2)
+                pagos.append({'factura': d, 'pago': round(meta + centavos, 2), 'descuento': descuento,
+                              'centavos': centavos})
+            return pagos
+
+    # Si no, se cierran las que alcancen y la siguiente recibe un pago parcial.
+    pagos, resto = [], importe
+    for d, (meta, descuento) in zip(destinos, metas):
+        parcial = resto < meta
+        if parcial and (descuento or meta - resto < PARCIAL_MINIMO):
             raise NoAplicar(ST_NO_CUADRA, f"{d['name']}: hay {resto:.2f} por aplicar y la factura "
                                           f"{'con su descuento ' if descuento else ''}pide {meta:.2f}.")
-        else:
-            pago = resto            # Walmart libero solo parte: pago parcial
-            pagos.append({'factura': d, 'pago': pago, 'descuento': 0.0, 'centavos': 0.0})
+        pago = min(resto, meta)
+        pagos.append({'factura': d, 'pago': pago, 'descuento': descuento, 'centavos': 0.0})
         resto = round(resto - pago, 2)
-
-    for p in pagos:                 # centavos que sobran, sin pasar del tope por factura
-        extra = round(min(resto, TOLERANCIA_CENTAVOS - max(p['centavos'], 0.0)), 2)
-        if extra > 0:
-            p['pago'], p['centavos'] = round(p['pago'] + extra, 2), round(p['centavos'] + extra, 2)
-            resto = round(resto - extra, 2)
-    if resto > CENTAVO:
-        saldos = ' + '.join(f"{d['name']} {a_float(d['amount_residual']):.2f}" for d in destinos)
-        raise NoAplicar(ST_NO_CUADRA, f"Walmart libero {importe:.2f}; saldos {saldos}. "
-                                      f"Sin explicar: {resto:.2f}.")
-    return pagos
+        if resto <= CENTAVO:
+            return pagos
+    saldos = ' + '.join(f"{d['name']} {a_float(d['amount_residual']):.2f}" for d in destinos)
+    raise NoAplicar(ST_NO_CUADRA, f"Walmart libero {importe:.2f}; saldos {saldos}. Sin explicar: {resto:.2f}.")
 
 
 def partir_descuento(descuento):
@@ -375,8 +444,16 @@ def validar_destinos(odoo, ctx, destinos):
                                     f"no en {ACCOUNT_WALMART_CXC}.")
 
 
+def pagos_de_linea(odoo, iderp):
+    """Pagos vivos de la linea en cualquier corte: 'WMT <corte> / <linea> / ...'."""
+    pagos = odoo.execute_kw('account.payment', 'search_read',
+                            [[('memo', '=like', f'WMT % / {iderp} / %'), ('state', 'not in', list(PAGO_CANCELADO))]],
+                            {'fields': ['id', 'name', 'memo', 'amount', 'state', 'date', 'move_id']})
+    return [p for p in pagos if (p['memo'] or '')[14:].startswith(f' / {iderp} / ')]
+
+
 def pagos_con_memo(odoo, prefijo):
-    """Pagos vivos del corte y la linea. El 'like' solo acerca; decide startswith."""
+    """Pagos vivos cuyo memo empieza asi. El 'like' solo acerca; decide startswith."""
     pagos = odoo.execute_kw('account.payment', 'search_read',
                             [[('memo', '=like', f'{prefijo}%'), ('state', 'not in', list(PAGO_CANCELADO))]],
                             {'fields': ['id', 'name', 'memo', 'amount', 'state', 'date', 'move_id']})
@@ -484,15 +561,18 @@ def asiento_esperado(ctx, p):
 def aplicar(odoo, ctx, p, fecha, memo):
     """Un pago sobre una factura, comprobado contra Odoo. Devuelve su resumen."""
     factura = p['factura']
+    exigir_periodo_abierto(odoo, ctx, fecha)
     saldo = saldo_de(odoo, factura['id'])
     if abs(saldo - a_float(factura['amount_residual'])) > CENTAVO:
         raise NoAplicar(ST_ERROR, f"El saldo de {factura['name']} cambio de {factura['amount_residual']} "
                                   f"a {saldo} durante la corrida.")
     if p['descuento']:
         pago_id = crear_pago_con_descuento(odoo, ctx, factura, p, fecha, memo)
+        ctx['escrito'] = True
         terminar_pago(odoo, ctx, pago_id, factura, asiento_esperado(ctx, p))
     else:
         pagar_con_asistente(odoo, ctx, factura, p['pago'], p['centavos'], fecha, memo)
+        ctx['escrito'] = True
     esperado = round(saldo - (p['pago'] - p['descuento'] - p['centavos']), 2)
     return comprobar(odoo, ctx, factura, memo, esperado, p)
 
@@ -542,11 +622,12 @@ def procesar(odoo, db, ctx, fila):
     prefijo = f'WMT {fecha} / {iderp} / '
     importe = a_float(fila['amount'])
 
-    # Siempre lo primero: que hay ya en Odoo de este corte y esta linea.
-    previos = pagos_con_memo(odoo, prefijo)
-
-    if fecha <= ctx['bloqueo'] and not previos:
-        raise NoAplicar(ST_PERIODO, f"El corte {fecha} cae en un periodo bloqueado (hasta {ctx['bloqueo']}).")
+    # Siempre lo primero: que hay ya en Odoo de esta linea.
+    de_la_linea = pagos_de_linea(odoo, iderp)
+    previos = [p for p in de_la_linea if p['memo'].startswith(prefijo)]
+    ctx['escrito'] = bool(previos)
+    if not previos:
+        exigir_periodo_abierto(odoo, ctx, fecha)
 
     facturacion = leer_facturacion(db, fila['mkp_order_id'])
     try:
@@ -556,6 +637,12 @@ def procesar(odoo, db, ctx, fila):
         if previos:
             raise CobroRevisar(f"Ya existe {', '.join(p['name'] for p in previos)} y su factura cambio: {e}")
         raise
+    precio, _ = precio_de_linea(filas, iderp)
+    otros = [p for p in de_la_linea if p not in previos]
+    if otros and sum(a_float(p['amount']) for p in otros) + importe > precio + TOLERANCIA_CENTAVOS + CENTAVO:
+        raise NoAplicar(ST_NO_CUADRA, f"La linea vale {precio:.2f} y ya tiene "
+                                      f"{', '.join(p['name'] + ' (' + p['memo'][4:14] + ')' for p in otros)}: "
+                                      f"este cobro de {importe:.2f} la pagaria dos veces.")
     por_nombre = {d['name']: d for d in destinos}
 
     notas = []
@@ -583,7 +670,8 @@ def procesar(odoo, db, ctx, fila):
             raise NoAplicar(ST_NO_CUADRA, f"Falta aplicar {resto:.2f} y no queda factura con saldo.")
         return ST_ALREADY_PAID, f"Sin saldo antes de cobrar: {', '.join(por_nombre)}."
 
-    pagos = repartir(resto, con_saldo, not previos and libero_todo(importe, filas, iderp))
+    validar_importes(importe, so_name, filas, facturacion, destinos, iderp)
+    pagos = repartir(resto, con_saldo)
     for p in pagos:
         if DRY_RUN:
             notas.append(f"{p['factura']['name']} {p['pago']:.2f} descuento {p['descuento']:.2f} "
@@ -605,6 +693,7 @@ def retomar(odoo, ctx, previo, factura):
     pago = a_float(previo['amount'])
     p = {'factura': factura, 'pago': pago, 'descuento': factura['descuento'],
          'centavos': round(pago - factura['descuento'] - saldo, 2)}
+    exigir_periodo_abierto(odoo, ctx, previo['memo'][4:14])
     terminar_pago(odoo, ctx, previo['id'], factura, asiento_esperado(ctx, p))
     return comprobar(odoo, ctx, factura, previo['memo'], 0.0, p)
 
@@ -622,6 +711,7 @@ def run():
     filas = leer_cola(db)
     if not filas:
         log.info('No hay cobros por aplicar.')
+        reportar([], leer_pendientes(db))
         db.close()
         return
     odoo = OdooModelProxy()
@@ -630,6 +720,7 @@ def run():
     for fila in filas:
         if not DRY_RUN and not tomar(db, fila):
             continue
+        ctx['escrito'] = False
         try:
             estado, nota = procesar(odoo, db, ctx, fila)
         except NoAplicar as e:
@@ -643,25 +734,73 @@ def run():
         except Exception as e:
             # Pudo fallar una lectura despues de escribir: se trata como incierto.
             estado, nota = ST_INCIERTO, f"Error no controlado: {e}"
+        if ctx['escrito'] and estado not in (ST_PAID, ST_COBRO_REVISAR, ST_INCIERTO):
+            estado, nota = ST_INCIERTO, f"Hay un pago en Odoo y no se pudo terminar. {estado}: {nota}"
         if not DRY_RUN:
             cerrar(db, fila, estado, nota)
         resultados.append((fila, estado, nota))
         log.info(f"{fila['payment_id']} {a_float(fila['amount']):,.2f} -> {estado}: {nota}")
+    pendientes = leer_pendientes(db)
     db.close()
-    reportar(resultados)
+    reportar(resultados, pendientes)
 
 
-def reportar(resultados):
+def leer_pendientes(db):
+    """Todo lo que no esta aplicado, tambien lo que esta corrida no toco."""
+    cursor = db.cursor(dictionary=True)
+    cursor.execute(f"""
+        SELECT status, payment_id, mkp_order_id, amount, date_released, processed_at, error_log
+        FROM {TBL_PAYMENTS}
+        WHERE marketplace = %s AND date_released >= %s AND status NOT IN (%s, %s, %s)
+        ORDER BY status, date_released, payment_id
+    """, (MARKETPLACE, primer_corte(), ST_PAID, ST_ALREADY_PAID, ST_RETIRADO))
+    filas = cursor.fetchall()
+    cursor.close()
+    return filas
+
+
+def resumir(pendientes, hoy):
+    """[(estado, cobros, importe, dias del mas antiguo)], por importe."""
+    grupos = {}
+    for p in pendientes:
+        g = grupos.setdefault(p['status'], [0, 0.0, 0])
+        g[0] += 1
+        g[1] = round(g[1] + a_float(p['amount']), 2)
+        g[2] = max(g[2], (hoy - date.fromisoformat(str(p['date_released'])[:10])).days)
+    return sorted(((e, *g) for e, g in grupos.items()), key=lambda x: -x[2])
+
+
+def reportar(resultados, pendientes):
     log.info('')
-    log.info(f"{'[EN SECO] ' if DRY_RUN else ''}RESUMEN")
+    log.info(f"{'[EN SECO] ' if DRY_RUN else ''}ESTA CORRIDA")
     for estado, n in Counter(e for _, e, _ in resultados).most_common():
         monto = sum(a_float(f['amount']) for f, e, _ in resultados if e == estado)
         log.info(f"  {estado:<16}{n:>6}{monto:>16,.2f}")
-    avisar = [f"{f['payment_id']} {e}: {n}" for f, e, n in resultados
-              if e in (ST_CXC, ST_PERIODO, ST_COBRO_REVISAR, ST_INCIERTO)]
-    if avisar and not DRY_RUN:
-        notify_slack(f":warning: *Cobros de Walmart por revisar: {len(avisar)}* (`{KESTRA_EXECUTION_ID}`)\n"
-                     + '\n'.join(avisar[:15]))
+
+    resumen = [f"{estado}: {n} por ${monto:,.2f}, el mas antiguo de hace {dias} dias"
+               for estado, n, monto, dias in resumir(pendientes, ahora_cdmx().date())]
+    log.info('SIN APLICAR EN LA TABLA')
+    for r in resumen:
+        log.info(f"  {r}")
+    if pendientes:
+        ruta = os.path.join(REPORTE_DIR, f"cobros_walmart_pendientes_{ahora_cdmx():%Y%m%d_%H%M%S}.csv")
+        with open(ruta, 'w', newline='', encoding='utf-8-sig') as archivo:
+            hoja = csv.DictWriter(archivo, fieldnames=list(pendientes[0]))
+            hoja.writeheader()
+            hoja.writerows(pendientes)
+        log.info(f"Detalle: {ruta}")
+    if DRY_RUN or not (resumen or resultados):
+        return
+    urgentes = [f"{f['payment_id']} {e}: {n}" for f, e, n in resultados
+                if e in (ST_CXC, ST_PERIODO, ST_COBRO_REVISAR, ST_INCIERTO)]
+    aplicados = [f for f, e, _ in resultados if e == ST_PAID]
+    texto = [f"*Cobros de Walmart* (`{KESTRA_EXECUTION_ID}`): {len(aplicados)} aplicados por "
+             f"${sum(a_float(f['amount']) for f in aplicados):,.2f}."]
+    if resumen:
+        texto += ['Sin aplicar (detalle en el CSV de la ejecucion):'] + [f"- {r}" for r in resumen]
+    if urgentes:
+        texto += [f":warning: Por revisar en esta corrida: {len(urgentes)}"] + urgentes[:15]
+    notify_slack('\n'.join(texto))
 
 
 if __name__ == '__main__':

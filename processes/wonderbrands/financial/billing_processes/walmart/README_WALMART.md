@@ -605,12 +605,24 @@ Solo se compara contra los CFDI de la **misma SO** (un pedido puede repartirse e
 **Asiento:** Dr 102.03.008 / Cr 105.01.007, diario **WMT**, fecha del corte de Walmart, factura por factura.
 - **Descuento de Walmart (F-91):** la diferencia, en el mismo asiento, a 401.01.001 y su IVA a 208.01.001.
 - **Centavos:** hasta $0.15 por factura, a 704.23.001.
-- **Otra diferencia:** no se aplica nada (`NO_CUADRA`).
+- **Otra diferencia:** no se aplica nada (`NO_CUADRA`). Un pago parcial solo vale si faltan piezas u otras líneas por liberar.
 - **IVA:** Odoo lo pasa de la 209 a la 208. Las 5,456 facturas de noviembre a público general no llevan ese traslado (F-119). 09 comprueba los dos casos.
 
 **A qué factura:** a los CFDI de Walmart de la línea y, si no cubren todas las piezas, a la factura a público general de la SO.
 
-**Contra el doble cobro:** memo `WMT <corte> / <línea> / <factura>`, que 09 busca en Odoo antes de cada escritura. Un cobro sin respuesta queda en `COBRO_INCIERTO` y se retoma a las 2 h. **No cambiar el memo de un pago WMT a mano.**
+**Contra el doble cobro:** memo `WMT <corte> / <línea> / <factura>`, que 09 busca en Odoo antes de cada escritura. Los pagos de una línea, en todos los cortes, no pueden sumar más que su precio. Un cobro sin respuesta, o que falla con un pago ya escrito, queda en `COBRO_INCIERTO` y se retoma a las 2 h. **No cambiar el memo de un pago WMT a mano.**
+
+**Si Data recarga el reporte:** 08 compara cada corrida contra lo guardado. Lo no aplicado que desaparece se retira. Si desaparece o cambia de importe algo ya aplicado, avisa por Slack y detiene lo nuevo de esa línea.
+
+**Corte sospechoso:** 08 no toca ninguna de sus filas y avisa si pasa algo de esto:
+- cambió hace menos de 2 h;
+- faltan más de 5 renglones seguidos;
+- las ventas y las comisiones difieren en más de 5;
+- trae piezas repetidas.
+
+Los renglones sueltos que faltan (de 4 a 20 por corte) son normales. Una carga cortada al final no se nota con esto: solo la detecta el neto contra el depósito (input `deposito`).
+
+**Avisos:** cada corrida que escribe manda a Slack lo aplicado y lo que falta, por estado, con importe y antigüedad. El detalle queda en Outputs (`cobros_walmart_pendientes_*.csv`).
 
 | Estado (`mkp_payments_*`, `marketplace='WALMART'`) | Qué hacer |
 |---|---|
@@ -618,7 +630,9 @@ Solo se compara contra los CFDI de la **misma SO** (un pedido puede repartirse e
 | `ODOO_PAID` | Aplicado y comprobado |
 | `ALREADY_PAID` | La factura ya no tenía saldo. Revisar quién la cobró |
 | `CON_REVERSO` | Walmart pagó y reversó. Retenido hasta que exista el reverso en el flujo de NC |
-| `EXCEDE_ORDEN` | Walmart liberó más de lo que vale la línea |
+| `EXCEDE_ORDEN` | Walmart liberó más de lo que vale la línea, o la misma pieza en dos cortes |
+| `CORTE_CAMBIO` | Un cobro ya aplicado de la línea desapareció del reporte. Revisar si es la misma venta con otra fecha |
+| `RETIRADO` | El renglón salió del reporte antes de aplicarse. Si vuelve, se reabre |
 | `SIN_ORDEN` | Falta en `wm_order_line` (Data) |
 | `CXC_INCORRECTA` | La factura no está en 105.01.007: Contabilidad la corrige |
 | `PERIODO_CERRADO` | El corte cae en un periodo bloqueado. Odoo no lo rechazaría: lo pondría con fecha de hoy |
@@ -629,10 +643,14 @@ Si Finanzas cancela un pago WMT, regresar la fila a `PENDING` para que se vuelva
 
 **Para encenderlo:**
 1. Finanzas confirma el **primer corte** y que su depósito no esté registrado contra 105.01.007. Desde ese corte, el depósito **y las comisiones y retenciones** van contra 102.03.008.
-2. Corrida en seco en Kestra con `primer_corte` y `solo_corte` en esa fecha. El neto por corte del log tiene que ser igual al depósito.
+2. Corrida en seco en Kestra con `primer_corte` y `solo_corte` en esa fecha, `deposito` con el importe del banco y **`max_cobros=600`** (el corte del 16-dic trae 481; con 200 quedaría a medias). Si el neto y el depósito difieren más de $1, se detiene.
 3. Piloto: los mismos inputs, `dry_run=false` y `max_cobros=20`. Finanzas revisa los asientos.
-4. El resto del corte, subiendo `max_cobros`.
-5. Por PR: `disabled: false`, `primer_corte` con la fecha y `dry_run: false` en el trigger.
+4. El resto del corte, con `max_cobros=600`.
+5. Por PR: `disabled: false`, `primer_corte` con la fecha y `dry_run: false` en el trigger. Los cortes de fin de año traen hasta 2,000 cobros: ajustar `max_cobros`.
+
+El código no acepta un primer corte anterior al 16-dic-2026 en producción (`CORTE_MINIMO`).
+
+**Orden con las NC:** `wm_credit_notes_flow` también arranca al terminar `wm_billing_flow`. Con los dos encendidos, las NC tienen que depender de `wm_payments_flow` (`dependsOn`), no correr a la vez: necesitan saber qué facturas ya se cobraron y los dos escriben en WMT.
 
 ## Pendientes vigentes (24-dic-2026)
 
