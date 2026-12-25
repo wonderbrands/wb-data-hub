@@ -15,7 +15,7 @@ Los mismos cinco scripts sirven para las dos fuentes; Kestra pone `MKP=TIKTOK` o
 | `04_conciliacion_mkp_nc.py` | Concilia la NC con su factura o con el reverso del cobro | Odoo y MySQL |
 | `05_retornos_mkp.py` | Reclasifica el producto que regresó y cierra la 107.06.001 | Odoo |
 | `migrations/001_…sql` (solo en `test/`) | Agrega `MKP_REFUND` a `mkp_refunds_*.source_event` | Aplicada en staging. **Falta en producción** |
-| `test_mkp_nc.py` (solo en `test/`) | 62 pruebas sin red | — |
+| `test_mkp_nc.py` (solo en `test/`) | 70 pruebas sin red | — |
 
 Los estados y las causas de espera están en los encabezados de `_mkp_nc_common.py`, `02`, `03` y `04`.
 
@@ -37,6 +37,7 @@ Los estados y las causas de espera están en los encabezados de `_mkp_nc_common.
 ## Si la red se corta mientras se escribe
 
 - **Corte al crear o publicar la NC:** la fila queda en `NC_POR_COMPLETAR` y Slack avisa de que puede haber una NC publicada sin timbrar, con su límite de 72 h. La siguiente corrida empieza por ahí: termina y timbra la NC publicada, o borra el borrador y la rehace. Una corrida que muere queda igual, pasadas 6 h.
+- **Falla que se repite:** tres NC seguidas a medias, o tres que no se pudieron retomar, detienen la corrida. El tope `max_nc` cuenta toda NC que se empezó a escribir. Un borrador que ya tiene UUID no se borra: queda en `ERROR` (`BORRADOR_CON_CFDI`) y avisa.
 - **Corte al registrar el reverso del cobro:** antes de crear un pago se busca uno con el nombre de la NC. Si existe y no la salda, no se crea otro (`REVERSO_SIN_CONFIRMAR`) y se avisa.
 - **Corte al conciliar un retorno:** el `AUTORET` que quedó abierto se vuelve a conciliar.
 
@@ -69,7 +70,7 @@ Los estados y las causas de espera están en los encabezados de `_mkp_nc_common.
 
 ## Pruebas del 24-dic-2026
 
-**Odoo de pruebas (copia del 7-dic), sin timbrar.** 23 NC: 15 de TikTok y 8 de Coppel, con sus asientos revisados.
+**Odoo de pruebas (copia del 7-dic), sin timbrar.** 29 NC: 21 de TikTok y 8 de Coppel. Se revisaron los asientos de cada tipo.
 
 | Prueba | Resultado |
 |---|---|
@@ -80,6 +81,7 @@ Los estados y las causas de espera están en los encabezados de `_mkp_nc_common.
 | Corrida cortada antes de guardar en MySQL | La siguiente adopta la NC |
 | Corte de red provocado después de publicar | Quedó `NC_POR_COMPLETAR`; la siguiente corrida la ligó y la terminó |
 | Corte de red provocado con el borrador creado | La siguiente corrida borró el borrador |
+| Falla permanente al completar, con tope 2 y sin tope | Con tope quedaron 2 a medias; sin tope se detuvo a las 3. La corrida normal terminó las 5 |
 | Dos piezas del mismo producto | Cada una a su línea de la SO |
 | Pago de reverso que existe y no salda la NC | Dos corridas, ningún pago nuevo |
 | `AUTORET` publicado sin conciliar | La siguiente corrida lo concilió |
@@ -142,6 +144,7 @@ Con la NC, la factura queda `reversed` y la SO vuelve a `to invoice`. `01_mkp_bi
 1. Aplicar `migrations/001_mkp_refunds_source_event.sql` en `mkp_refunds_prod`.
 2. Corrida en seco en Kestra (`dry_run` = sí). Mandar los CSV a Finanzas.
 3. Piloto: `dry_run` = no, `order_ids` con las órdenes de arriba y `max_nc` = 5. Es el primer timbrado real: verificar en el SAT la relación 01.
+   **Si alguna queda en `NC_POR_COMPLETAR`, relanzar el flujo a mano antes de 72 h, con `dry_run` = no.** El trigger está apagado y nadie más la termina: puede estar publicada sin timbrar. Se ve en el aviso de Slack, en el CSV `lote_nc_*` o en `mkp_refunds_prod`.
 4. Poner `DESDE_TIKTOK` y `DESDE_COPPEL` en el flujo, con las mismas fechas que `mkp_payments_flow`, y cambiar el trigger para que arranque después de él.
 5. Con el OK de Finanzas, por PR: `disabled: false` y `dry_run` por defecto en `false`.
 6. Abrir octubre y noviembre, y después abril a septiembre (`MKP_NC_EMITIR_DESDE`).
@@ -163,7 +166,7 @@ Con la NC, la factura queda `reversed` y la SO vuelve a `to invoice`. `01_mkp_bi
 - **Reembolso parcial en la misma liquidación que la venta:** TikTok paga solo la diferencia. La NC se concilia con la factura y el flujo de cobros salda el resto, con el cupón neto de lo que recuperó TikTok. Por eso aquí no se revierte cupón. En los 15 casos desde abril, lo pagado es `(pagado − devuelto) + (cupón − cupón devuelto)`, al centavo.
 - **Venta con cupón pagada antes del arranque de los cobros:** su cupón entró en el depósito global. La NC espera (`CUPON_EN_DEPOSITO_GLOBAL`), pregunta 8.
 - **Reembolso de solo envío:** se retiene (`SOLO_ENVIO`). No hay ninguno.
-- **Una orden con dos devoluciones se revierte cuando el marketplace descontó las dos.**
+- **Una orden con dos devoluciones se revierte cuando el marketplace descontó las dos.** Si una entró en la liquidación de la venta, esa va contra la factura y la otra espera el cobro. Hoy no hay ninguna orden así.
 - **Coppel depende del reporte de pagos que carga Finanzas.** El último cargado es el del 24-nov: sin los de diciembre, las NC de diciembre esperan (`VENTA_POR_PAGAR`).
 - **El 11 de Amazon no filtra por equipo** al conciliar la 107.06.001: podría cerrar una NC de aquí con su retorno. El asiento es el mismo y no se duplica.
 

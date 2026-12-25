@@ -133,11 +133,13 @@ def pagos_tiktok(db, ordenes):
       VENTA       el statement solo trae la venta
       DEVOLUCION  importe negativo
       NETO        venta y reembolso en el mismo statement: TikTok pago solo la
-                  diferencia (0 si el reembolso fue del 100 %)"""
+                  diferencia (0 si el reembolso fue del 100 %). reembolsado = lo
+                  devuelto dentro de esa liquidacion, con su cupon"""
     pagos = {}
     for p in leer_en_lotes(db, """
             SELECT t.order_id, t.statement_id, SUM(t.revenue_amount + t.customer_paid_shipping_fee) AS monto,
                    SUM(t.subtotal_before_discount) AS bruto, SUM(t.refund_subtotal) AS reembolso,
+                   SUM(t.refund_subtotal + t.seller_discount_refund + t.refunded_customer_shipping_fee) AS devuelto,
                    MAX(s.payment_status) AS estado, MAX(s.payment_time) AS pagado, MAX(s.statement_time) AS corte
             FROM somos_reyes.tiktok_order_transactions t
             LEFT JOIN somos_reyes.tiktok_statements s ON s.id = t.statement_id
@@ -149,6 +151,7 @@ def pagos_tiktok(db, ordenes):
         if tipo:
             pagos.setdefault(p['order_id'], []).append({
                 'payment_id': f"{p['statement_id']}:{p['order_id']}", 'tipo': tipo, 'monto': monto,
+                'reembolsado': round(-a_float(p['devuelto']), 2) if tipo == 'NETO' else 0.0,
                 'fecha': a_cdmx(p['pagado']) if p['estado'] == 'PAID' and p['pagado'] else None})
     return pagos, None
 

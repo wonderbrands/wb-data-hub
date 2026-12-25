@@ -41,6 +41,9 @@ ESPERA (la NC queda abierta, en nc_sin_conciliar_<mkp>_<fecha>.csv)
 ORDEN CON VARIAS DEVOLUCIONES
   El marketplace puede descontarlas juntas. Se comparan en conjunto: lo descontado
   contra la suma de todas; cada NC revierte solo su parte.
+  Si un reembolso entro en la liquidacion de la venta y otro fue posterior, la NC del
+  primero va contra la factura, el cobro salda el resto y la NC del segundo revierte
+  ese cobro.
 
 VENTAS PAGADAS ANTES DEL ARRANQUE DE LOS COBROS (MKP_COBROS_DESDE)
   Ese deposito se registro en global contra la CxC. Si el reembolso tambien es
@@ -91,13 +94,16 @@ def dia(valor):
     return str(valor)[:10] if valor else ''
 
 
-def decidir(evento, fecha, raw, debe, saldo_nc, cobros_desde):
-    """('APLICAR', motivo) | ('REVERSAR', pago de la devolucion) | ('ESPERAR', causa)."""
+def decidir(evento, fecha, raw, debe, saldo_nc, cobros_desde, abonado=0.0):
+    """('APLICAR', motivo) | ('REVERSAR', pago de la devolucion) | ('ESPERAR', causa).
+    abonado = lo que ya se le aplico a la factura."""
     liq = raw.get('liquidacion') or {}
     pagos = liq.get('pagos') or []
     ventas = [p for p in pagos if p['tipo'] == 'VENTA']
     netos = [p for p in pagos if p['tipo'] == 'NETO']
     cupon = a_float(raw.get('cupon'))
+    en_neto = round(sum(a_float(p.get('reembolsado')) for p in netos), 2)
+    varias = (liq.get('devoluciones_orden') or 1) > 1
     # El descuento que corresponde a esta NC: el mas parecido a cliente + cupon.
     reembolsos = sorted((p for p in pagos if p['tipo'] == 'DEVOLUCION' and p['fecha']),
                         key=lambda p: abs(abs(p['monto']) - saldo_nc - cupon))
@@ -111,8 +117,8 @@ def decidir(evento, fecha, raw, debe, saldo_nc, cobros_desde):
         if not reembolsos:
             return 'ESPERAR', 'REEMBOLSO_SIN_LIQUIDAR: la venta esta cobrada y aun no descuentan el reembolso'
         p = reembolsos[0]
-        if (liq.get('devoluciones_orden') or 1) > 1:
-            descontado = round(sum(abs(x['monto']) for x in reembolsos), 2)
+        if varias:
+            descontado = round(sum(abs(x['monto']) for x in reembolsos) + en_neto, 2)
             if abs(descontado - liq['devuelto_orden']) > TOLERANCIA:
                 return 'ESPERAR', (f"DIFERENCIA_REEMBOLSO: descontaron {descontado:,.2f} y las "
                                    f"{liq['devoluciones_orden']} devoluciones de la orden suman "
@@ -126,7 +132,14 @@ def decidir(evento, fecha, raw, debe, saldo_nc, cobros_desde):
     if debe <= 0.005:
         return reversar()
     if netos and not ventas:
-        return aplicar('venta y reembolso en la misma liquidacion')
+        # Con varias devoluciones, solo las que entraron en la liquidacion de la venta
+        # van contra la factura. Dos iguales se distinguen por lo ya abonado.
+        todas = abs(en_neto - a_float(liq.get('devuelto_orden'))) <= TOLERANCIA
+        esta = abs(en_neto - saldo_nc - cupon) <= TOLERANCIA and abonado < saldo_nc - 0.005
+        if not varias or todas or esta:
+            return aplicar('venta y reembolso en la misma liquidacion')
+        return 'ESPERAR', ('COBRO_SIN_REGISTRAR: este reembolso es posterior a la liquidacion de la venta; primero se '
+                           'registra el cobro')
     if ventas:
         if any(not p['fecha'] for p in ventas):
             return 'ESPERAR', 'COBRO_SIN_REGISTRAR: la liquidacion de la venta aun no se deposita'
@@ -162,7 +175,7 @@ def pagada_antes(raw, cobros_desde):
 
 def lineas_cxc(odoo, move_id):
     return sr(odoo, 'account.move.line', [('move_id', '=', move_id), ('account_type', '=', 'asset_receivable')],
-              ['id', 'account_id', 'amount_residual', 'reconciled', 'matched_debit_ids'])
+              ['id', 'account_id', 'balance', 'amount_residual', 'reconciled', 'matched_debit_ids'])
 
 
 def saldo(lineas):
@@ -291,7 +304,8 @@ def procesar(odoo, r, fila, cat, hoy, en_revision):
     if r['orden'] in en_revision:
         return None, f"COBRO_EN_REVISION: el flujo de cobros tiene la orden en {en_revision[r['orden']]}", None
 
-    accion, detalle = decidir(r['source_event'], r['fecha'], r['raw'], debe, saldo_nc, COBROS_DESDE)
+    accion, detalle = decidir(r['source_event'], r['fecha'], r['raw'], debe, saldo_nc, COBROS_DESDE,
+                              abonado=round(sum(a_float(l['balance']) for l in de_factura) - debe, 2))
     if accion == 'ESPERAR':
         return None, detalle, None
 

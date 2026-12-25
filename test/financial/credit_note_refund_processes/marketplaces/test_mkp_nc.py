@@ -308,7 +308,8 @@ class Blindajes(unittest.TestCase):
         self.assertEqual(odoo.escrituras.count(('account.move', 'create')), 1)
 
     def test_borrador_con_otro_total_se_borra_y_no_se_publica(self):
-        odoo = OdooFalso({('account.move', 'create'): 9, ('account.move', 'read'): [{'amount_total': 50.0}],
+        odoo = OdooFalso({('account.move', 'create'): 9, ('account.move', 'read'): [{'amount_total': 50.0, 'state': 'draft',
+                                                                                  'l10n_mx_edi_cfdi_uuid': False}],
                           ('account.move.line', 'search'): [1]})
         with self.assertRaises(loader.NoEmitir):
             loader.crear_y_publicar(odoo, devolucion('B', []), {}, 100.0, [], CAT)
@@ -366,7 +367,7 @@ class Retomar(unittest.TestCase):
     def retomar(self, ncs):
         fila = {'id': 7, 'orden': '58', 'devolucion': '40', 'tipo': 'B', 'refund_amount': 10, 'odoo_invoice_id': 77,
                 'raw_json': '{}'}
-        odoo = OdooFalso({('account.move', 'read'): [self.NC]})
+        odoo = OdooFalso({('account.move', 'read'): lambda a: ncs or [self.NC]})
         with mock.patch.object(loader, 'leer', lambda *a: [fila]), mock.patch.object(loader, 'actualizar') as act, \
              mock.patch.object(loader, 'buscar_nc', lambda *a: ncs):
             loader.retomar_incompletas(odoo, None)
@@ -378,6 +379,12 @@ class Retomar(unittest.TestCase):
 
     def test_borrador_se_borra_y_se_rehace(self):
         self.assertEqual(self.retomar([dict(self.NC, state='draft')]), ('CLASSIFIED', [('account.move', 'unlink')]))
+
+    # Segunda revision, punto 6
+    def test_borrador_con_uuid_no_se_borra(self):
+        with mock.patch.multiple(loader, ENTORNO='prod', notify_slack=mock.DEFAULT) as m:
+            self.assertEqual(self.retomar([dict(self.NC, state='draft', l10n_mx_edi_cfdi_uuid='U')]), ('ERROR', []))
+        self.assertIn('BORRADOR_CON_CFDI', m['notify_slack'].call_args[0][0])
 
     def test_no_existe_o_duplicada(self):
         self.assertEqual(self.retomar([]), ('CLASSIFIED', []))
@@ -391,17 +398,23 @@ class Retomar(unittest.TestCase):
             self.assertEqual(self.retomar([self.NC])[0], 'NC_POR_COMPLETAR')
         self.assertIn('revisar en Odoo hoy', m['notify_slack'].call_args[0][0])
 
-    def correr(self, falla, escribiendo):
-        """Estado final de una devolucion cuyo procesar() truena."""
-        r = dict(devolucion('B', [('A', 1, 100.0)]), so='SO1', alcance='TOTAL', fecha=datetime(2026, 12, 1))
+    def correr(self, falla, escribiendo, n=1, tope=None):
+        """Estado final de n devoluciones cuyo procesar() truena. falla = una para
+        todas o una por devolucion (None = sale bien)."""
+        self.procesadas, fallas = [], falla if isinstance(falla, list) else [falla] * n
+        rs = [dict(devolucion('B', [('A', 1, 100.0)]), id=i, so='SO1', alcance='TOTAL', fecha=datetime(2026, 12, 1))
+              for i in range(len(fallas))]
 
         def procesar(odoo, db, r, cat, fila):
             r['escribiendo'] = escribiendo
-            raise falla
-        with mock.patch.multiple(loader, DRY_RUN=False, ENTORNO='prod', DO_STAMPING=False, procesar=procesar,
+            self.procesadas.append(r['id'])
+            if fallas[r['id']]:
+                raise fallas[r['id']]
+            return 'ODOO_NC_POSTED', {}, {'id': 9, 'l10n_mx_edi_cfdi_uuid': 'U'}
+        with mock.patch.multiple(loader, DRY_RUN=False, ENTORNO='prod', DO_STAMPING=False, procesar=procesar, MAX_NC=tope,
                                  validar_entorno=mock.DEFAULT, get_db_connection=mock.DEFAULT, OdooModelProxy=mock.DEFAULT,
-                                 reset_stuck_processing=mock.DEFAULT, retomar_incompletas=mock.DEFAULT,
-                                 fetch_clasificadas=lambda db: [r], cargar_catalogos=lambda o: {},
+                                 reset_stuck_processing=mock.DEFAULT, retomar_incompletas=lambda *a: 0,
+                                 fetch_clasificadas=lambda db: rs, cargar_catalogos=lambda o: {},
                                  cargar_textos_nc=lambda o: {}, ubicar_sos=mock.DEFAULT, claim=lambda *a: True, avisar_retenidas=mock.DEFAULT,
                                  escribir_csv=mock.DEFAULT, actualizar=mock.DEFAULT, notify_slack=mock.DEFAULT) as m:
             loader.run()
@@ -413,6 +426,31 @@ class Retomar(unittest.TestCase):
             self.assertEqual(status, 'NC_POR_COMPLETAR')
             self.assertIn('PUBLICADAS SIN TIMBRAR', aviso)
             self.assertIn('72 h', aviso)
+
+    # Segunda revision, punto 1
+    def test_una_falla_permanente_no_se_salta_el_tope(self):
+        corte = loader.OdooWriteUncertain('502')
+        self.correr(corte, True, n=10, tope=2)
+        self.assertEqual(self.procesadas, [0, 1])
+
+    def test_tres_a_medias_seguidas_detienen_la_corrida(self):
+        corte = loader.OdooWriteUncertain('502')
+        _, aviso = self.correr(corte, True, n=10)
+        self.assertEqual(self.procesadas, [0, 1, 2])
+        self.assertIn('CORRIDA DETENIDA', aviso)
+        # Salteadas no detienen; las que no llegaron a escribir no gastan el tope.
+        self.correr([corte, corte, None, corte, corte], True)
+        self.assertEqual(len(self.procesadas), 5)
+        self.correr(OSError('red'), False, n=4, tope=2)
+        self.assertEqual(len(self.procesadas), 4)
+
+    def test_si_no_se_pueden_retomar_tres_no_se_crea_ninguna(self):
+        with mock.patch.multiple(loader, DRY_RUN=False, DO_STAMPING=False, validar_entorno=mock.DEFAULT,
+                                 get_db_connection=mock.DEFAULT, OdooModelProxy=mock.DEFAULT,
+                                 reset_stuck_processing=mock.DEFAULT, retomar_incompletas=lambda *a: 3,
+                                 fetch_clasificadas=mock.DEFAULT) as m, self.assertRaises(Exception):
+            loader.run()
+        self.assertFalse(m['fetch_clasificadas'].called)
 
     def test_corte_al_leer_se_reintenta(self):
         self.assertEqual(self.correr(OSError('red'), False)[0], 'CLASSIFIED')
@@ -439,6 +477,28 @@ class Candados(unittest.TestCase):
             loader.procesar(OdooFalso({('sale.order', 'read'): sos}), None, r, dict(CAT, textos_nc={}), {})
         self.assertIn('SO_DUPLICADA: la orden tambien esta facturada en SO2', e.exception.causa)
 
+    # Segunda revision, punto 5
+    def test_factura_revertida_en_otra_so_no_cuenta(self):
+        base = {'state': 'sale', 'team_id': [33, 'T'], 'invoice_ids': [], 'effective_date': '2026-12-01'}
+        sos = [dict(base, id=1, name='SO1'), dict(base, id=2, name='SO2', state='cancel')]
+        nc = {'id': 50, 'name': 'RINV/1', 'ref': 'a mano', 'amount_total': 100.0, 'reversed_entry_id': [2, 'INV/2']}
+        docs = {'SO1': ([], []), 'SO2': ([factura(100.0, id=2)], [nc])}
+        r = dict(devolucion('B', [('A', 1, 100.0)]), so='SO1', fecha=datetime(2026, 12, 1))
+        with mock.patch.object(loader, 'documentos_de_so', lambda o, so: docs[so['name']]), \
+             self.assertRaises(loader.NoEmitir) as e:
+            loader.procesar(OdooFalso({('sale.order', 'read'): sos}), None, r, dict(CAT, textos_nc={}), {})
+        self.assertIn('SIN_FACTURA', e.exception.causa)      # paso el candado; SO1 aun no se factura
+
+    # Segunda revision, punto 4
+    def test_costo_de_una_pieza_no_concilia_toda_la_factura(self):
+        lineas = [{'id': i, 'move_id': [m, 'x'], 'account_id': [205, 'x'], 'product_id': [p, 'x']}
+                  for i, m, p in ((1, 9, 5), (2, 1, 5), (3, 1, 6))]
+        pedidas = []
+        with mock.patch.object(loader, 'ejecutar_sin_retorno', lambda o, m, f, ids: pedidas.append(ids)):
+            loader.conciliar_costo_a(OdooFalso({('account.move.line', 'search_read'): lineas,
+                                                ('account.move.line', 'search_count'): 0}), 9, 1)
+        self.assertEqual(pedidas, [[1, 2]])
+
     def test_nc_previa_sin_producto_cuenta_en_el_importe(self):
         so = {'id': 1, 'name': 'SO1', 'state': 'sale', 'team_id': [33, 'T'], 'invoice_ids': [], 'effective_date': '2026-12-01'}
         previa = {'id': 50, 'name': 'RDEV/1', 'ref': 'AUTONC:58:39', 'amount_total': 90.0, 'reversed_entry_id': [1, 'INV/1']}
@@ -463,6 +523,18 @@ class Candados(unittest.TestCase):
         self.assertEqual(loader.nc_que_la_nombra(textos, set(), '315952893-A', 'SO1'), ['RINV/1'])
         self.assertEqual(loader.nc_que_la_nombra(textos, set(), '777-A', 'SO99'), ['RINV/2'])
         self.assertEqual(loader.nc_que_la_nombra(textos, {1}, '315952893-A', 'SO1'), [])
+
+    # Segunda revision, punto 3
+    def test_la_nc_de_otra_suborden_no_la_retiene(self):
+        def retiene(texto, orden='314429316-A', so='SO1'):
+            return bool(loader.nc_que_la_nombra({1: ('RINV/1', texto)}, set(), orden, so))
+        self.assertFalse(retiene('devolucion 314429316-B'))
+        self.assertTrue(retiene('devolucion 314429316-A'))
+        self.assertTrue(retiene('devolucion 314429316, cliente'))
+        self.assertTrue(retiene('314429316 - devuelta'))
+        self.assertTrue(retiene('314429316-B y 314429316-A'))
+        self.assertFalse(retiene('9314429316'))
+        self.assertFalse(retiene('ver SO12'))
 
     def test_textos_incluyen_narracion_y_lineas(self):
         odoo = OdooFalso({('account.move', 'search_read'): [
@@ -518,6 +590,26 @@ class Conciliacion(unittest.TestCase):
         # Dos devoluciones iguales y solo una descontada: ninguna se revierte dos veces.
         self.assertEqual(self.decide([self.pago('DEVOLUCION', -100.0)], debe=0.0, n=2, total=200.0)[1], 'DIFERENCIA_REEMBOLSO')
 
+    # Segunda revision, punto 2
+    def test_un_reembolso_dentro_de_la_venta_y_otro_despues(self):
+        neto = dict(self.pago('NETO', 70.0), reembolsado=30.0)
+        def d(saldo, **kw):
+            accion, x = conc.decidir('MKP_REFUND', self.F, {'liquidacion': {
+                'pagos': kw.get('pagos', [neto, self.pago('DEVOLUCION', -40.0)]), 'devoluciones_orden': 2,
+                'devuelto_orden': kw.get('total', 70.0)}}, kw['debe'], saldo, '2026-12-01', kw.get('abonado', 0.0))
+            return accion, x if isinstance(x, dict) else x.split(':')[0]
+        self.assertEqual(d(30.0, debe=100.0)[0], 'APLICAR')                       # la de adentro, contra la factura
+        self.assertEqual(d(40.0, debe=100.0)[1], 'COBRO_SIN_REGISTRAR')           # la de despues espera el cobro
+        accion, p = d(40.0, debe=0.0, abonado=100.0)                              # cobrado el resto: se revierte
+        self.assertEqual((accion, p['monto']), ('REVERSAR', -40.0))
+        # Las dos por el mismo importe: la segunda no se aplica a la factura.
+        iguales = [neto, self.pago('DEVOLUCION', -30.0)]
+        self.assertEqual(d(30.0, debe=100.0, pagos=iguales, total=60.0)[0], 'APLICAR')
+        self.assertEqual(d(30.0, debe=70.0, abonado=30.0, pagos=iguales, total=60.0)[1], 'COBRO_SIN_REGISTRAR')
+        # Las dos dentro de la liquidacion de la venta: las dos contra la factura.
+        dentro = [dict(neto, reembolsado=70.0)]
+        self.assertEqual(d(40.0, debe=70.0, abonado=30.0, pagos=dentro)[0], 'APLICAR')
+
     def test_cancelada_sin_pago(self):
         self.assertEqual(self.decide([], evento='ORDER_CANCELLED')[0], 'APLICAR')
 
@@ -542,7 +634,7 @@ class Reverso(unittest.TestCase):
              'source_event': 'MKP_REFUND', 'fecha': datetime(2026, 12, 1), 'raw': {'cupon': cupon, 'liquidacion': {'pagos': [
                  {'payment_id': '1:58', 'tipo': 'VENTA', 'monto': 100.0 + cupon, 'fecha': venta},
                  {'payment_id': '2:58', 'tipo': 'DEVOLUCION', 'monto': -100.0 - cupon, 'fecha': '2026-12-10'}]}}}
-        cxc = lambda a: [{'id': 1, 'account_id': [5, 'x'], 'reconciled': False, 'matched_debit_ids': [],
+        cxc = lambda a: [{'id': 1, 'account_id': [5, 'x'], 'reconciled': False, 'matched_debit_ids': [], 'balance': 0.0,
                           'amount_residual': -100.0 if ('move_id', '=', 9) in a[0] else 0.0}]
         odoo = OdooFalso({('account.move', 'read'): [{'id': 9, 'name': 'RDEV/1', 'state': 'posted', 'date': '2026-12-11',
                                                       'l10n_mx_edi_cfdi_uuid': 'U'}],
