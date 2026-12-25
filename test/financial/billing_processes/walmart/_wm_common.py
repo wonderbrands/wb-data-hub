@@ -43,6 +43,7 @@ SIN_LIGAR.
 
 import os
 import sys
+import time
 import json
 import base64
 import bisect
@@ -574,6 +575,18 @@ class TimeoutTransport(xmlrpc.client.SafeTransport):
         conn.timeout = self.timeout
         return conn
 
+    ultimo_uso = 0
+
+    def request(self, host, handler, request_body, verbose=False):
+        """xmlrpc repite la petición una vez si el servidor corta la conexión, aunque sea una escritura: un create
+        podría quedar dos veces en Odoo. Aquí se envía una sola vez, y tras 20 s sin uso se abre conexión nueva."""
+        if time.monotonic() - self.ultimo_uso > 20:
+            self.close()
+        try:
+            return self.single_request(host, handler, request_body, verbose)
+        finally:
+            self.ultimo_uso = time.monotonic()
+
 
 class OdooModelProxy:
     """Llamadas a Odoo con timeout y reintento SOLO de lecturas (incidente del
@@ -612,7 +625,6 @@ class OdooModelProxy:
                 log.warning(f"Red en lectura [{model}.{method}] {attempt}/{max_retries}: {e}")
                 if attempt == max_retries:
                     raise
-                import time
                 time.sleep(delay * attempt)
                 try:
                     self._connect()

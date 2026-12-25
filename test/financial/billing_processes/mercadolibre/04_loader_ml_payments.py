@@ -3,6 +3,7 @@ import mysql.connector
 import os
 import logging
 import sys
+import time
 from collections import Counter
 from datetime import datetime
 from ml_stores import get_store_config
@@ -71,6 +72,18 @@ class TimeoutTransport(xmlrpc.client.SafeTransport):
         conn = super().make_connection(host)
         conn.timeout = self.timeout
         return conn
+
+    ultimo_uso = 0
+
+    def request(self, host, handler, request_body, verbose=False):
+        """xmlrpc repite la petición una vez si el servidor corta la conexión, aunque sea una escritura: un create
+        podría quedar dos veces en Odoo. Aquí se envía una sola vez, y tras 20 s sin uso se abre conexión nueva."""
+        if time.monotonic() - self.ultimo_uso > 20:
+            self.close()
+        try:
+            return self.single_request(host, handler, request_body, verbose)
+        finally:
+            self.ultimo_uso = time.monotonic()
 
 
 def es_factura_envio(inv):

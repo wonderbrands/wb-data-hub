@@ -142,11 +142,26 @@ if LOCAL_ODOO == "prod" and _parece_pruebas:
 if LOCAL_ODOO == "prod" and not DRY_RUN and CONFIRMAR_PROD != "TRASLADAR":
     raise SystemExit("CANDADO: para escribir en PRODUCTIVO hace falta CONFIRMAR_PROD=\"TRASLADAR\"")
 
+
+class UnaSolaPeticion(xmlrpc.client.SafeTransport):
+    ultimo_uso = 0
+
+    def request(self, host, handler, request_body, verbose=False):
+        """xmlrpc repite la petición una vez si el servidor corta la conexión, aunque sea una escritura: un create
+        podría quedar dos veces en Odoo. Aquí se envía una sola vez, y tras 20 s sin uso se abre conexión nueva."""
+        if time.monotonic() - self.ultimo_uso > 20:
+            self.close()
+        try:
+            return self.single_request(host, handler, request_body, verbose)
+        finally:
+            self.ultimo_uso = time.monotonic()
+
+
 _common = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/common")
 UID = _common.authenticate(ODOO_DB, ODOO_USER, ODOO_PASSWORD, {})
 if not UID:
     raise SystemExit(f"Odoo rechazó la autenticación ({ODOO_URL}, {ODOO_DB})")
-_models = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/object", allow_none=True)
+_models = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/object", transport=UnaSolaPeticion(), allow_none=True)
 
 STOP = {"pedido": False}
 
@@ -175,7 +190,7 @@ def odoo(model, method, *args, **kwargs):
             if not read or attempt == READ_RETRIES:
                 raise
             time.sleep(5 * attempt)
-            globals()["_models"] = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/object", allow_none=True)
+            globals()["_models"] = xmlrpc.client.ServerProxy(f"{ODOO_URL}/xmlrpc/2/object", transport=UnaSolaPeticion(), allow_none=True)
 
 
 def sr(model, domain, fields, **kw):
