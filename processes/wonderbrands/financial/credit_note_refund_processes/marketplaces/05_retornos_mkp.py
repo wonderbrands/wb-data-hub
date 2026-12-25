@@ -25,6 +25,12 @@ REPORTE  retornos_pendientes_<mkp>_<fecha>.csv
   SIN_VALUACION     el retorno no genero asiento en la 205.06.003
   PERIODO_CERRADO   el retorno cae en un periodo cerrado
   COSTO_DISTINTO    ver arriba
+  RETORNO_DE_BONIFICACION  el producto regreso y la NC es tipo C: se bonifico una
+                    parte del precio y nadie esperaba el producto. No se
+                    reclasifica; lo revisa Finanzas
+
+CONCILIACION A MEDIAS: un AUTORET publicado con su 205.06.003 abierta (la corrida se
+corto despues de crearlo) se vuelve a conciliar en cada corrida.
 
 BLINDAJES: idempotente por ref; solo se concilia lo abierto; concurrencia 1.
 """
@@ -161,14 +167,14 @@ def run():
     db = get_db_connection()
     filas = leer(db, f"""
         SELECT mkp_order_id AS orden, odoo_so_name AS so, odoo_refund_name AS nc, ml_money_taken_date AS fecha,
-               ml_transaction_type AS motivo
+               ml_transaction_type AS motivo, refund_type AS tipo
         FROM {TBL_REFUNDS}
-        WHERE marketplace = %s AND refund_type = 'B' AND odoo_refund_id IS NOT NULL
+        WHERE marketplace = %s AND refund_type IN ('B', 'C') AND odoo_refund_id IS NOT NULL
           AND status IN {CON_NC}""", (MARKETPLACE,))
     db.close()
     if ORDER_IDS:
         filas = [f for f in filas if f['orden'] in ORDER_IDS]
-    log.info(f"{len(filas)} NC tipo B{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
+    log.info(f"{sum(f['tipo'] == 'B' for f in filas)} NC tipo B y {sum(f['tipo'] == 'C' for f in filas)} tipo C{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
     if not filas:
         return
     por_so = {}
@@ -197,11 +203,17 @@ def run():
             try:
                 retornos = sr(odoo, 'stock.picking', [('sale_id', '=', so['id']), ('state', '=', 'done'),
                                                       ('location_id.usage', '=', 'customer')], ['name', 'date_done'])
+                if all(f['tipo'] == 'C' for f in suyas):
+                    for p in retornos:
+                        pendiente('RETORNO_DE_BONIFICACION', p['name'], p['date_done'], 0.0)
+                    continue
                 hechos = {m['ref'] for m in sr(odoo, 'account.move', [
                     ('ref', 'in', [RET_PREFIX + p['name'] for p in retornos]), ('state', '=', 'posted')], ['ref'])} \
                     if retornos else set()
                 for p in retornos:
-                    if RET_PREFIX + p['name'] in hechos:
+                    if RET_PREFIX + p['name'] in hechos and not odoo.execute_kw('account.move.line', 'search_count', [[
+                            ('move_id.ref', '=', RET_PREFIX + p['name']), ('parent_state', '=', 'posted'),
+                            ('account_id', '=', cfg['205']), ('reconciled', '=', False)]]):
                         continue
                     lineas = sr(odoo, 'account.move.line', [
                         ('account_id', '=', cfg['205']), ('credit', '>', 0), ('parent_state', '=', 'posted'),
@@ -215,7 +227,8 @@ def run():
                         pendiente('PERIODO_CERRADO', p['name'], p['date_done'], importe)
                         continue
                     texto = 'RECLASIFICARIA' if DRY_RUN else reclasificar(odoo, cfg, so, p['name'], lineas)
-                    sumar(acumulado, 'retornos reclasificados', importe)
+                    sumar(acumulado, 'AUTORET que habian quedado sin conciliar' if RET_PREFIX + p['name'] in hechos
+                          else 'retornos reclasificados', importe)
                     log.info(f"{so['name']} {p['name']}: {texto} ({importe:,.2f})")
                 queda = ligar_con_nc(odoo, cfg, so, [p['name'] for p in retornos])
                 sumar(acumulado, 'SO con la NC cerrada en 107.06.001' if abs(queda) <= 0.005

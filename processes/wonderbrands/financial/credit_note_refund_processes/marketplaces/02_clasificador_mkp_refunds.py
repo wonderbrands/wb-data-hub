@@ -27,9 +27,23 @@ NO PASA A 03
                                             producto. No es devolucion ni
                                             bonificacion: falta que Finanzas diga
                                             como se registra
-                      SO_DUPLICADA, PARCIAL_SIN_SALIDA, RETORNO_SIN_SALIDA
+                      LINEAS_INCOMPLETAS    falta el detalle por pieza, un precio
+                                            de venta, o las piezas no suman lo
+                                            devuelto. Se libera sola cuando Data
+                                            completa la tabla
+                      SOLO_ENVIO            se devolvio envio y ningun producto
+                      SO_DUPLICADA          dos SO con factura, o la factura y la
+                                            salida en SO distintas
+                      SIN_FECHA, PARCIAL_SIN_SALIDA, RETORNO_SIN_SALIDA
+
+QUE SO
+  La que tiene la factura, aunque este cancelada: Yuju a veces cancela la SO y
+  crea otra, y la factura viva se quedaria sin NC.
 
 Una fila que 03 dejo en NO_INVOICE u ON_HOLD vuelve a evaluarse en la corrida.
+
+REPORTE  devoluciones_retenidas_<mkp>_<fecha>.csv: lo que no pasa a 03 y su causa,
+de EMITIR_DESDE en adelante. El aviso a Slack lo manda 03, que retiene mas.
 """
 
 import os
@@ -42,8 +56,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(
 log = logging.getLogger(__name__)
 
 import json
-from _mkp_nc_common import (TBL_REFUNDS, DRY_RUN, REEVALUABLES, CFG, EVENTO_CANCELADA, leer, leer_en_lotes,
-                            sumar, resumen_por_clave)
+from _mkp_nc_common import (TBL_REFUNDS, DRY_RUN, REEVALUABLES, CFG, EVENTO_CANCELADA, EMITIR_DESDE, leer,
+                            leer_en_lotes, lineas_incompletas, sumar, resumen_por_clave, escribir_csv)
 from _mkp_common import MARKETPLACE, banner, get_db_connection, a_float
 
 # Devoluciones que Finanzas ya decidio tratar como bonificacion (ids por coma).
@@ -84,14 +98,19 @@ def cargar_movimientos(db, ids):
     return mov
 
 
-def elegir_so(candidatas):
-    """(so, motivo). La vigente; si todas estan canceladas, la que tenga factura."""
-    vivas = [s for s in candidatas if s['state'] != 'cancel'] or candidatas
-    if len(vivas) > 1:
-        vivas = [s for s in vivas if s['con_factura']] or vivas
-    if len(vivas) > 1:
-        return None, f"SO_DUPLICADA: {', '.join(sorted(s['name'] for s in vivas))}"
-    return vivas[0], None
+def elegir_so(candidatas, mov):
+    """(so, motivo). La que tiene factura; si no hay, la vigente."""
+    def salio(s):
+        return mov.get(s['id_odoo'], {}).get('salida', False)
+    elegibles = [s for s in candidatas if s['con_factura']] or candidatas
+    elegibles = [s for s in elegibles if s['state'] != 'cancel'] or elegibles
+    if len(elegibles) > 1:
+        return None, f"SO_DUPLICADA: {', '.join(sorted(s['name'] for s in elegibles))}"
+    so = elegibles[0]
+    otras = sorted(s['name'] for s in candidatas if s is not so and salio(s))
+    if otras and not salio(so):
+        return None, f"SO_DUPLICADA: {so['name']} y la salida esta en {', '.join(otras)}"
+    return so, None
 
 
 def clasificar(r, candidatas, mov):
@@ -102,7 +121,7 @@ def clasificar(r, candidatas, mov):
     if not candidatas:
         c.update(status='NO_SO', motivo='SIN_SO: la orden no tiene SO en Odoo 18')
         return c
-    so, problema = elegir_so(candidatas)
+    so, problema = elegir_so(candidatas, mov)
     if problema:
         c.update(status='ON_HOLD', motivo=problema)
         return c
@@ -114,8 +133,14 @@ def clasificar(r, candidatas, mov):
             c.update(status='NO_INVOICE', motivo='SIN_FACTURA: salio del almacen y aun no se factura')
         else:
             c.update(status='SIN_FACTURA_NI_NC', motivo='sin salida y sin factura: no lleva NC (F-76)')
+    elif not r['fecha']:
+        c.update(status='ON_HOLD', motivo='SIN_FECHA: el marketplace no da la fecha de la devolucion')
     elif raw['estado'] != 'REEMBOLSADA':
         c.update(status='ON_HOLD', motivo='REEMBOLSO_POR_PAGAR: el marketplace lo aprobo y aun no lo paga')
+    elif r['source_event'] != EVENTO_CANCELADA and a_float(raw['producto']) <= 0 < a_float(raw['envio']):
+        c.update(status='ON_HOLD', motivo='SOLO_ENVIO: se devolvio envio y ningun producto; la hace Finanzas')
+    elif r['source_event'] != EVENTO_CANCELADA and lineas_incompletas(raw):
+        c.update(status='ON_HOLD', motivo=f"LINEAS_INCOMPLETAS: {lineas_incompletas(raw)}")
     elif r['devolucion'] in TIPO_C:
         c.update(tipo='C', motivo='bonificacion, por lista MKP_NC_TIPO_C')
     elif MUESTRA_REEMBOLSABLE in (raw.get('motivo') or '').lower():
@@ -130,7 +155,8 @@ def clasificar(r, candidatas, mov):
     elif enteras:
         c.update(tipo='B', motivo=f"con salida, {'con' if m['retorno'] else 'sin'} retorno registrado")
     else:
-        c.update(tipo='C', motivo='se devolvio solo una parte del precio')
+        c.update(tipo='C', motivo=f"se devolvio solo una parte del precio, {'con' if m['retorno'] else 'sin'} "
+                                  f"retorno registrado")
     return c
 
 
@@ -156,7 +182,8 @@ def guardar(db, cambios):
 def run():
     db = get_db_connection()
     filas = leer(db, f"""
-        SELECT id, mkp_order_id, ml_claim_id AS devolucion, source_event, refund_amount, raw_json
+        SELECT id, mkp_order_id, ml_claim_id AS devolucion, source_event, refund_amount, raw_json,
+               ml_money_taken_date AS fecha
         FROM {TBL_REFUNDS}
         WHERE marketplace = %s AND status IN {REEVALUABLES}""", (MARKETPLACE,))
     log.info(f"{len(filas)} devolucion(es) por clasificar{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
@@ -165,12 +192,16 @@ def run():
     so_de = cargar_so(db, {r['mkp_order_id'] for r in filas})
     mov = cargar_movimientos(db, {s['id_odoo'] for lista in so_de.values() for s in lista})
 
-    acumulado, cambios = {}, []
+    acumulado, cambios, retenidas = {}, [], []
     for r in filas:
         r['raw'] = json.loads(r['raw_json'])
         c = clasificar(r, so_de.get(r['mkp_order_id']), mov)
         sumar(acumulado, (c['status'], c['tipo'] or '-',
                           c['motivo'].split(':')[0] if c['status'] != 'CLASSIFIED' else ''), r['refund_amount'])
+        if c['status'] in ('NO_SO', 'NO_INVOICE', 'ON_HOLD') and (not r['fecha'] or str(r['fecha'])[:10] >= EMITIR_DESDE):
+            retenidas.append({'orden': r['mkp_order_id'], 'devolucion': r['devolucion'], 'so': c['so'] or '',
+                              'fecha_devolucion': str(r['fecha'] or '')[:10], 'importe': r['refund_amount'],
+                              'motivo_mkp': r['raw'].get('motivo') or '', 'estado': c['status'], 'causa': c['motivo']})
         cambios.append((r['id'], MARKETPLACE, r['mkp_order_id'], r['source_event'], c['tipo'], c['alcance'],
                         c['salida'], c['retorno'], c['motivo'][:255], c['so'],
                         None if c['status'] in ('CLASSIFIED', 'SIN_FACTURA_NI_NC') else c['motivo'], c['status']))
@@ -178,6 +209,9 @@ def run():
         guardar(db, cambios)
     db.close()
     resumen_por_clave(log, 'ESTADO / TIPO / CAUSA', acumulado)
+    if retenidas:
+        escribir_csv(log, 'devoluciones_retenidas', list(retenidas[0]),
+                     sorted(retenidas, key=lambda f: (f['causa'], f['fecha_devolucion'])))
 
 
 if __name__ == '__main__':

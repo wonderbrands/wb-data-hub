@@ -28,7 +28,9 @@ QUE FACTURA
 
 NO SE EMITE (queda en la tabla y se reevalua en cada corrida)
   NO_INVOICE  SIN_FACTURA, FACTURA_SIN_CFDI
-  ON_HOLD     NC_MANUAL_PREVIA    una NC manual ya acredito la venta
+  ON_HOLD     NC_MANUAL_PREVIA    una NC manual ya acredito la venta, o nombra la
+                                  orden o la SO en su texto o en sus lineas
+              SO_DUPLICADA        otra SO de la misma orden tiene una factura viva
               VARIAS_FACTURAS     mas de una factura viva
               FACTURA_GLOBAL      la factura ampara varias SO
               TOTAL_DISTINTO      se devolvio todo lo pagado y la factura es por
@@ -43,6 +45,12 @@ BLINDAJES (CLAUDE.md seccion 6)
   la factura; si la lectura falla, no se crea. Las escrituras no se reintentan:
   un create incierto se resuelve leyendo. Cinco timbrados fallidos seguidos
   detienen la corrida. Kestra: concurrency 1.
+  Corte a media escritura: la fila queda en NC_POR_COMPLETAR con el id de la
+  factura y, si se alcanzo a conocer, el de la NC. La siguiente corrida empieza
+  por ahi: termina y timbra la NC publicada, o borra el borrador y la rehace.
+
+AVISO A SLACK  resumen por causa de lo retenido que lleva mas de MKP_NC_DIAS_AVISO
+  dias (7) desde la devolucion, tambien lo que retuvo 02.
 
 VARIABLES
   MKP_NC_DRY_RUN       por defecto 1: lee Odoo y dice que haria
@@ -62,8 +70,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(
                     handlers=[logging.StreamHandler(sys.stdout)])
 log = logging.getLogger(__name__)
 
-from _mkp_nc_common import (TBL_REFUNDS, NC_PREFIX, DRY_RUN, EMITIR_DESDE, ORDER_IDS, CFG, TOLERANCIA,
-                            ACCOUNT_DEV_TRANSITO, leer, sr, sumar, causa_corta, resumen_por_clave,
+from _mkp_nc_common import (TBL_REFUNDS, NC_PREFIX, DRY_RUN, EMITIR_DESDE, ORDER_IDS, CFG, TOLERANCIA, DIAS_AVISO,
+                            EVENTO_CANCELADA, ACCOUNT_DEV_TRANSITO, lineas_incompletas, leer, sr, sumar, causa_corta, resumen_por_clave,
                             escribir_csv, mismo_sku, sku_de_producto)
 from _mkp_common import (ENTORNO, MARKETPLACE, FUENTE, IDEMPOTENCY_PREFIX, PARTNER_ID_PUBLICO_GENERAL,
                          KESTRA_EXECUTION_ID, OdooModelProxy, OdooWriteUncertain, validar_entorno, banner,
@@ -80,6 +88,9 @@ STUCK_PROCESSING_HORAS = 6
 MAX_TIMBRES_FALLIDOS = 5
 _tope = os.getenv('MKP_NC_MAX', '').strip()
 MAX_NC = int(_tope) if _tope else (None if ENTORNO == 'prod' else 20)
+
+# Errores de red: no dicen que hizo Odoo. Un xmlrpc.client.Fault si: hizo rollback.
+ERRORES_RED = (OdooWriteUncertain, xmlrpc.client.ProtocolError, OSError)
 
 # En seco no se crea nada: lo que se acreditaria se recuerda aqui para que la
 # siguiente devolucion de la misma factura lo vea. {factura_id: importe}
@@ -98,10 +109,10 @@ class NoEmitir(Exception):
 # =============================================================================
 
 def reset_stuck_processing(db):
-    """PROCESSING viejo (corrida que murio) -> CLASSIFIED. Es seguro: antes de
-    crear se busca la NC por su ref."""
+    """PROCESSING viejo (corrida que murio) -> NC_POR_COMPLETAR: no se sabe si
+    alcanzo a crear la NC. retomar_incompletas() lo averigua en Odoo."""
     cur = db.cursor()
-    cur.execute(f"""UPDATE {TBL_REFUNDS} SET status = 'CLASSIFIED'
+    cur.execute(f"""UPDATE {TBL_REFUNDS} SET status = 'NC_POR_COMPLETAR'
                     WHERE marketplace = %s AND status = 'PROCESSING'
                       AND processed_at < (NOW() - INTERVAL %s HOUR)""", (MARKETPLACE, STUCK_PROCESSING_HORAS))
     db.commit()
@@ -117,11 +128,17 @@ def fetch_clasificadas(db):
         FROM {TBL_REFUNDS}
         WHERE marketplace = %s AND status = 'CLASSIFIED'
         ORDER BY ml_money_taken_date, id""", (MARKETPLACE,))
-    filas = [r for r in filas if (r['orden'] in ORDER_IDS if ORDER_IDS else str(r['fecha'])[:10] >= EMITIR_DESDE)]
+    filas = [r for r in filas if r['fecha']
+             and (r['orden'] in ORDER_IDS if ORDER_IDS else str(r['fecha'])[:10] >= EMITIR_DESDE)]
     for r in filas:
-        r['raw'], r['importe'] = json.loads(r['raw_json']), a_float(r['refund_amount'])
-        r['ref'] = f"{NC_PREFIX}{r['orden']}:{r['devolucion']}"
+        preparar(r)
     return filas
+
+
+def preparar(r):
+    r['raw'], r['importe'] = json.loads(r['raw_json']), a_float(r['refund_amount'])
+    r['ref'] = f"{NC_PREFIX}{r['orden']}:{r['devolucion']}"
+    return r
 
 
 def claim(db, rid):
@@ -186,6 +203,22 @@ def cargar_catalogos(odoo):
     return cat
 
 
+def ubicar_sos(odoo, filas):
+    """Pone en cada fila r['sos']: los ids de su SO y de cualquier otra SO de la misma
+    orden. Por lotes: buscarlas una por una tarda de 2 a 6 s. procesar() las vuelve a
+    leer por id, asi que el estado es el del momento."""
+    for r in filas:
+        r['sos'] = []
+    for i in range(0, len(filas), 200):
+        lote = filas[i:i + 200]
+        for s in sr(odoo, 'sale.order', ['|', ('name', 'in', [r['so'] for r in lote]),
+                                         ('channel_order_reference', 'in', [r['orden'] for r in lote])],
+                    ['id', 'name', 'channel_order_reference']):
+            for r in lote:
+                if s['name'] == r['so'] or s['channel_order_reference'] == r['orden']:
+                    r['sos'].append(s['id'])
+
+
 def es_nuestra(nc):
     return (nc['ref'] or '').startswith(NC_PREFIX)
 
@@ -205,6 +238,30 @@ def documentos_de_so(odoo, so):
         '|', '|', '|', ('id', 'in', so['invoice_ids']), ('reversed_entry_id', 'in', [f['id'] for f in facturas]),
         ('invoice_origin', 'ilike', nombre), ('ref', 'ilike', nombre)], CAMPOS_MOVE, order='id asc')
     return facturas, ncs
+
+
+def cargar_textos_nc(odoo):
+    """{id: (nombre, texto)} de las NC manuales del equipo o sin equipo, con todo lo
+    escrito en ellas y en sus lineas. Una NC hecha a mano puede nombrar la orden y
+    no traer liga con la SO ni con la factura."""
+    ncs = sr(odoo, 'account.move', [
+        '&', '&', ('move_type', '=', 'out_refund'), ('state', '!=', 'cancel'),
+        '|', ('team_id', '=', False), ('team_id.name', '=', CFG['equipo'])],
+        ['id', 'name', 'ref', 'invoice_origin', 'narration'])
+    ncs = [n for n in ncs if not es_nuestra(n)]
+    textos = {n['id']: [n['name'], n['ref'], n['invoice_origin'], n['narration']] for n in ncs}
+    for l in sr(odoo, 'account.move.line', [('move_id', 'in', list(textos)), ('display_type', '!=', 'cogs'),
+                                            ('name', '!=', False)], ['move_id', 'name']) if textos else []:
+        textos[l['move_id'][0]].append(l['name'])
+    return {n['id']: (n['name'] or f"borrador {n['id']}", ' '.join(str(t) for t in textos[n['id']] if t)) for n in ncs}
+
+
+def nc_que_la_nombra(textos, conocidas, orden, so_name):
+    """NC manuales, fuera de las ya ligadas a la SO, que nombran la orden o la SO.
+    La orden de Coppel se busca sin su sufijo (-A): a mano a veces no se escribe."""
+    buscados = (orden.split('-')[0], so_name)
+    return sorted(nombre for i, (nombre, texto) in textos.items()
+                  if i not in conocidas and any(b in texto for b in buscados))
 
 
 def quitar_revertidas(facturas, ncs):
@@ -297,6 +354,8 @@ def armar_renglones(r, factura, lineas, acreditado, usadas, impuesto, cat):
     """(renglones, total esperado con IVA). acreditado = importe de nuestras NC
     previas de esta factura; usadas = {product_id: piezas} de esas NC."""
     raw, total_f = r['raw'], round(a_float(factura['amount_total']), 2)
+    if r['source_event'] != EVENTO_CANCELADA and lineas_incompletas(raw):
+        raise NoEmitir('ON_HOLD', f"LINEAS_INCOMPLETAS: {lineas_incompletas(raw)}")
     envio_f = [l for l in lineas if l['product_id'] and l['product_id'][0] == cat['envio']['id']]
     productos = [l for l in lineas if l['product_id'] and l not in envio_f and a_float(l['quantity']) > 0]
     # El 1a1 no siempre facturo el envio: lo que no se facturo no se acredita.
@@ -336,17 +395,26 @@ def armar_renglones(r, factura, lineas, acreditado, usadas, impuesto, cat):
         suyas = [l for l in productos if mismo_sku(sku_de_producto(l['product_id']), sku)]
         if not suyas:
             raise NoEmitir('ON_HOLD', f"SKU_NO_FACTURADO: {sku} no esta en {factura['name']}")
-        linea = next((l for l in suyas if libres[l['id']] >= piezas - 0.001), None)
-        if not linea:
+        if sum(libres[l['id']] for l in suyas) < piezas - 0.001:
             raise NoEmitir('ON_HOLD', f"YA_ACREDITADA: {factura['name']} no tiene {piezas} pieza(s) de {sku} "
                                       f"sin acreditar")
-        libres[linea['id']] -= piezas
-        facturado = round(a_float(linea['price_total']) * piezas / a_float(linea['quantity']), 2)
+        # La factura puede traer el mismo SKU en varias lineas: se reparte, primero
+        # la de precio mas parecido a lo devuelto.
+        def unitario(l):
+            return a_float(l['price_total']) / a_float(l['quantity'])
+        toma, faltan = [], piezas
+        for l in sorted(suyas, key=lambda l: (abs(unitario(l) - monto / piezas), l['id'])):
+            n = min(libres[l['id']], faltan)
+            if n > 0.001:
+                toma.append((l, n))
+                libres[l['id']] -= n
+                faltan -= n
+        facturado = round(sum(unitario(l) * n for l, n in toma), 2)
         if abs(facturado - monto) <= TOLERANCIA:
-            renglones.append(renglon_de(linea, piezas))
+            renglones += [renglon_de(l, n) for l, n in toma]
             total += facturado
         else:
-            renglones.append(renglon_de(linea, piezas, precio(monto / piezas, impuesto)))
+            renglones += [renglon_de(l, n, precio(monto / piezas, impuesto)) for l, n in toma]
             total += monto
     if envio_f and raw['envio'] > 0:
         renglones.append(renglon_de(envio_f[0], 1, precio(raw['envio'], impuesto)))
@@ -414,7 +482,7 @@ def crear_y_publicar(odoo, r, vals, total, costo_cmds, cat):
     except OdooWriteUncertain as e:
         encontrada = buscar_nc(odoo, r['ref'])
         if not encontrada:
-            raise NoEmitir('ERROR', f"WRITE_UNCERTAIN en create: {e}")
+            raise NoEmitir('NC_POR_COMPLETAR', f"CREATE_INCIERTO: {e}")
         nc_id = encontrada[0]['id']
     except xmlrpc.client.Fault as e:
         raise NoEmitir('ERROR', f"CREATE_RECHAZADO: {e.faultString[-400:]}")
@@ -437,44 +505,61 @@ def crear_y_publicar(odoo, r, vals, total, costo_cmds, cat):
     except OdooWriteUncertain as e:
         log.warning(f"{r['ref']}: post incierto, se verifica leyendo: {e}")
     except xmlrpc.client.Fault as e:
-        raise NoEmitir('ERROR', f"NC_EN_BORRADOR: fallo el post de la NC {nc_id}: {e.faultString[-400:]}")
+        odoo.execute_kw('account.move', 'unlink', [[nc_id]])
+        raise NoEmitir('ERROR', f"POST_RECHAZADO: {e.faultString[-400:]}. Se borro el borrador")
     return nc_id
 
 
-def completar(odoo, nc_id, factura, renglones):
-    """Ligas que se escriben ya publicada: linea de venta (para que la SO muestre
-    la NC) y factura (sin disparar la conciliacion). La factura va al final: una
-    NC con factura es una NC completa."""
+def completar(odoo, nc_id, factura_id, tipo):
+    """Lo que se escribe con la NC ya publicada: liga con la linea de venta (para que
+    la SO la muestre), costo tipo A y factura (sin disparar la conciliacion). Se
+    puede repetir: solo hace lo que falte. Devuelve (nc, nota del costo). La factura
+    va al final: una NC con factura es una NC completa."""
     nc = odoo.execute_kw('account.move', 'read', [[nc_id]], {'fields': CAMPOS_MOVE})[0]
     if nc['state'] != 'posted':
-        raise NoEmitir('ERROR', f"NC_NO_PUBLICADA: la NC {nc_id} quedo en {nc['state']}")
+        raise NoEmitir('NC_POR_COMPLETAR', f"NC_NO_PUBLICADA: la NC {nc_id} quedo en {nc['state']}")
     sueltas = sr(odoo, 'account.move.line', [('move_id', '=', nc_id), ('display_type', '=', 'product'),
-                                             ('sale_line_ids', '=', False)], ['id', 'product_id'])
-    for g in renglones:
-        linea = next((l for l in sueltas if l['product_id'] and l['product_id'][0] == g['vals']['product_id']), None)
-        if linea and g['origen']['sale_line_ids']:
-            sueltas.remove(linea)
-            odoo.execute_kw('account.move.line', 'write', [[linea['id']], {
-                'sale_line_ids': [(4, g['origen']['sale_line_ids'][0])]}])
+                                             ('sale_line_ids', '=', False)],
+                 ['id', 'product_id', 'price_unit'], order='id asc')
+    if sueltas:
+        de_factura = [l for l in sr(odoo, 'account.move.line', [
+            ('move_id', '=', factura_id), ('display_type', '=', 'product')], CAMPOS_LINEA, order='id asc')
+            if l['sale_line_ids']]
+        for l in sueltas:
+            iguales = sorted((f for f in de_factura if f['product_id'] == l['product_id']),
+                             key=lambda f: abs(a_float(f['price_unit']) - a_float(l['price_unit'])))
+            # La bonificacion lleva BON_SRV: se liga a la primera pieza vendida.
+            origen = iguales or (de_factura if tipo == 'C' else [])
+            if origen:
+                odoo.execute_kw('account.move.line', 'write', [[l['id']], {
+                    'sale_line_ids': [(4, origen[0]['sale_line_ids'][0])]}])
+                if iguales:
+                    de_factura.remove(origen[0])
+    nota = ''
+    if tipo == 'A':
+        try:
+            nota = conciliar_costo_a(odoo, nc_id, factura_id)
+        except xmlrpc.client.Fault as e:
+            nota = f"ERROR al conciliar: {e.faultString[-150:]}"
     if not nc['reversed_entry_id']:
-        odoo.execute_kw('account.move', 'write', [[nc_id], {'reversed_entry_id': factura['id']}])
-    return nc
+        odoo.execute_kw('account.move', 'write', [[nc_id], {'reversed_entry_id': factura_id}])
+    return nc, nota
 
 
-def conciliar_costo_a(odoo, nc_id, renglones, cogs):
+def conciliar_costo_a(odoo, nc_id, factura_id):
     """Tipo A: el producto nunca salio, asi que el puente de la factura sigue
-    abierto. Se concilia con el de la NC, cuenta por cuenta."""
-    de_factura = [c for g in renglones for c in cogs.get(g['origen']['id'], []) if a_float(c['credit']) > 0]
-    if any(c['reconciled'] for c in de_factura):
-        return 'ABIERTO: el puente de la factura ya estaba conciliado'
-    for cuenta in {c['account_id'][0] for c in de_factura}:
-        de_nc = odoo.execute_kw('account.move.line', 'search', [[
-            ('move_id', '=', nc_id), ('display_type', '=', 'cogs'), ('account_id', '=', cuenta)]])
-        ejecutar_sin_retorno(odoo, 'account.move.line', 'reconcile',
-                             de_nc + [c['id'] for c in de_factura if c['account_id'][0] == cuenta])
-    abiertas = odoo.execute_kw('account.move.line', 'search_count', [[
-        ('id', 'in', [c['id'] for c in de_factura]), ('reconciled', '=', False)]])
-    return 'PARCIAL contra la factura' if abiertas else 'CONCILIADO con la factura'
+    abierto. La NC tipo A es siempre por toda la factura: se concilian completos,
+    cuenta por cuenta."""
+    abiertas = sr(odoo, 'account.move.line', [
+        ('move_id', 'in', [nc_id, factura_id]), ('display_type', '=', 'cogs'), ('account_id.reconcile', '=', True),
+        ('reconciled', '=', False)], ['id', 'move_id', 'account_id'])
+    for cuenta in {l['account_id'][0] for l in abiertas}:
+        suyas = [l for l in abiertas if l['account_id'][0] == cuenta]
+        if len({l['move_id'][0] for l in suyas}) == 2:
+            ejecutar_sin_retorno(odoo, 'account.move.line', 'reconcile', [l['id'] for l in suyas])
+    quedan = odoo.execute_kw('account.move.line', 'search_count', [[
+        ('id', 'in', [l['id'] for l in abiertas]), ('reconciled', '=', False)]])
+    return 'puente ABIERTO: revisar' if quedan else 'CONCILIADO con la factura'
 
 
 def postear_log(odoo, nc, r, so, factura, costo):
@@ -501,19 +586,19 @@ def postear_log(odoo, nc, r, so, factura, costo):
 # UNA DEVOLUCION
 # =============================================================================
 
-def procesar(odoo, r, cat, fila):
-    so = sr(odoo, 'sale.order', [('name', '=', r['so'])],
-            ['id', 'name', 'state', 'team_id', 'invoice_ids', 'effective_date'])
+def procesar(odoo, db, r, cat, fila):
+    sos = odoo.execute_kw('sale.order', 'read', [r['sos']], {
+        'fields': ['id', 'name', 'state', 'team_id', 'invoice_ids', 'effective_date']}) if r['sos'] else []
+    so = [s for s in sos if s['name'] == r['so']]
     if not so:
         raise NoEmitir('NO_SO', f"SIN_SO: {r['so']} no existe en Odoo")
     so = so[0]
     fila['so_estado'] = so['state']
 
     previas = buscar_nc(odoo, r['ref'])
-    if previas and previas[0]['state'] != 'posted':
-        raise NoEmitir('ERROR', f"NC_EN_BORRADOR: {previas[0]['id']} ya existe para {r['ref']}; publicarla o "
-                                f"borrarla a mano")
-    if previas and previas[0]['reversed_entry_id']:
+    if previas and (previas[0]['state'] != 'posted' or not previas[0]['reversed_entry_id']):
+        raise NoEmitir('NC_POR_COMPLETAR', f"NC_A_MEDIAS: {previas[0]['name'] or previas[0]['id']} de otra corrida")
+    if previas:
         # Corrida anterior que no alcanzo a guardar en MySQL: se adopta.
         nc = previas[0]
         factura = odoo.execute_kw('account.move', 'read', [[nc['reversed_entry_id'][0]]], {'fields': CAMPOS_MOVE})[0]
@@ -526,6 +611,16 @@ def procesar(odoo, r, cat, fila):
                                      f"Odoo; se vuelve a clasificar")
 
     facturas, ncs = documentos_de_so(odoo, so)
+    for otra in sos:
+        vivas = [f['name'] for f in documentos_de_so(odoo, otra)[0] if f['state'] == 'posted'] \
+            if otra['id'] != so['id'] else []
+        if vivas:
+            raise NoEmitir('ON_HOLD', f"SO_DUPLICADA: la orden tambien esta facturada en {otra['name']} "
+                                      f"({', '.join(vivas)})")
+    nombradas = nc_que_la_nombra(cat['textos_nc'], {n['id'] for n in ncs}, r['orden'], so['name'])
+    if nombradas:
+        raise NoEmitir('ON_HOLD', f"NC_MANUAL_PREVIA: {', '.join(nombradas)} nombra la orden o la SO y no esta "
+                                  f"ligada a ellas")
     factura = elegir_factura(facturas, ncs)
     fila.update(factura=factura['name'], factura_total=a_float(factura['amount_total']),
                 factura_uuid=factura['l10n_mx_edi_cfdi_uuid'] or '')
@@ -541,7 +636,8 @@ def procesar(odoo, r, cat, fila):
     for l in (sr(odoo, 'account.move.line', [('move_id', 'in', [n['id'] for n in nuestras]),
                                              ('display_type', '=', 'product')], ['product_id', 'quantity'])
               if nuestras else []):
-        usadas[l['product_id'][0]] = usadas.get(l['product_id'][0], 0) + a_float(l['quantity'])
+        if l['product_id']:      # una linea sin producto cuenta en el importe, no en las piezas
+            usadas[l['product_id'][0]] = usadas.get(l['product_id'][0], 0) + a_float(l['quantity'])
 
     renglones, total = armar_renglones(r, factura, lineas, acreditado, usadas, impuesto, cat)
     cogs = {}
@@ -575,18 +671,78 @@ def procesar(odoo, r, cat, fila):
         fila['nc'] = f"(nueva en {DIARIO[r['tipo']]})"
         return 'CREARIA', factura, None
 
-    nc_id = previas[0]['id'] if previas else crear_y_publicar(odoo, r, vals, total, costo_cmds, cat)
-    nc = completar(odoo, nc_id, factura, renglones)
-    costo = f"{costo_importe:,.2f} en {destino}"
-    if r['tipo'] == 'A' and costo_cmds:
-        try:
-            costo += f" | {conciliar_costo_a(odoo, nc_id, renglones, cogs)}"
-        except Exception as e:
-            costo += f" | ERROR al conciliar: {str(e)[:150]}"
+    if previas:
+        raise NoEmitir('NC_POR_COMPLETAR', 'NC_A_MEDIAS: aparecio una NC con esta referencia durante la corrida')
+    # Desde aqui se escribe. La fila ya lleva su factura: si la red se corta o la
+    # corrida muere, retomar_incompletas() sabe con que terminar la NC.
+    actualizar(db, r['id'], 'PROCESSING', factura=factura)
+    r['escribiendo'] = True
+    nc_id = crear_y_publicar(odoo, r, vals, total, costo_cmds, cat)
+    actualizar(db, r['id'], 'PROCESSING', nc={'id': nc_id})
+    nc, nota = completar(odoo, nc_id, factura['id'], r['tipo'])
+    costo = f"{costo_importe:,.2f} en {destino}" + (f" | {nota}" if nota and costo_cmds else '')
     fila.update(nc=nc['name'], nc_total=a_float(nc['amount_total']), costo=costo,
                 diferencia=round(a_float(nc['amount_total']) - r['importe'], 2))
     postear_log(odoo, nc, r, so, factura, costo)
     return 'ODOO_NC_POSTED', factura, nc
+
+
+def retomar_incompletas(odoo, db):
+    """NC_POR_COMPLETAR: la red se corto o la corrida murio mientras se escribia. Va
+    primero, sin filtro de fechas ni tope: una NC publicada tiene 72 h para timbrarse.
+      publicada    se termina y pasa a ODOO_NC_POSTED; la timbra retimbrar_pendientes()
+      borrador     se borra y la devolucion vuelve a CLASSIFIED
+      no existe    vuelve a CLASSIFIED"""
+    fallidas = []
+    for r in leer(db, f"""SELECT id, mkp_order_id AS orden, ml_claim_id AS devolucion, refund_type AS tipo,
+                                 refund_amount, odoo_invoice_id, raw_json
+                          FROM {TBL_REFUNDS} WHERE marketplace = %s AND status = 'NC_POR_COMPLETAR'""", (MARKETPLACE,)):
+        preparar(r)
+        try:
+            previas = buscar_nc(odoo, r['ref'])
+            publicadas = [n for n in previas if n['state'] == 'posted']
+            if len(publicadas) > 1:
+                status, causa = 'ERROR', f"NC_DUPLICADA: {', '.join(n['name'] for n in publicadas)}"
+                fallidas.append(f"{r['orden']} ({causa})")
+            elif publicadas:
+                factura_id = (publicadas[0]['reversed_entry_id'] or [r['odoo_invoice_id']])[0]
+                if not factura_id:
+                    raise Exception(f"{publicadas[0]['name']} no dice contra que factura va")
+                nc, _ = completar(odoo, publicadas[0]['id'], factura_id, r['tipo'])
+                actualizar(db, r['id'], 'ODOO_NC_POSTED', 'falta timbrar' if DO_STAMPING else None, nc=nc)
+                log.info(f"{r['orden']}: se termino {nc['name']}, que habia quedado a medias")
+                continue
+            else:
+                if previas:
+                    odoo.execute_kw('account.move', 'unlink', [[n['id'] for n in previas]])
+                status, causa = 'CLASSIFIED', None
+            actualizar(db, r['id'], status, causa)
+            log.info(f"{r['orden']}: {causa or 'no habia NC publicada; se vuelve a emitir'}")
+        except Exception as e:
+            log.error(f"{r['orden']}: no se pudo retomar: {e}")
+            fallidas.append(f"{r['orden']} (no se pudo retomar)")
+            actualizar(db, r['id'], 'NC_POR_COMPLETAR', f"NO_RETOMADA: {str(e)[-400:]}")
+    if fallidas and ENTORNO == 'prod':
+        notify_slack(f":rotating_light: NC {MARKETPLACE}: {len(fallidas)} a medias que el flujo no pudo terminar. Pueden "
+                     f"estar PUBLICADAS SIN TIMBRAR (72 h del SAT): revisar en Odoo hoy. {', '.join(fallidas[:10])}")
+
+
+def avisar_retenidas(db):
+    """Resumen por causa de lo que lleva mas de DIAS_AVISO dias sin NC."""
+    causas = {}
+    for r in leer(db, f"""SELECT status, refund_amount, error_log FROM {TBL_REFUNDS}
+                          WHERE marketplace = %s AND error_log IS NOT NULL
+                            AND status IN ('ON_HOLD', 'NO_INVOICE', 'NO_SO', 'CLASSIFIED', 'ERROR')
+                            AND (ml_money_taken_date IS NULL
+                                 OR ml_money_taken_date BETWEEN %s AND NOW() - INTERVAL %s DAY)""",
+                  (MARKETPLACE, EMITIR_DESDE, DIAS_AVISO)):
+        sumar(causas, causa_corta(r['error_log']), r['refund_amount'])
+    if not causas:
+        return
+    resumen_por_clave(log, f"SIN NC DESPUES DE {DIAS_AVISO} DIAS", causas)
+    if ENTORNO == 'prod':
+        notify_slack(f":warning: NC {MARKETPLACE}: {sum(n for n, _ in causas.values())} devoluciones sin NC con mas de "
+                     f"{DIAS_AVISO} dias: " + ', '.join(f"{c} {n} (${m:,.0f})" for c, (n, m) in sorted(causas.items())))
 
 
 def timbrar_si_falta(odoo, nc, etiqueta):
@@ -646,20 +802,27 @@ COLUMNAS = ['orden', 'devolucion', 'evento', 'motivo', 'fecha_devolucion', 'tipo
 def run():
     validar_entorno()
     db = get_db_connection()
+    odoo = OdooModelProxy()
+    # Primero lo que otra corrida dejo a medias: lo que haya que rehacer entra en esta.
     if not DRY_RUN:
         reset_stuck_processing(db)
+        retomar_incompletas(odoo, db)
+        if DO_STAMPING:
+            retimbrar_pendientes(odoo, db)
     pendientes = fetch_clasificadas(db)
     log.info(f"{len(pendientes)} devolucion(es) "
              f"{'de MKP_NC_ORDER_IDS' if ORDER_IDS else 'desde ' + EMITIR_DESDE}"
              f" | tope: {MAX_NC or 'sin tope'} | timbrado: {'ENCENDIDO' if DO_STAMPING else 'APAGADO'}"
              f"{' | CORRIDA EN SECO' if DRY_RUN else ''}")
-    odoo = OdooModelProxy()
-    if DO_STAMPING and not DRY_RUN:
-        retimbrar_pendientes(odoo, db)
     if not pendientes:
+        if not DRY_RUN:
+            avisar_retenidas(db)
         db.close()
         return
     cat = cargar_catalogos(odoo)
+    cat['textos_nc'] = cargar_textos_nc(odoo)
+    ubicar_sos(odoo, pendientes)
+    log.info(f"{len(cat['textos_nc'])} NC manuales de {CFG['equipo']} a vigilar")
 
     filas, acumulado, creadas, fallidos = [], {}, 0, 0
     for r in pendientes:
@@ -678,7 +841,7 @@ def run():
                     devuelto=r['importe'], cupon=r['raw'].get('cupon'), so=r['so'])
         factura = nc = uuid = causa = None
         try:
-            status, factura, nc = procesar(odoo, r, cat, fila)
+            status, factura, nc = procesar(odoo, db, r, cat, fila)
             if status == 'ODOO_NC_POSTED':
                 creadas += 1
                 # La NC ya existe: se guarda antes de timbrar, por si la corrida se corta.
@@ -688,9 +851,11 @@ def run():
         except NoEmitir as e:
             status, causa = e.status, e.causa
         except Exception as e:
-            # Con la NC publicada la fila conserva su estado: se perderia el timbrado.
-            status = 'ODOO_NC_POSTED' if nc else 'ERROR'
-            causa = f"{'WRITE_UNCERTAIN' if isinstance(e, OdooWriteUncertain) else 'EXCEPCION'}: {str(e)[-900:]}"
+            # nc: ya completa, solo falta el timbre. escribiendo: puede haber una NC
+            # publicada a medias. Si no se escribio nada, un fallo de red se reintenta.
+            status = ('ODOO_NC_POSTED' if nc else 'NC_POR_COMPLETAR' if r.get('escribiendo')
+                      else 'CLASSIFIED' if isinstance(e, ERRORES_RED) else 'ERROR')
+            causa = f"{'SIN_RESPUESTA' if isinstance(e, ERRORES_RED) else 'EXCEPCION'}: {str(e)[-900:]}"
         fila.update(estado=status, causa=causa or '', uuid=uuid or '')
         filas.append(fila)
         if not DRY_RUN:
@@ -698,6 +863,8 @@ def run():
         (log.info if status in ('ODOO_NC_POSTED', 'CREARIA', 'ADOPTARIA') else log.warning)(
             f"{r['orden']} [{r['tipo']}] {status} {fila['nc']} {causa or ''}".strip())
         sumar(acumulado, (status, r['tipo'], causa_corta(causa)), fila['nc_total'] or r['importe'])
+    if not DRY_RUN:
+        avisar_retenidas(db)
     db.close()
 
     resumen_por_clave(log, 'ESTADO / TIPO / CAUSA', acumulado)
@@ -705,6 +872,12 @@ def run():
     errores = [f for f in filas if f['estado'] == 'ERROR' or f['causa'].startswith('TIMBRADO_FALLIDO')]
     if errores and ENTORNO == 'prod' and not DRY_RUN:
         notify_slack(f":warning: NC {MARKETPLACE}: {len(errores)} con error o sin timbrar ({TBL_REFUNDS}).")
+    a_medias = [f['orden'] for f in filas if f['estado'] == 'NC_POR_COMPLETAR']
+    if a_medias and ENTORNO == 'prod' and not DRY_RUN:
+        limite = ahora_cdmx() + timedelta(hours=72)
+        notify_slack(f":rotating_light: NC {MARKETPLACE}: se corto la red al escribir {len(a_medias)} "
+                     f"({', '.join(a_medias[:10])}). Pueden estar PUBLICADAS SIN TIMBRAR. La siguiente corrida las "
+                     f"termina; tiene que ser antes del {limite:%d-%b %H:%M} (72 h del SAT).")
 
 
 if __name__ == '__main__':

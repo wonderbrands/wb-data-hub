@@ -96,19 +96,23 @@ tasks:
           # una venta pagada espera hasta que la factura aparezca cobrada.
           DESDE_TIKTOK: ""
           DESDE_COPPEL: ""
-        # Primero TikTok completo y después Coppel. Si un paso falla, los
-        # siguientes no corren y Slack avisa; la siguiente corrida retoma.
+        # Primero TikTok y después Coppel. Dentro de cada uno, si un paso falla los
+        # siguientes no corren. Un fallo de TikTok no impide correr Coppel: la tarea
+        # termina las dos y falla al final, para que Slack avise.
         commands:
-          - MKP=TIKTOK MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/01_miner_mkp_refunds.py
-          - MKP=TIKTOK MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/02_clasificador_mkp_refunds.py
-          - MKP=TIKTOK python {{ vars.scripts }}/03_loader_mkp_credit_notes.py
-          - MKP=TIKTOK MKP_COBROS_DESDE="$DESDE_TIKTOK" python {{ vars.scripts }}/04_conciliacion_mkp_nc.py
-          - MKP=TIKTOK python {{ vars.scripts }}/05_retornos_mkp.py
-          - MKP=COPPEL MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/01_miner_mkp_refunds.py
-          - MKP=COPPEL MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/02_clasificador_mkp_refunds.py
-          - MKP=COPPEL python {{ vars.scripts }}/03_loader_mkp_credit_notes.py
-          - MKP=COPPEL MKP_COBROS_DESDE="$DESDE_COPPEL" python {{ vars.scripts }}/04_conciliacion_mkp_nc.py
-          - MKP=COPPEL python {{ vars.scripts }}/05_retornos_mkp.py
+          - |
+            FALLO=0
+            for M in TIKTOK COPPEL; do
+              if [ "$M" = "TIKTOK" ]; then DESDE="$DESDE_TIKTOK"; else DESDE="$DESDE_COPPEL"; fi
+              export MKP="$M" MKP_COBROS_DESDE="$DESDE"
+              MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/01_miner_mkp_refunds.py \
+                && MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/02_clasificador_mkp_refunds.py \
+                && python {{ vars.scripts }}/03_loader_mkp_credit_notes.py \
+                && python {{ vars.scripts }}/04_conciliacion_mkp_nc.py \
+                && python {{ vars.scripts }}/05_retornos_mkp.py \
+                || { echo "FALLO en $M: sus pasos siguientes no corrieron"; FALLO=1; }
+            done
+            exit $FALLO
         outputFiles:
           - "*.csv"
 

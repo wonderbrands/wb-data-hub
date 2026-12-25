@@ -28,7 +28,8 @@ IMPORTE = producto + envio que se le devolvio al cliente.
 LINEAS
   raw.lineas = [{sku, piezas, importe, entera}]. entera = se devolvio el precio
   completo de la pieza, contra tiktok_order_line.sale_price o el precio unitario
-  de Coppel. Es lo que separa una devolucion (B) de una bonificacion (C).
+  de Coppel. Es lo que separa una devolucion (B) de una bonificacion (C). null =
+  no se conoce el precio de venta: 02 la retiene (LINEAS_INCOMPLETAS).
 
 RELECTURA
   Corre completo en cada ejecucion. Una fila que ya tiene NC conserva todo salvo
@@ -46,7 +47,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(
 log = logging.getLogger(__name__)
 
 from _mkp_nc_common import (TBL_REFUNDS, EVENTO_REEMBOLSO, EVENTO_CANCELADA, DRY_RUN, MINAR_DESDE, CFG,
-                            REEVALUABLES, leer, leer_en_lotes, sumar, resumen_por_clave)
+                            REEVALUABLES, leer, leer_en_lotes, lineas_incompletas, sumar, resumen_por_clave)
 from _mkp_common import (MKP, MARKETPLACE, ENTORNO, UTC_local, banner, notify_slack, get_db_connection,
                          validar_frescura, a_float)
 
@@ -85,8 +86,8 @@ def leer_tiktok(db):
         importe = a_float(l['refund_subtotal'])
         lineas.setdefault(str(l['return_id']), []).append({
             'sku': l['seller_sku'], 'piezas': 1, 'importe': importe,
-            'entera': l['sale_price'] is not None and importe > 0
-                      and abs(importe - a_float(l['sale_price'])) <= 0.02})
+            'entera': None if l['sale_price'] is None
+                      else importe > 0 and abs(importe - a_float(l['sale_price'])) <= 0.02})
     for r in devoluciones:
         producto, envio = a_float(r['refund_subtotal']), a_float(r['refund_shipping_fee'])
         filas.append({
@@ -167,7 +168,7 @@ def leer_coppel(db):
             LEFT JOIN somos_reyes.coppel_refunds_reasons m ON m.reason_code = r.reason_code
             WHERE r.state IN ('REFUNDED', 'WAITING_REFUND_PAYMENT') AND r.created_date >= %s""", (MINAR_DESDE,)):
         piezas, importe = int(r['quantity'] or 1), a_float(r['amount'])
-        unitario = a_float(r['total_price']) / (int(r['vendidas'] or 0) or 1)
+        unitario = a_float(r['total_price']) / int(r['vendidas']) if r['total_price'] and r['vendidas'] else None
         filas.append({
             'evento': EVENTO_REEMBOLSO, 'orden': r['order_id'], 'devolucion': str(r['id']),
             'importe': round(importe + a_float(r['shipping_amount']), 2),
@@ -179,7 +180,8 @@ def leer_coppel(db):
                     'producto': importe, 'envio': a_float(r['shipping_amount']), 'cupon': 0.0,
                     'pagado': None,          # la orden puede tener mas lineas
                     'lineas': [{'sku': r['offer_sku'], 'piezas': piezas, 'importe': importe,
-                                'entera': importe > 0 and abs(importe - unitario * piezas) <= 0.02}]}})
+                                'entera': None if unitario is None
+                                          else importe > 0 and abs(importe - unitario * piezas) <= 0.02}]}})
     return filas
 
 
@@ -254,7 +256,7 @@ def run():
     ordenes = {f['orden'] for f in filas}
     pagos, corte = pagos_tiktok(db, ordenes) if MKP == 'TIKTOK' else pagos_coppel(db, ordenes)
 
-    por_mes, no_suma, devuelto = {}, [], {}
+    por_mes, incompletas, devuelto = {}, [], {}
     for f in filas:
         sumar(devuelto, f['orden'], f['importe'] + f['raw']['cupon'])
     for f in filas:
@@ -263,11 +265,12 @@ def run():
                                    'devoluciones_orden': n, 'devuelto_orden': round(total, 2)}
         sumar(por_mes, (f['evento'], f['raw']['estado'], str(f['fecha'])[:7]), f['importe'])
         # Segunda fuente del importe: las lineas de la misma devolucion.
-        if f['raw']['lineas'] and abs(sum(l['importe'] for l in f['raw']['lineas']) - f['raw']['producto']) > 0.02:
-            no_suma.append(f['devolucion'])
+        if f['evento'] == EVENTO_REEMBOLSO and lineas_incompletas(f['raw']):
+            incompletas.append(f['devolucion'])
     resumen_por_clave(log, f"DEVOLUCIONES DE {MARKETPLACE} desde {MINAR_DESDE}", por_mes)
-    if no_suma:
-        log.warning(f"{len(no_suma)} devolucion(es) cuyas lineas no suman su importe: {no_suma[:10]}")
+    if incompletas:
+        log.warning(f"{len(incompletas)} devolucion(es) con el detalle de piezas incompleto; 02 las retiene: "
+                    f"{incompletas[:10]}")
     log.info('DRY_RUN: no se escribe.' if DRY_RUN else f"{TBL_REFUNDS}: {guardar(db, filas)}")
     db.close()
 

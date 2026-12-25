@@ -28,7 +28,13 @@ ESPERA (la NC queda abierta, en nc_sin_conciliar_<mkp>_<fecha>.csv)
   COBRO_EN_REVISION       el flujo de cobros la tiene en proceso o no sabe si el
                           pago quedo (PROCESSING, COBRO_INCIERTO, COBRO_REVISAR)
   VENTA_POR_PAGAR         no se sabe aun si la van a pagar
-  CUPON_SIN_REGISTRAR     no hay AUTOCUPON que revertir
+  CUPON_SIN_REGISTRAR     no hay AUTOCUPON que revertir y el flujo de cobros lo va a
+                          crear
+  CUPON_EN_DEPOSITO_GLOBAL  la venta se pago antes del arranque de los cobros: su
+                          cupon entro en el deposito global y nunca tendra
+                          AUTOCUPON. Espera la decision de Finanzas
+  REVERSO_SIN_CONFIRMAR   ya hay un pago de reverso de esta NC y no la salda. No se
+                          crea otro: se avisa y se revisa a mano
   DIFERENCIA_REEMBOLSO    lo descontado no cuadra con la NC (+-$1.00)
   SALDO_INSUFICIENTE, CXC_DISTINTA, TIMBRADO_FALLIDO
 
@@ -44,7 +50,9 @@ VENTAS PAGADAS ANTES DEL ARRANQUE DE LOS COBROS (MKP_COBROS_DESDE)
 
 BLINDAJE: el saldo se lee de Odoo justo antes de escribir y el resultado se
 confirma leyendo. Si la lectura falla, no se escribe. Un pago incierto no se
-reintenta.
+reintenta: antes de crear uno se busca en account.payment el que lleve el nombre de
+la NC. El diario, su cuenta y la cuenta del metodo de pago saliente se validan en
+cada corrida, aunque no haya NC por conciliar.
 """
 
 import os
@@ -69,6 +77,7 @@ COBROS_DESDE = os.getenv('MKP_COBROS_DESDE', '').strip()
 DIAS_CORTE_COPPEL = 20
 # Estados del flujo de cobros en los que no se sabe si la factura esta cobrada.
 COBRO_EN_REVISION = ('PROCESSING', 'COBRO_INCIERTO', 'COBRO_REVISAR')
+PAGO_CANCELADO = ('canceled', 'rejected')
 CUPON_PREFIX, CUPON_REV_PREFIX = 'AUTOCUPON:', 'AUTOCUPONREV:'
 COLUMNAS = ['nc', 'fecha_nc', 'dias_abierta', 'saldo_nc', 'orden', 'devolucion', 'so', 'factura', 'factura_debe',
             'pagos', 'causa', 'resultado']
@@ -141,6 +150,12 @@ def decidir(evento, fecha, raw, debe, saldo_nc, cobros_desde):
                        f"{f'; falta el reporte de Coppel del {limite} o posterior' if MKP == 'COPPEL' else ''}")
 
 
+def pagada_antes(raw, cobros_desde):
+    """True si la venta se pago antes del arranque de los cobros uno a uno."""
+    ventas = [p for p in (raw.get('liquidacion') or {}).get('pagos') or [] if p['tipo'] == 'VENTA' and p['fecha']]
+    return bool(cobros_desde and ventas) and max(dia(p['fecha']) for p in ventas) < cobros_desde
+
+
 # =============================================================================
 # ODOO
 # =============================================================================
@@ -169,12 +184,20 @@ def pago_de_reverso(odoo, de_nc):
 
 
 def catalogos(odoo):
-    diario = sr(odoo, 'account.journal', [('code', '=', CFG['diario_cobro'])], ['id', 'default_account_id'], limit=1)
+    diario = sr(odoo, 'account.journal', [('code', '=', CFG['diario_cobro'])],
+                ['id', 'default_account_id', 'outbound_payment_method_line_ids'], limit=1)
     cat = {'cxc': get_account_id(odoo, FUENTE['cxc']), 'puente': get_account_id(odoo, CFG['puente']),
            'redondeo': get_account_id(odoo, ACCOUNT_REDONDEO), 'iva': get_account_id(odoo, ACCOUNT_IVA_COBRADO)}
     if not diario or not diario[0]['default_account_id'] or diario[0]['default_account_id'][0] != cat['puente']:
         raise Exception(f"El diario {CFG['diario_cobro']} no existe o su cuenta no es la {CFG['puente']}.")
     cat['diario'] = diario[0]['id']
+    # El asiento del pago usa la cuenta del metodo, no la del diario.
+    metodos = sr(odoo, 'account.payment.method.line', [
+        ('id', 'in', diario[0]['outbound_payment_method_line_ids'])], ['id', 'payment_account_id'], order='id asc')
+    metodos = [m['id'] for m in metodos if m['payment_account_id'] and m['payment_account_id'][0] == cat['puente']]
+    if not metodos:
+        raise Exception(f"El diario {CFG['diario_cobro']} no tiene un metodo de pago saliente con la {CFG['puente']}.")
+    cat['metodo'] = metodos[0]
     if CFG['cupon']:
         cat['cupon'] = get_account_id(odoo, CFG['cupon'])
     return cat
@@ -187,7 +210,9 @@ def revertir_cupon(odoo, r, nc, pago, cupon, cat):
     ref = f"{CUPON_REV_PREFIX}{pago['payment_id']}:{r['devolucion']}"
 
     def buscar():
-        return sr(odoo, 'account.move', [('ref', '=', ref), ('state', '!=', 'cancel')], ['id', 'name', 'state'], limit=1)
+        # Sin la liquidacion: si otra corrida eligio otro renglon, es el mismo cupon.
+        return sr(odoo, 'account.move', [('ref', '=like', f"{CUPON_REV_PREFIX}%:{r['orden']}:{r['devolucion']}"),
+                                         ('state', '!=', 'cancel')], ['id', 'name', 'state'], limit=1)
     asiento = buscar()
     if not asiento:
         base = round(cupon / 1.16, 2)
@@ -212,13 +237,20 @@ def revertir_cupon(odoo, r, nc, pago, cupon, cat):
     return asiento[0]['name']
 
 
+def reversos_previos(odoo, nc_name):
+    """Pagos vivos de reverso de esta NC, con cualquier liquidacion en el memo."""
+    return [p['name'] or f"borrador {p['id']}" for p in sr(odoo, 'account.payment', [
+        ('memo', '=like', f"{CFG['diario_cobro']} % REV {nc_name}"), ('state', 'not in', PAGO_CANCELADO)], ['name'])]
+
+
 def registrar_reverso(odoo, r, nc, pago, saldo_nc, cupon, cat):
     """Pago de reverso de la NC. La puente lleva lo que descontaron al cliente;
     la diferencia con la NC (hasta $1.00) va a la 704.23.001. Devuelve la causa si
     Odoo lo rechaza."""
     importe = round(abs(pago['monto']) - cupon, 2)
     referencia = f"{CFG['diario_cobro']} {pago['payment_id']} REV {nc['name']}"
-    vals = {'journal_id': cat['diario'], 'amount': importe, 'payment_date': nc['date'], 'communication': referencia}
+    vals = {'journal_id': cat['diario'], 'payment_method_line_id': cat['metodo'], 'amount': importe, 'payment_date': nc['date'],
+            'communication': referencia}
     if abs(saldo_nc - importe) > 0.005:
         vals.update(payment_difference_handling='reconcile', writeoff_account_id=cat['redondeo'],
                     writeoff_label=f"Centavos {referencia}")
@@ -284,7 +316,14 @@ def procesar(odoo, r, fila, cat, hoy, en_revision):
     cupon = a_float(r['raw'].get('cupon'))
     if cupon > 0.005 and not odoo.execute_kw('account.move', 'search_count', [[
             ('ref', '=like', f"{CUPON_PREFIX}%:{r['orden']}"), ('state', '=', 'posted')]]):
+        if pagada_antes(r['raw'], COBROS_DESDE):
+            return None, (f"CUPON_EN_DEPOSITO_GLOBAL: la venta se pago antes del {COBROS_DESDE}; Finanzas define como "
+                          f"se revierte su cupon ({cupon:,.2f})"), None
         return None, f"CUPON_SIN_REGISTRAR: no hay asiento de cupon de la orden que revertir ({cupon:,.2f})", None
+    previos = reversos_previos(odoo, nc['name'])
+    if previos:
+        return None, (f"REVERSO_SIN_CONFIRMAR: {', '.join(previos)} ya revierte esta NC y la NC conserva "
+                      f"{saldo_nc:,.2f}; no se crea otro"), None
     fila['resultado'] = f"reverso de {abs(detalle['monto']):,.2f} ({detalle['payment_id']}), cupon {cupon:,.2f}"
     if DRY_RUN:
         return 'NC_PAYMENT_REVERSED', None, None
@@ -316,11 +355,12 @@ def run():
         filas = [r for r in filas if r['orden'] in ORDER_IDS]
     log.info(f"{len(filas)} NC por conciliar | cobros desde: {COBROS_DESDE or 'sin definir'}"
              f"{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
+    odoo, hoy = OdooModelProxy(), ahora_cdmx().date()
+    cat = catalogos(odoo)
+    log.info(f"Diario {CFG['diario_cobro']}, metodo de salida y cuenta {CFG['puente']}: correctos")
     if not filas:
         db.close()
         return
-    odoo, hoy = OdooModelProxy(), ahora_cdmx().date()
-    cat = catalogos(odoo)
     en_revision = {p['mkp_order_id']: p['status'] for p in leer_en_lotes(
         db, f"SELECT mkp_order_id, status FROM {TBL_PAYMENTS} WHERE marketplace = %s "
             f"AND status IN {COBRO_EN_REVISION} AND mkp_order_id IN ({{marcas}})",

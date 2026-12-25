@@ -9,9 +9,11 @@ lo propio de las NC.
 Tabla: finance.mkp_refunds_{staging|prod}, la misma de Amazon y Walmart, con
 marketplace = 'TIKTOK' o 'COPPEL'. Una fila por devolucion:
     mkp_order_id          orden del marketplace
-    ml_claim_id           TikTok: return_id. Coppel: id del reembolso (uno por
-                          linea de la orden; order_refund_id es un UUID que no
-                          cabe, va en raw_json). CANCELADA = orden cancelada
+    ml_claim_id           TikTok: return_id. Coppel: id del reembolso, el que da
+                          Coppel en su API (no es un consecutivo nuestro): uno por
+                          linea de la orden. order_refund_id agrupa varias lineas
+                          y es un UUID que no cabe: va en raw_json y en el log de
+                          Odoo. CANCELADA = orden cancelada
     source_event          MKP_REFUND | ORDER_CANCELLED
     refund_amount         lo que se le devolvio al cliente: producto + envio
     ml_money_taken_date   fecha de la devolucion, hora de CDMX
@@ -20,6 +22,9 @@ ESTADOS
     DETECTED              la dejo 01; falta clasificar
     CLASSIFIED            tipo asignado; la toma 03
     PROCESSING            tomada por una corrida de 03
+    NC_POR_COMPLETAR      la red se corto mientras se escribia en Odoo: la NC puede
+                          existir, incluso publicada y sin timbrar. 03 la termina
+                          al empezar la siguiente corrida
     SIN_FACTURA_NI_NC     reembolso sin salida y sin factura: no lleva NC (F-76)
     NO_SO                 sin SO en Odoo 18. Nunca creamos la SO
     NO_INVOICE            la SO no tiene factura publicada con CFDI
@@ -71,6 +76,7 @@ ACCOUNT_DEV_TRANSITO = '107.06.001'
 ACCOUNT_COSTO_VENTA = '501.01.001'
 ACCOUNT_REDONDEO = '704.23.001'
 ACCOUNT_IVA_COBRADO = '208.01.001'
+DIAS_AVISO = int(os.getenv('MKP_NC_DIAS_AVISO', '').strip() or '7')   # retenidas: aviso a Slack
 TOLERANCIA = 1.00            # por documento (playbook F-84 y F-87)
 
 REEVALUABLES = ('DETECTED', 'NO_SO', 'NO_INVOICE', 'ON_HOLD', 'CLASSIFIED', 'SIN_FACTURA_NI_NC')
@@ -96,6 +102,20 @@ def leer_en_lotes(db, sql, valores, extra=(), lote=1000):
 
 def sr(odoo, modelo, dominio, campos, **kw):
     return odoo.execute_kw(modelo, 'search_read', [dominio], dict(fields=campos, **kw))
+
+
+def lineas_incompletas(raw):
+    """Motivo si el detalle por pieza de un reembolso no es confiable; None si lo es.
+    Con el detalle a medias la NC saldria como bonificacion (C) o por menos."""
+    lineas = raw.get('lineas') or []
+    if not lineas:
+        return 'el reembolso no trae el detalle de piezas'
+    if any(l['entera'] is None for l in lineas):
+        return 'falta el precio de venta de una pieza'
+    suma = round(sum(a_float(l['importe']) for l in lineas), 2)
+    if abs(suma - a_float(raw['producto'])) > 0.02:
+        return f"las piezas suman {suma:,.2f} y el reembolso es de {a_float(raw['producto']):,.2f}"
+    return None
 
 
 def causa_corta(causa):

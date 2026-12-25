@@ -15,7 +15,7 @@ Los mismos cinco scripts sirven para las dos fuentes; Kestra pone `MKP=TIKTOK` o
 | `04_conciliacion_mkp_nc.py` | Concilia la NC con su factura o con el reverso del cobro | Odoo y MySQL |
 | `05_retornos_mkp.py` | Reclasifica el producto que regresó y cierra la 107.06.001 | Odoo |
 | `migrations/001_…sql` (solo en `test/`) | Agrega `MKP_REFUND` a `mkp_refunds_*.source_event` | Aplicada en staging. **Falta en producción** |
-| `test_mkp_nc.py` (solo en `test/`) | 36 pruebas sin red | — |
+| `test_mkp_nc.py` (solo en `test/`) | 62 pruebas sin red | — |
 
 Los estados y las causas de espera están en los encabezados de `_mkp_nc_common.py`, `02`, `03` y `04`.
 
@@ -27,12 +27,25 @@ Los estados y las causas de espera están en los encabezados de `_mkp_nc_common.
 | **B** | Con salida y se devolvió el precio completo | DEV | 402.01.001 | 107.06.001; el retorno la cierra |
 | **C** | Con salida y se devolvió solo una parte | BON | 402.01.002 | Sin costo |
 
-- **Una NC por devolución**, referencia `AUTONC:<orden>:<devolución>`. En TikTok la devolución es el `return_id`; en Coppel, el `id` del reembolso (uno por línea de la orden). En una orden cancelada, `CANCELADA`.
+- **Una NC por devolución**, referencia `AUTONC:<orden>:<devolución>`. En TikTok la devolución es el `return_id`; en Coppel, el `id` del reembolso, que da Coppel en su API (uno por línea de la orden). No se usa `order_refund_id`: agrupa varias líneas en 149 casos y es un UUID que no cabe en la columna. Queda en `raw_json` y en el mensaje de Odoo. En una orden cancelada, `CANCELADA`.
 - **La emitimos nosotros**, con relación 01 al UUID de la factura, y con su impuesto, CxC y receptor. Queda ligada a la línea de la SO.
 - **Importe:** lo que se le devolvió al cliente. El cupón de TikTok no va en la NC.
 - **Reverso del cobro**, con fecha de la NC: Dr CxC / Cr 102.03.010 (TikTok, diario TTK) o 102.03.009 (Coppel, diario CPL). Si hubo cupón: Dr 403.01.004 y 208.01.001 / Cr 102.03.010, referencia `AUTOCUPONREV:`.
 - **Venta que no se cobró:** la NC va contra la factura sin base de efectivo; no nacen CBMX.
 - **Retorno:** `AUTORET:<retorno>`, Dr 205.06.003 / Cr 107.06.001. Diferencia de costo de hasta $1.00: `AUTORETAJ:<retorno>` contra 501.01.001.
+
+## Si la red se corta mientras se escribe
+
+- **Corte al crear o publicar la NC:** la fila queda en `NC_POR_COMPLETAR` y Slack avisa de que puede haber una NC publicada sin timbrar, con su límite de 72 h. La siguiente corrida empieza por ahí: termina y timbra la NC publicada, o borra el borrador y la rehace. Una corrida que muere queda igual, pasadas 6 h.
+- **Corte al registrar el reverso del cobro:** antes de crear un pago se busca uno con el nombre de la NC. Si existe y no la salda, no se crea otro (`REVERSO_SIN_CONFIRMAR`) y se avisa.
+- **Corte al conciliar un retorno:** el `AUTORET` que quedó abierto se vuelve a conciliar.
+
+## Lo que se retiene
+
+- 02 deja `devoluciones_retenidas_*.csv` con cada devolución y su causa.
+- 03 manda a Slack un resumen por causa de lo que lleva más de 7 días sin NC (`MKP_NC_DIAS_AVISO`).
+- **Detalle por pieza incompleto** (`LINEAS_INCOMPLETAS`): si falta el detalle, un precio de venta o las piezas no suman lo devuelto, no se emite. Hoy no hay ningún caso.
+- **NC manual que nombra la orden o la SO** en su texto o en sus líneas, sin estar ligada: `NC_MANUAL_PREVIA`. En la copia de Odoo, las 65 NC manuales de estos equipos sí están ligadas.
 
 ## Lo que hay que saber de los datos
 
@@ -56,36 +69,42 @@ Los estados y las causas de espera están en los encabezados de `_mkp_nc_common.
 
 ## Pruebas del 24-dic-2026
 
-**Odoo de pruebas (copia del 7-dic), sin timbrar.** 18 NC: 10 de TikTok y 8 de Coppel, con sus asientos revisados.
+**Odoo de pruebas (copia del 7-dic), sin timbrar.** 23 NC: 15 de TikTok y 8 de Coppel, con sus asientos revisados.
 
 | Prueba | Resultado |
 |---|---|
-| Tipos A, B y C, en TikTok y en Coppel | Diario, cuentas, IVA y costo correctos. Las dos A y la C de Coppel son casos armados: no hay reales con factura en la copia |
+| Tipos A, B y C, en TikTok y en Coppel | Diario, cuentas, IVA y costo correctos. Las tres A y la C de Coppel son casos armados: no hay reales con factura en la copia |
 | Facturas con impuesto 38 y con impuesto 39 | La NC lleva el de su factura |
 | Dos devoluciones de la misma factura; una pieza de dos | Cada NC toma su línea; el total no pasa de la factura |
 | Segunda corrida, y otra devolución de una factura ya acreditada | No crea nada |
 | Corrida cortada antes de guardar en MySQL | La siguiente adopta la NC |
+| Corte de red provocado después de publicar | Quedó `NC_POR_COMPLETAR`; la siguiente corrida la ligó y la terminó |
+| Corte de red provocado con el borrador creado | La siguiente corrida borró el borrador |
+| Dos piezas del mismo producto | Cada una a su línea de la SO |
+| Pago de reverso que existe y no salda la NC | Dos corridas, ningún pago nuevo |
+| `AUTORET` publicado sin conciliar | La siguiente corrida lo concilió |
+| NC parcial contra una factura con impuesto 39 | Sin CBMX. Al cobrar el resto nace uno solo, por el IVA de lo cobrado |
 | Venta no cobrada | Conciliada con su factura, sin CBMX |
 | Venta cobrada, con y sin cupón (cobros registrados a mano con el formato de `mkp_payments_flow`) | Reverso contra la cuenta puente; con impuesto 39, CBMX de ida y de vuelta |
-| Retornos | 8 reclasificados; la segunda corrida no repite ninguno |
+| Retornos | 10 reclasificados; la segunda corrida no repite ninguno |
 | Retorno anterior a la factura (SO10377695) | Conciliado contra la factura; quedan $575.85 de diferencia de costo, los que documenta el playbook 4.5.1 |
 
 **Sin probar:** el timbrado (PAC) y Kestra.
 
 ## Corrida en seco del 24-dic-2026
 
-Devoluciones de octubre a diciembre (fuentes de producción), contra la copia de Odoo del 7-dic. 760 revisadas, 0 errores. No incluye las 15 devoluciones reales que ya tenían NC de las pruebas de arriba.
+Devoluciones de octubre a diciembre (fuentes de producción), contra la copia de Odoo del 7-dic. 757 revisadas. No incluye las 18 devoluciones reales que ya tenían NC de las pruebas de arriba.
 
 | Resultado | TikTok | Coppel |
 |---|---|---|
-| **Se emitiría, octubre y noviembre** | 179 · $315,935.61 | 290 · $924,156.17 |
-| **Se emitiría, diciembre** | 105 · $181,118.91 | 152 · $463,122.16 |
+| **Se emitiría, octubre y noviembre** | 177 · $312,638.96 | 290 · $924,156.17 |
+| **Se emitiría, diciembre** | 104 · $176,080.91 | 152 · $463,122.16 |
 | `TOTAL_DISTINTO` | 5 · $6,225.09 | — |
 | `CXC_INCORRECTA` | — | 2 · $5,977.00 |
 | La copia no tiene la SO, la salida o la factura (posteriores al 7-dic) | 16 · $28,816.90 | 11 · $28,876.00 |
 
-- En total, 726 NC por $1,884,332.85: 717 tipo B, 9 tipo C y ninguna A.
-- 724 coinciden con lo devuelto a ±$0.05. En 2 la NC sale $199 abajo: el 1a1 no facturó el envío, y lo que no se facturó no se acredita.
+- En total, 723 NC por $1,875,998.20: 714 tipo B, 9 tipo C y ninguna A.
+- 721 coinciden con lo devuelto a ±$0.05. En 2 la NC sale $199 abajo: el 1a1 no facturó el envío, y lo que no se facturó no se acredita.
 
 **En producción, con el límite del 1-dic,** serían unas 284 NC por ~$702,000: TikTok 121 y Coppel 163. Es un cálculo con las réplicas de Odoo en MySQL; la cifra exacta la da la corrida en seco en Kestra.
 
@@ -136,11 +155,14 @@ Con la NC, la factura queda `reversed` y la SO vuelve a `to invoice`. `01_mkp_bi
 5. **Diferencia de costo mayor a $1.00** entre el retorno y la factura: la 205.06.003 y la 107.06.001 quedan abiertas por el mismo importe. ¿Se cierran una contra la otra (Dr 205.06.003 / Cr 107.06.001)?
 6. **Cobro y reembolso en la misma liquidación de TikTok:** la NC va contra la factura, sin registrar cobro ni reverso, porque TikTok no pagó nada. En Amazon se registran los dos. ¿Está bien?
 7. **Histórico:** ¿desde qué fecha se emiten? El flujo está limitado al 1-dic.
+8. **Cupón de ventas pagadas antes del arranque de los cobros:** no hay asiento de cupón que revertir. ¿El reverso va completo contra la cuenta puente, o se registra también la baja del cupón?
 
 ## Límites conocidos
 
 - **Sin flujo de cobros, las NC de ventas pagadas quedan abiertas** (`COBRO_SIN_REGISTRAR`) y salen en `nc_sin_conciliar_*.csv`.
-- **Reembolso parcial en la misma liquidación que la venta:** TikTok paga solo la diferencia. La NC se concilia con la factura y el resto queda por cobrar; el flujo de cobros lo retiene como `CON_ABONOS`. Son pocas (tipo C, 9 de octubre a diciembre). Hay que ajustarlo en el flujo de cobros.
+- **Reembolso parcial en la misma liquidación que la venta:** TikTok paga solo la diferencia. La NC se concilia con la factura y el flujo de cobros salda el resto, con el cupón neto de lo que recuperó TikTok. Por eso aquí no se revierte cupón. En los 15 casos desde abril, lo pagado es `(pagado − devuelto) + (cupón − cupón devuelto)`, al centavo.
+- **Venta con cupón pagada antes del arranque de los cobros:** su cupón entró en el depósito global. La NC espera (`CUPON_EN_DEPOSITO_GLOBAL`), pregunta 8.
+- **Reembolso de solo envío:** se retiene (`SOLO_ENVIO`). No hay ninguno.
 - **Una orden con dos devoluciones se revierte cuando el marketplace descontó las dos.**
 - **Coppel depende del reporte de pagos que carga Finanzas.** El último cargado es el del 24-nov: sin los de diciembre, las NC de diciembre esperan (`VENTA_POR_PAGAR`).
 - **El 11 de Amazon no filtra por equipo** al conciliar la 107.06.001: podría cerrar una NC de aquí con su retorno. El asiento es el mismo y no se duplica.
