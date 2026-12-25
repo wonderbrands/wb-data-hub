@@ -83,7 +83,9 @@ def elegir_so(candidatas, compra):
 
 
 def clasificar(r, so_de, retornos):
-    c = {'status': 'CLASSIFIED', 'tipo': None, 'alcance': None, 'salida': None, 'retorno': None,
+    # La C no se deduce de ningun dato: se conserva aunque la fila quede retenida.
+    es_c = r['devolucion'] in TIPO_C or r.get('refund_type') == 'C'
+    c = {'status': 'CLASSIFIED', 'tipo': 'C' if es_c else None, 'alcance': None, 'salida': None, 'retorno': None,
          'motivo': '', 'so': None}
     candidatas = so_de.get(r['mkp_order_id'])
     if not candidatas:
@@ -95,8 +97,8 @@ def clasificar(r, so_de, retornos):
         return c
     salida, retorno = bool(so['effective_date']), so['id_odoo'] in retornos
     c.update(so=so['name'], salida=salida, retorno=retorno, alcance='PARTIAL')
-    if r['devolucion'] in TIPO_C or r.get('refund_type') == 'C':
-        c.update(tipo='C', motivo='bonificacion, por lista WM_NC_TIPO_C')
+    if es_c:
+        c.update(motivo='bonificacion, por lista WM_NC_TIPO_C')
     elif not salida:
         c.update(tipo='A', alcance='TOTAL', motivo=f"SO {so['state']} sin salida de almacen")
         if retorno:

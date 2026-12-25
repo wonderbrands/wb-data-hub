@@ -12,7 +12,7 @@
 | `03_loader_wm_credit_notes.py` | Crea, publica y timbra la NC, sin conciliar | Odoo y MySQL |
 | `04_conciliacion_wm_nc.py` | Concilia la NC con su factura si Walmart no pagó la venta, o con el reverso del cobro si la pagó (apagado, ver abajo) | Odoo y MySQL |
 | `05_retornos_wm.py` | Reclasifica el producto que regresó y cierra la 107.06.001. Reporta lo que salió, regresó y sigue sin factura | Odoo |
-| `test_nc_wm.py` (solo en `test/`) | 32 pruebas, con Odoo y MySQL simulados | — |
+| `test_nc_wm.py` (solo en `test/`) | 38 pruebas, con Odoo y MySQL simulados | — |
 | `flows/…/walmart/wm_credit_notes_flow.yml` | Flujo, encadenado al término de `wm_payments_flow` (cobros) | — |
 | `migrations/001_…sql` (solo en `test/`) | Agrega `WM_RETURN` a `mkp_refunds_*.source_event` | Aplicada en staging (17-dic) y prod (23-dic) |
 
@@ -36,10 +36,10 @@ Los estados y las causas están en los encabezados de `_wm_nc_common.py` y `03`.
 ## Si algo se corta
 
 - **Corte de red al escribir la NC:** la fila queda en `NC_POR_COMPLETAR`. La siguiente corrida empieza por ahí, aunque se haya lanzado con otros `order_ids`: termina la NC publicada y la timbra, o borra el borrador y la vuelve a emitir.
-- **Sin timbrar:** se reintenta en cada corrida dentro de las 72 h, y antes se revisa que la factura siga vigente. Causas: `TIMBRADO_FALLIDO` (el PAC), `TIMBRADO_RETENIDO` (la factura está en cancelación o hay un doble) y `TIMBRADO_VENCIDO` (lo atiende Finanzas).
-- **Tres fallos seguidos** detienen la corrida. `max_nc` cuenta toda NC que se empezó a escribir.
+- **Sin timbrar:** se reintenta en cada corrida dentro de las 72 h, y antes se revisa que la factura siga vigente. Causas: `TIMBRADO_FALLIDO` (el PAC la rechazó por su contenido; no frena a las demás), `TIMBRADO_SIN_RESPUESTA` (no hubo servicio), `TIMBRADO_RETENIDO` (la factura está en cancelación o hay un doble) y `TIMBRADO_VENCIDO` (lo atiende Finanzas).
+- **Tres fallos seguidos** al crear NC detienen la creación. Tres timbrados pendientes seguidos sin respuesta hacen que ese día no se creen NC nuevas. En los dos casos 04 y 05 sí corren. `max_nc` cuenta toda NC que se empezó a escribir.
 - **`NC_DUPLICADA`:** hay dos NC con la misma referencia. No se toca ninguna hasta que alguien cancele la que sobra.
-- **Costo tipo A y retornos a medio conciliar:** 03 y 05 los retoman solos.
+- **Costo tipo A y retornos a medio conciliar:** 03 y 05 los retoman solos. Si un `AUTORET` no encuentra contra qué conciliar, sale en `retornos_wm_pendientes_*.csv` como `AUTORET_SIN_CONTRAPARTIDA`.
 - **Slack, en cada corrida:** las NC a medias o sin timbrar, y un resumen por causa de lo retenido con más de 7 días (`WM_NC_DIAS_AVISO`).
 
 ## Conciliación (04)
@@ -163,6 +163,9 @@ Total: **$4,663.44**. Se lanza con esos cuatro pedidos en `order_ids` y `max_nc 
 2. Corrida en seco en producción (`dry_run = true`), con CSV para Finanzas. Es la única que lee el Odoo real.
 3. Visto bueno de Finanzas y piloto (arriba). Verificar cada CFDI en el SAT.
 4. Encender el trigger del flujo (`disabled: false`) y poner `dry_run` en `false`, por PR. **El trigger depende de `wm_payments_flow`:** mientras los cobros sigan apagados, las NC solo salen a mano. Para tenerlas automáticas antes que los cobros, ese PR debe apuntar el `flowId` a `wm_billing_flow` y regresarlo al encender los cobros.
+   - **Solo arranca si los cobros terminaron bien y no corrieron en seco** (`when` sobre la salida `en_seco` de `wm_payments_flow`). Falta verlo funcionar en Kestra: la primera vez, lanzar los cobros en seco y confirmar que las NC no arrancan.
+   - Una corrida manual de cobros con `dry_run = false`, aunque sea de un solo pedido, sí lanza las NC de todos los pedidos.
+   - **Si los cobros fallan, ese día no hay NC ni se retimbra lo pendiente.** Con alguna NC sin timbrar, lanzar `wm_credit_notes_flow` a mano ese mismo día: el SAT da 72 h.
 5. Encender FI y globales cuando Finanzas responda (`WM_NC_SOBRE_FI`, `WM_NC_SOBRE_GLOBAL`).
 6. Abrir octubre y noviembre, y después abril a septiembre (`WM_NC_EMITIR_DESDE`).
 7. Encender los reversos cuando arranquen los cobros, con `WM_NC_REVERSO_DESDE` = primer corte de los cobros.

@@ -114,6 +114,8 @@ triggers:
   # Despues de los cobros, no de la facturacion: 04 tiene que ver que facturas ya
   # estan cobradas y los dos escriben en WMT. OJO: con wm_payments_flow apagado
   # este trigger nunca se dispara (README, "Para encenderlo").
+  # when: solo si los cobros NO corrieron en seco. Lee la salida en_seco de
+  # wm_payments_flow; si no se puede evaluar, no se dispara.
   - id: despues_de_wm_payments
     type: io.kestra.plugin.core.trigger.Flow
     disabled: true          # se enciende con la autorizacion de produccion
@@ -123,6 +125,7 @@ triggers:
     dependsOn:
       - namespace: wonderbrands.financial.billing_processes.walmart
         flowId: wm_payments_flow
+        when: "{{ execution.outputs.en_seco == 'false' }}"
 
 errors:
   - id: slack_alert

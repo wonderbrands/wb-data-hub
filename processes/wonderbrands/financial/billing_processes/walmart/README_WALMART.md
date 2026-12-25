@@ -668,7 +668,7 @@ Si Finanzas cancela un pago WMT, regresar la fila a `PENDING` para que se vuelva
 
 El código no acepta un primer corte anterior al 16-dic-2026 en producción (`CORTE_MINIMO`).
 
-**Orden con las NC:** `wm_credit_notes_flow` también arranca al terminar `wm_billing_flow`. Con los dos encendidos, las NC tienen que depender de `wm_payments_flow` (`dependsOn`), no correr a la vez: necesitan saber qué facturas ya se cobraron y los dos escriben en WMT.
+**Orden con las NC:** `wm_credit_notes_flow` arranca al terminar `wm_payments_flow`, salvo que los cobros hayan corrido en seco (salida `en_seco`). Necesita saber qué facturas ya se cobraron y los dos escriben en WMT. Con las NC encendidas, una corrida manual de cobros con `dry_run = false` también las lanza.
 
 ## Pendientes vigentes (24-dic-2026)
 

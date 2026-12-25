@@ -27,6 +27,9 @@ REPORTE  retornos_wm_pendientes_<fecha>.csv
                     dos cajas de un kit, SO10428447)
   SIN_VALUACION     el retorno no genero asiento en la 205.06.003
   PERIODO_CERRADO   el retorno cae en un periodo cerrado
+  AUTORET_SIN_CONTRAPARTIDA  el AUTORET se publico y su 205.06.003 sigue abierta: no
+                    hay (o no alcanza) puente de la factura contra que conciliarla.
+                    Se reintenta en cada corrida; el importe es lo que falta
   DESPACHO_SIN_FACTURAR  el producto salio y regreso, y la venta sigue sin
                     factura mas de WM_NC_DIAS_SIN_FACTURA dias despues de la
                     devolucion. Se mira en Odoo, en todas las devoluciones sin NC
@@ -127,8 +130,9 @@ def cerrar_centavos(odoo, cfg, ids, retorno, so, fecha):
 
 
 def reclasificar(odoo, cfg, so, retorno, lineas):
-    """AUTORET de un retorno y conciliacion de su 205.06.003. Devuelve el texto. Se
-    puede repetir: el asiento se adopta por su ref y solo se concilia lo abierto."""
+    """AUTORET de un retorno y conciliacion de su 205.06.003. Devuelve (texto, saldo que
+    le queda abierto). Se puede repetir: el asiento se adopta por su ref y solo se
+    concilia lo abierto."""
     abiertas = [l for l in lineas if not l['reconciled']]
     contra_factura = not abiertas          # ya conciliado con la salida
     usar = abiertas or lineas
@@ -149,10 +153,12 @@ def reclasificar(odoo, cfg, so, retorno, lineas):
     # Tambien si no habia que conciliar: el corte pudo ser justo antes de este paso.
     centavos = cerrar_centavos(odoo, cfg, mias + contra, retorno, so, fecha) \
         if contra_factura and mias + contra else 0.0
-    if mias and not contra and not centavos:
-        return f"{total:,.2f} reclasificado; la {ACCOUNT_MERC_NO_ENVIADA} queda abierta"
+    saldo = round(sum(a_float(l['amount_residual']) for l in odoo.execute_kw(
+        'account.move.line', 'read', [mias], {'fields': ['amount_residual']})), 2) if mias else 0.0
+    if saldo > 0.005:
+        return f"{total:,.2f} reclasificado; la {ACCOUNT_MERC_NO_ENVIADA} queda abierta por {saldo:,.2f}", saldo
     return (f"{total:,.2f} reclasificado contra {'la factura' if contra_factura else 'el retorno'}"
-            f"{f'; {centavos:+.2f} a {ACCOUNT_COSTO_VENTA}' if centavos else ''}")
+            f"{f'; {centavos:+.2f} a {ACCOUNT_COSTO_VENTA}' if centavos else ''}"), 0.0
 
 
 def ligar_con_nc(odoo, cfg, so, retornos):
@@ -303,7 +309,13 @@ def run():
                                                importe=importe, dias=''))
                         sumar(causa, importe)
                         continue
-                    texto = 'RECLASIFICARIA' if DRY_RUN else reclasificar(odoo, cfg, so, p['name'], lineas)
+                    texto, abierto = ('RECLASIFICARIA', 0.0) if DRY_RUN else reclasificar(
+                        odoo, cfg, so, p['name'], lineas)
+                    if abierto:
+                        causa = 'AUTORET_SIN_CONTRAPARTIDA'
+                        pendientes.append(dict(base, causa=causa, retorno=p['name'], fecha=str(p['date_done'])[:10],
+                                               importe=abierto, dias=''))
+                        sumar(causa, abierto)
                     sumar('retornos retomados' if hecho else 'retornos reclasificados', importe)
                     log.info(f"{so['name']} {p['name']}: {texto} ({importe:,.2f})")
                 queda = ligar_con_nc(odoo, cfg, so, [p['name'] for p in retornos])

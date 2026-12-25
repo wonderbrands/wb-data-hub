@@ -69,6 +69,15 @@ class Clasificar(unittest.TestCase):
     def test_una_bonificacion_se_conserva(self):
         self.assertEqual(self.tipo('2026-12-01', False, previo='C'), ('CLASSIFIED', 'C'))
 
+    def test_una_bonificacion_retenida_sigue_siendo_c(self):
+        r = {'mkp_order_id': 'P', 'compra': None, 'devolucion': 'R1', 'source_event': 'WM_RETURN', 'refund_type': 'C'}
+        so = {'id_odoo': 1, 'name': 'SO1', 'state': 'sale', 'compra': None, 'effective_date': None}
+        for sos, status in (({}, 'NO_SO'), ({'P': [so, dict(so, name='SO2')]}, 'ON_HOLD')):
+            c = m02.clasificar(r, sos, set())
+            self.assertEqual((c['status'], c['tipo']), (status, 'C'))
+        with patch.object(m02, 'TIPO_C', {'R1'}):         # recien puesta en la lista
+            self.assertEqual(m02.clasificar(dict(r, refund_type=None), {}, set())['tipo'], 'C')
+
 
 class TipoYLigaEnOdoo(unittest.TestCase):
     def tipo(self, efectiva, retornos, por_hacer=()):
@@ -184,10 +193,20 @@ class Pagos(unittest.TestCase):
 class PiezasYDuplicadas(unittest.TestCase):
     FACTURA = {'id': 1, 'l10n_mx_edi_cfdi_uuid': 'U1'}
 
-    def piezas(self, reversed_entry, origen):
+    SUYAS = [{'product_id': [3, 'x'], 'sale_line_ids': [7], 'quantity': 2.0, 'price_total': 200.0}]
+
+    def piezas(self, reversed_entry, origen, producto=3, ventas=(7,), importe=100.0):
         nc = {'id': 9, 'ref': 'AUTONC:P:R1:1', 'reversed_entry_id': reversed_entry, 'l10n_mx_edi_cfdi_origin': origen}
-        odoo = odoo_falso({('account.move.line', 'search_read'): [{'product_id': [3, 'x'], 'quantity': 1.0}]})
-        return m03.piezas_acreditadas(odoo, [nc], self.FACTURA, 3)
+        odoo = odoo_falso({('account.move.line', 'search_read'): [{
+            'product_id': [producto, 'x'], 'quantity': 1.0, 'price_total': importe, 'sale_line_ids': list(ventas)}]})
+        return m03.piezas_acreditadas(odoo, [nc], self.FACTURA, self.SUYAS, 99)
+
+    def test_una_bonificacion_cuenta_como_pieza(self):
+        self.assertEqual(self.piezas([1, 'F'], '', producto=99), 1)
+        self.assertEqual(self.piezas([1, 'F'], '', producto=99, importe=200.01), 2)
+        self.assertEqual(self.piezas([1, 'F'], '', producto=99, ventas=()), 1)      # a medias, sin liga
+        self.assertEqual(self.piezas([1, 'F'], '', producto=99, ventas=(8,)), 0)    # de otro producto
+        self.assertEqual(self.piezas([2, 'G'], '', producto=99), 0)                 # de otra factura
 
     def test_nc_a_medias_cuenta(self):
         self.assertEqual(self.piezas([1, 'F'], ''), 1)
@@ -284,10 +303,20 @@ class Retimbrar(unittest.TestCase):
         return sigue, [(c.args[3] or '').split(':')[0] for c in act.call_args_list]
 
     def test_un_error_no_frena_a_las_demas(self):
-        self.assertEqual(self.retimbrar([Exception('red'), ('U', None)], 2), (True, ['TIMBRADO_FALLIDO', '']))
+        self.assertEqual(self.retimbrar([Exception('x'), ('U', None)], 2), (True, ['TIMBRADO_FALLIDO', '']))
 
-    def test_tres_fallos_seguidos_detienen(self):
-        self.assertEqual(self.retimbrar([(None, 'TIMBRADO_FALLIDO: x')] * 5, 5), (False, ['TIMBRADO_FALLIDO'] * 3))
+    def test_solo_la_red_cuenta_como_fallo_seguido(self):
+        rechazo, red = (None, 'TIMBRADO_FALLIDO: CFDI40165'), (None, 'TIMBRADO_SIN_RESPUESTA: x')
+        self.assertEqual(self.retimbrar([rechazo] * 5, 5), (True, ['TIMBRADO_FALLIDO'] * 5))
+        self.assertEqual(self.retimbrar([red] * 5, 5), (False, ['TIMBRADO_SIN_RESPUESTA'] * 3))
+        self.assertEqual(self.retimbrar([Incierta('x')] * 5, 5), (False, ['TIMBRADO_SIN_RESPUESTA'] * 3))
+        self.assertTrue(self.retimbrar([red, red, rechazo, red, red], 5)[0])
+
+    def test_que_es_un_rechazo_y_que_es_falta_de_servicio(self):
+        for error, esperado in (("<Fault 2: 'CFDI40165 - connection'>", False), ("<Fault 2: 'Clave invalida'>", False),
+                                ('el timbrado termino sin UUID', False), ("<Fault 2: 'Read timed out'>", True),
+                                ('account.move.send.wizard.create: [WinError 10054]', True)):
+            self.assertIs(m03.sin_servicio(error), esperado, error)
 
     def test_fuera_de_72_horas_o_con_la_factura_en_cancelacion_no_timbra(self):
         self.assertEqual(self.retimbrar([], fecha='2026-01-01')[1], ['TIMBRADO_VENCIDO'])
@@ -297,7 +326,7 @@ class Retimbrar(unittest.TestCase):
 
 class Corrida(unittest.TestCase):
     """run() de 03 con procesar() simulado."""
-    def correr(self, resultados, tope=None):
+    def correr(self, resultados, tope=None, servicio=True):
         filas = [{'id': i, 'orden': f'P{i}', 'devolucion': 'R', 'linea': '1', 'source_event': 'WM_RETURN', 'motivo': '',
                   'fecha': datetime(2026, 12, 9), 'tipo': 'B', 'raw': {}, 'cantidad': 1, 'precio': 10.0, 'so': 'SO',
                   'ref': 'X'} for i in range(len(resultados))]
@@ -309,7 +338,8 @@ class Corrida(unittest.TestCase):
                 raise x[1]
             return 'ODOO_NC_POSTED', {}, {'id': 1, 'l10n_mx_edi_cfdi_uuid': False}
         finales = {}
-        with patch.multiple(m03, DRY_RUN=False, MAX_NC=tope, validar_entorno=lambda: None, get_db_connection=lambda: BD(),
+        with patch.multiple(m03, DRY_RUN=False, DO_STAMPING=not servicio, MAX_NC=tope, notify_slack=lambda t: None,
+                            retimbrar_pendientes=lambda *a: servicio, validar_entorno=lambda: None, get_db_connection=lambda: BD(),
                             OdooModelProxy=lambda: None, reset_stuck_processing=lambda db: None,
                             retomar_incompletas=lambda *a: None, cerrar_costos_a=lambda *a: None,
                             fetch_clasificadas=lambda db: filas, cargar_catalogos=lambda o: {'team': 1},
@@ -328,6 +358,9 @@ class Corrida(unittest.TestCase):
         mal = (True, Incierta('x'))
         self.assertEqual(len(self.correr([mal] * 6)), 3)
         self.assertEqual(len(self.correr([mal, mal, (True, None), mal, mal, (True, None)])), 6)
+
+    def test_sin_servicio_no_crea_ni_aborta(self):
+        self.assertEqual(self.correr([(True, None)] * 2, servicio=False), [])       # y run() termina sin excepcion
 
     def test_el_tope_cuenta_lo_que_se_empezo_a_escribir(self):
         retenida = (False, m03.NoEmitir('ON_HOLD', 'X: x'))
@@ -382,7 +415,7 @@ class Retornos(unittest.TestCase):
         so = {'name': 'SO1', 'partner_id': [1, ''], 'channel_order_reference': 'P'}
         with patch.object(m05, 'asiento', return_value=77) as self.asiento, \
                 patch.object(m05, 'puente_de_factura', return_value=contra):
-            m05.reclasificar(odoo, {'205': 205, '107': 107, '501': 501, 'diario': 1}, so, 'WH/DEV/1', [linea])
+            self.resultado = m05.reclasificar(odoo, {'205': 205, '107': 107, '501': 501, 'diario': 1}, so, 'WH/DEV/1', [linea])
         return [c.args[1] for c in self.asiento.call_args_list], odoo.hizo('reconcile')
 
     def test_retoma_la_conciliacion_que_falto(self):
@@ -392,6 +425,29 @@ class Retornos(unittest.TestCase):
     def test_retoma_los_centavos_que_faltaron(self):
         parcial = [{'amount_residual': -0.40, 'reconciled': False, 'debit': 0.0, 'credit': 100.40}]
         self.assertEqual(self.reclasificar([], [9], parcial)[0], ['AUTORET:WH/DEV/1', 'AUTORETAJ:WH/DEV/1'])
+
+    def test_autoret_sin_contrapartida(self):
+        abierta = [{'amount_residual': 100.0, 'reconciled': False, 'debit': 100.0, 'credit': 0.0}]
+        self.assertEqual(self.reclasificar([8], [], abierta)[1], [])
+        self.assertEqual(self.resultado[1], 100.0)
+
+    def test_autoret_sin_contrapartida_sale_en_pendientes(self):
+        fila = {'pedido': 'P', 'so': 'SO1', 'nc': 'RDEV/1', 'fecha': datetime(2026, 12, 1)}
+        so = {'id': 1, 'name': 'SO1', 'partner_id': [1, ''], 'channel_order_reference': 'P'}
+        odoo = odoo_falso({
+            ('res.company', 'search_read'): [{'sale_lock_date': False}], ('account.journal', 'search'): [1],
+            ('sale.order', 'search_read'): [so], ('account.move', 'search_read'): [],
+            ('stock.picking', 'search_read'): [{'id': 4, 'name': 'WH/DEV/1', 'date_done': '2026-12-05'}],
+            ('account.move.line', 'search_read'): [{'credit': 100.0, 'date': '2026-12-05'}]})
+        with patch.multiple(m05, DRY_RUN=False, ORDER_IDS=[], validar_entorno=lambda: None, get_db_connection=lambda: BD(),
+                            leer=lambda db, sql, p: [fila] if "'B'" in sql else [], OdooModelProxy=lambda: odoo,
+                            despachos_sin_facturar=lambda *a: [], fecha_bloqueo=lambda o: '2026-03-31',
+                            get_account_id=lambda *a: 1, por_reconciliar=lambda *a: set(),
+                            reclasificar=lambda *a: ('x', 100.0), ligar_con_nc=lambda *a: 0.0,
+                            escribir_pendientes=lambda p: self.__setattr__('pendientes', p)):
+            m05.run()
+        self.assertEqual([(p['causa'], p['retorno'], p['importe']) for p in self.pendientes],
+                         [('AUTORET_SIN_CONTRAPARTIDA', 'WH/DEV/1', 100.0)])
 
     def test_una_linea_intacta_no_son_centavos(self):
         intacta = [{'amount_residual': -0.40, 'reconciled': False, 'debit': 0.0, 'credit': 0.40}]

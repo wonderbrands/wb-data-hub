@@ -70,8 +70,10 @@ BLINDAJES (CLAUDE.md seccion 6)
   empieza por ahi (retomar_incompletas), sin filtro de fechas ni de pedidos: la NC
   publicada se termina y se timbra; un borrador se borra y se vuelve a emitir. Con
   mas de una NC de la misma ref (NC_DUPLICADA) no se toca ninguna.
-  Tres fallos seguidos (timbrado, red u Odoo) detienen la corrida. Cuenta para
-  WM_NC_MAX toda NC que se empezo a escribir.
+  Tres fallos seguidos al crear detienen la creacion. Cuenta para WM_NC_MAX toda
+  NC que se empezo a escribir. Al retimbrar lo de otras corridas solo cuentan los de
+  red (TIMBRADO_SIN_RESPUESTA): con tres, hoy no se crean NC nuevas, pero 04 y 05
+  corren. Una NC que el PAC rechaza por su contenido (TIMBRADO_FALLIDO) no frena.
   Slack, en cada corrida: NC a medias o sin timbrar, y lo retenido con mas de
   WM_NC_DIAS_AVISO dias, por causa.
 
@@ -137,6 +139,9 @@ MAX_FALLOS_SEGUIDOS = 3
 DIAS_AVISO = int(os.getenv('WM_NC_DIAS_AVISO', '7'))
 # Errores de red: no dicen que hizo Odoo. Un xmlrpc.client.Fault si: hizo rollback.
 ERRORES_RED = (OdooWriteUncertain, xmlrpc.client.ProtocolError, OSError)
+# Odoo contesto, pero lo que fallo fue su conexion con el PAC.
+PAC_SIN_SERVICIO = re.compile(r'time[d ]*out|conne(ct|x)ion|conexi[oó]n|HTTPS?Con|\b50[0234]\b|unavailable|no disponible',
+                              re.IGNORECASE)
 
 # En seco no se crea nada: las piezas que se acreditarian se recuerdan aqui
 # para que la siguiente devolucion de la misma linea las vea.
@@ -384,13 +389,25 @@ def es_contra(nc, factura):
     return not relacion or relacion == normalizar_uuid(factura['l10n_mx_edi_cfdi_uuid'])
 
 
-def piezas_acreditadas(odoo, ncs, factura, producto_id):
-    """Piezas de ese producto que nuestras NC ya acreditaron a la factura, solo
-    de esta SO (ncs son las de la SO)."""
+def piezas_acreditadas(odoo, ncs, factura, suyas, bonificacion_id):
+    """Piezas que nuestras NC ya acreditaron a la factura, solo de esta SO (ncs son
+    las de la SO). suyas: las lineas de la factura con el producto devuelto.
+    Una bonificacion (tipo C) lleva BON_SRV: su pieza la dice la linea de venta, y
+    cuantas son, el importe. Sin liga (NC a medias) cuenta para cualquier producto."""
     ids = [n['id'] for n in ncs if es_nuestra(n) and es_contra(n, factura)]
     lineas = sr(odoo, 'account.move.line', [('move_id', 'in', ids), ('display_type', '=', 'product')],
-                ['product_id', 'quantity']) if ids else []
-    return sum(a_float(l['quantity']) for l in lineas if l['product_id'] and l['product_id'][0] == producto_id)
+                ['product_id', 'quantity', 'price_total', 'sale_line_ids']) if ids else []
+    producto_id, ventas = suyas[0]['product_id'][0], {s for l in suyas for s in l['sale_line_ids']}
+    piezas = 0.0
+    for l in lineas:
+        producto = l['product_id'][0] if l['product_id'] else None
+        if producto == producto_id:
+            piezas += a_float(l['quantity'])
+        elif producto == bonificacion_id and (not l['sale_line_ids'] or not ventas or ventas & set(l['sale_line_ids'])):
+            de = next((x for x in suyas if set(x['sale_line_ids']) & set(l['sale_line_ids'])), suyas[0])
+            unitario = a_float(de['price_total']) / a_float(de['quantity'])
+            piezas += round(a_float(l['price_total']) / unitario, 2) if unitario else 1.0
+    return piezas
 
 
 def elegir_linea(odoo, db, r, so, cat):
@@ -449,7 +466,9 @@ def elegir_linea(odoo, db, r, so, cat):
     for l in sorted(mismo_precio, key=lambda x: x['id']):
         clave = (l['move_id'][0], l['product_id'][0])
         if clave not in usadas:
-            usadas[clave] = piezas_acreditadas(odoo, ncs, facturas[clave[0]], clave[1]) + EN_SECO.get((so['id'],) + clave, 0)
+            suyas = [x for x in del_sku if (x['move_id'][0], x['product_id'][0]) == clave]
+            usadas[clave] = (piezas_acreditadas(odoo, ncs, facturas[clave[0]], suyas, cat['bonificacion']['id'])
+                             + EN_SECO.get((so['id'],) + clave, 0))
         consumidas = min(usadas[clave], a_float(l['quantity']))
         usadas[clave] -= consumidas
         if a_float(l['quantity']) - consumidas >= r['cantidad'] - 0.001:
@@ -825,13 +844,23 @@ def procesar(odoo, db, r, cat, nc_sin_liga, fila):
     return 'ODOO_NC_POSTED', factura, nc
 
 
+def sin_servicio(error):
+    """True si no hubo respuesta del PAC. Un codigo del SAT (CFDI40165) es un rechazo
+    por el contenido de esa NC. timbrar() devuelve el Fault de Odoo como texto; sin
+    '<Fault', el corte fue entre este script y Odoo."""
+    if re.search(r'CFDI\d{5}', error) or error.startswith('el timbrado termino sin UUID'):
+        return False
+    return not error.startswith('<Fault') or bool(PAC_SIN_SERVICIO.search(error))
+
+
 def timbrar_si_falta(odoo, nc, etiqueta):
     """(uuid, causa). En pruebas el timbrado esta apagado."""
     uuid = nc['l10n_mx_edi_cfdi_uuid']
     if uuid or not DO_STAMPING:
         return normalizar_uuid(uuid), None
     uuid, error = timbrar(odoo, nc['id'], etiqueta)
-    return normalizar_uuid(uuid), None if uuid else f"TIMBRADO_FALLIDO: {str(error)[:400]}"
+    return normalizar_uuid(uuid), None if uuid else (
+        f"{'TIMBRADO_SIN_RESPUESTA' if sin_servicio(str(error)) else 'TIMBRADO_FALLIDO'}: {str(error)[:400]}")
 
 
 def retomar_incompletas(odoo, db):
@@ -866,7 +895,9 @@ def retomar_incompletas(odoo, db):
 def retimbrar_pendientes(odoo, db):
     """NC publicadas sin UUID (timbrado fallido en otra corrida). El SAT no
     timbra con mas de 72 h: las mas viejas las atiende Finanzas. Antes de timbrar se
-    vuelve a mirar la factura. Lo que siga sin timbre lo avisa avisar_sin_terminar()."""
+    vuelve a mirar la factura. Lo que siga sin timbre lo avisa avisar_sin_terminar().
+    False si no hay servicio: tres fallos de red seguidos. Un rechazo por contenido no
+    cuenta: se repetiria cada dia y frenaria a todas las demas."""
     limite, fallos = (ahora_cdmx() - timedelta(days=2)).strftime('%Y-%m-%d'), 0
     for r in leer_filas(db, "cfdi_uuid IS NULL AND odoo_refund_id IS NOT NULL AND status = 'ODOO_NC_POSTED'"):
         uuid = None
@@ -881,11 +912,13 @@ def retimbrar_pendientes(odoo, db):
                 if not nc['l10n_mx_edi_cfdi_uuid']:
                     revisar_vigencia(odoo, db, r['orden'], r['odoo_invoice_id'])
                 uuid, causa = timbrar_si_falta(odoo, nc, r['odoo_refund_name'])
-                fallos = 0 if uuid else fallos + 1
+                fallos = fallos + 1 if (causa or '').startswith('TIMBRADO_SIN_RESPUESTA') else 0
         except NoEmitir as e:
             causa = f"TIMBRADO_RETENIDO: {e.causa}"
         except Exception as e:
-            causa, fallos = f"TIMBRADO_FALLIDO: {str(e)[-400:]}", fallos + 1
+            de_red = isinstance(e, ERRORES_RED)
+            causa = f"{'TIMBRADO_SIN_RESPUESTA' if de_red else 'TIMBRADO_FALLIDO'}: {str(e)[-400:]}"
+            fallos = fallos + 1 if de_red else 0
         if causa:
             log.warning(f"{r['odoo_refund_name']}: {causa}")
         actualizar(db, r['id'], 'ODOO_NC_POSTED', causa, uuid=uuid)
@@ -936,14 +969,20 @@ def run():
     validar_entorno()
     db, odoo = get_db_connection(), OdooModelProxy()
     # Primero lo que otra corrida dejo a medias: lo que haya que rehacer entra en esta.
+    hay_servicio = True
     if not DRY_RUN:
         reset_stuck_processing(db)
         retomar_incompletas(odoo, db)
         cerrar_costos_a(odoo, db)
-        if DO_STAMPING and not retimbrar_pendientes(odoo, db):
-            avisar_sin_terminar(db)
-            raise Exception(f"{MAX_FALLOS_SEGUIDOS} timbrados fallidos seguidos: no se crea ninguna NC.")
+        if DO_STAMPING:
+            hay_servicio = retimbrar_pendientes(odoo, db)
     pendientes = fetch_clasificadas(db)
+    if not hay_servicio:
+        # Sin excepcion: 04 y 05 no dependen del PAC y tienen que correr.
+        texto = f"{MAX_FALLOS_SEGUIDOS} timbrados seguidos sin respuesta: hoy no se crean NC ({len(pendientes)} esperan)"
+        log.error(texto)
+        notify_slack(f":warning: NC Walmart: {texto}.")
+        pendientes = []
     log.info(f"{len(pendientes)} devolucion(es) "
              f"{'de WM_NC_ORDER_IDS' if ORDER_IDS else 'completadas desde ' + EMITIR_DESDE}"
              f" | tope: {MAX_NC or 'sin tope'} | timbrado: {'ENCENDIDO' if DO_STAMPING else 'APAGADO'}"
