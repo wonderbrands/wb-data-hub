@@ -158,7 +158,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_NC_ML') }}"
     payload: |
       {
         "text": "🚨 *¡Fallo en el traslado de CFDI de MeLi a diarios de terceros!* 🚨\n*Flujo:* `{{ flow.id }}`\n*ID Ejecución:* `{{ execution.id }}`\n*Fecha:* `{{ execution.startDate }}`\nRevisar el log de la línea que falló: puede haber quedado un documento en borrador (el log dice cuál). La siguiente corrida lo termina."

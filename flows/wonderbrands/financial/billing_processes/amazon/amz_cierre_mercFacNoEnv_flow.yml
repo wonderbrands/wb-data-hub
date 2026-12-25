@@ -61,7 +61,7 @@ tasks:
           DB_USER: "{{ vars.db_user }}"
           DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
           DB_NAME: "{{ vars.db_name }}"
-          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK_FACT_AMAZON') }}"
           KESTRA_EXECUTION_ID: "{{ execution.id }}"
         commands:
           - "python {{ vars.scripts }}/11_ajuste_cogs_205.py {{ inputs.mes }} {{ inputs.seco ? '--seco' : '' }}"
@@ -106,7 +106,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_FACT_AMAZON') }}"
     payload: |
       {
         "text": "🚨 *Fallo en el cierre mensual de la 205.06.003 (Amazon)* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"

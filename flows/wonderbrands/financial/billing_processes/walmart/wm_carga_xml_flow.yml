@@ -60,6 +60,6 @@ tasks:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_FACT_WALMART') }}"
     payload: |
       {"text": "🚨 Fallo la carga de XML de Walmart · {{ execution.id }}"}

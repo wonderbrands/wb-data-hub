@@ -56,7 +56,7 @@ tasks:
     then:
       - id: slack_alerta
         type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-        url: "{{ secret('SLACK_WEBHOOK') }}"
+        url: "{{ secret('SLACK_WEBHOOK_SISTEMA') }}"
         payload: |
           {
             "text": "🚨 *Kestra: sync o ejecuciones con problema* 🚨\n*git_sync_flows sin empezar en 60 min:* {% if fromJson(outputs.vida_sync.body).total == 0 %}SI (trigger bloqueado, apagado o worker huerfano){% else %}no{% endif %}\n*Ejecuciones vivas con mas de 6 h:* {{ fromJson(outputs.atoradas.body).total }} {% for e in fromJson(outputs.atoradas.body).results %}[{{ e.flowId }} {{ e.id }} {{ e.state.current }}] {% endfor %}\nNo mates ejecuciones de facturacion/cobros a mano. Ver docker/kestra-ops/README.md."
@@ -71,7 +71,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_SISTEMA') }}"
     payload: |
       {
         "text": "⚠️ *Fallo el vigilante de Kestra* ⚠️\n*Flujo:* {{ flow.id }}\n*ID de ejecucion:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\nRevisar secrets KESTRA_API_USER / KESTRA_API_PASS y la URL de la API."

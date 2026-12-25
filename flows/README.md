@@ -136,7 +136,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_FACT_ODOO') }}"   # según la carpeta, ver "Canales de Slack"
     payload: |
       {
         "text": "🚨 *Fallo en odoo_mi_nuevo_flow* 🚨\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
@@ -217,7 +217,35 @@ git diff --ignore-all-space --ignore-blank-lines origin/main origin/kestra-drift
 |---|---|
 | `GIT_USER` | Usuario de GitHub |
 | `GIT_TOKEN_WB_ORG` | Token con *Contents: Read and write* en `wb-data-hub` (respaldo + sync) |
-| `SLACK_WEBHOOK` | Alerta si la sincronización falla |
+| `SLACK_WEBHOOK_SISTEMA` | Alerta si la sincronización falla |
 
 En Kestra OSS los secrets se definen en el `.env` del servidor como `SECRET_<NOMBRE>` con el valor en
 base64 (`echo -n "valor" | base64 -w 0`) y requieren recrear el contenedor (`docker compose up -d`).
+
+---
+
+## Canales de Slack
+
+Cada carpeta usa su propio webhook, tanto en `errors` (`url`) como en `env`. En `env` la variable se
+sigue llamando `SLACK_WEBHOOK`, así los scripts no cambian:
+
+```yaml
+env:
+  SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK_FACT_AMAZON') }}"
+```
+
+| Carpeta (bajo `flows/wonderbrands/`) | Secret |
+|---|---|
+| `financial/billing_processes/amazon/` | `SLACK_WEBHOOK_FACT_AMAZON` |
+| `financial/billing_processes/mercadolibre/` | `SLACK_WEBHOOK_FACT_ML` |
+| `financial/billing_processes/walmart/` | `SLACK_WEBHOOK_FACT_WALMART` |
+| `financial/billing_processes/odoo/` | `SLACK_WEBHOOK_FACT_ODOO` |
+| `financial/credit_note_refund_processes/amazon/` | `SLACK_WEBHOOK_NC_AMAZON` |
+| `financial/credit_note_refund_processes/mercadolibre/` | `SLACK_WEBHOOK_NC_ML` |
+| `financial/credit_note_refund_processes/walmart/` | `SLACK_WEBHOOK_NC_WALMART` |
+| `shipping_labels/` | `SLACK_WEBHOOK_GUIAS` |
+| `etl/shopify/` | `SLACK_WEBHOOK_ETL` |
+| `system/` | `SLACK_WEBHOOK_SISTEMA` |
+
+Si creas una carpeta que no está en la tabla, define su secret en el `.env`, recrea Kestra **antes** de
+mergear y agrega la fila aquí.
