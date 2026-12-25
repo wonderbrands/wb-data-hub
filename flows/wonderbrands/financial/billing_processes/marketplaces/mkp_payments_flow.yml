@@ -39,6 +39,10 @@ inputs:
     values: ["retener", "aplicar"]
     defaults: "retener"
     displayName: "TikTok: si la factura ya incluye el cupón, retener el cobro o aplicarlo completo (decide Finanzas)"
+  - id: reintentar_errores
+    type: BOOL
+    defaults: false
+    displayName: "Volver a intentar los cobros que Odoo rechazó 3 veces (después de corregir la causa)"
 
 variables:
   repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
@@ -93,17 +97,27 @@ tasks:
           MKP_COBROS_DRY_RUN: "{{ inputs.dry_run ? '1' : '0' }}"
           MKP_COBROS_MAX: "{{ inputs.max_cobros }}"
           MKP_CUPON_FACTURADO: "{{ inputs.cupon_facturado }}"
+          MKP_COBROS_REINTENTAR: "{{ inputs.reintentar_errores ? '1' : '0' }}"
+          MKP_COPPEL_PREVIO: "coppel_previo.json"
           DESDE_TIKTOK: "{{ inputs.desde_tiktok ?? '' }}"
           DESDE_COPPEL: "{{ inputs.desde_coppel ?? '' }}"
         outputFiles:
           - "cobros_*.csv"
         commands:
-          # TikTok primero: no depende de que Finanzas haya dejado un archivo.
-          - MKP=TIKTOK MKP_COBROS_DESDE="$DESDE_TIKTOK" python {{ vars.scripts }}/03_mkp_miner_cobros.py
-          - MKP=TIKTOK MKP_COBROS_DESDE="$DESDE_TIKTOK" MKP_COBROS_CSV=cobros_tiktok.csv python {{ vars.scripts }}/04_mkp_loader_cobros.py
-          - python {{ vars.scripts }}/02_mkp_carga_pagos_coppel.py
-          - MKP=COPPEL MKP_COBROS_DESDE="$DESDE_COPPEL" python {{ vars.scripts }}/03_mkp_miner_cobros.py
-          - MKP=COPPEL MKP_COBROS_DESDE="$DESDE_COPPEL" MKP_COBROS_CSV=cobros_coppel.csv python {{ vars.scripts }}/04_mkp_loader_cobros.py
+          # Una fuente no frena a la otra: se corren las dos y, si algo falló, el
+          # flujo falla AL FINAL. Si falla la carga de Coppel, se aplica lo que ya
+          # estaba cargado. En seco, 02 deja lo que leyó en MKP_COPPEL_PREVIO para
+          # que 03 y 04 vean el corte nuevo.
+          - |
+            fallo=0
+            cobrar() {
+              MKP="$1" MKP_COBROS_DESDE="$2" python {{ vars.scripts }}/03_mkp_miner_cobros.py || return 1
+              MKP="$1" MKP_COBROS_DESDE="$2" MKP_COBROS_CSV="$3" python {{ vars.scripts }}/04_mkp_loader_cobros.py
+            }
+            cobrar TIKTOK "$DESDE_TIKTOK" cobros_tiktok.csv || fallo=1
+            python {{ vars.scripts }}/02_mkp_carga_pagos_coppel.py || fallo=1
+            cobrar COPPEL "$DESDE_COPPEL" cobros_coppel.csv || fallo=1
+            exit $fallo
 
 triggers:
   # 08:20 CDMX: mkp_billing_flow arranca a las 07:30 y tarda unos 25 minutos, así
@@ -115,7 +129,9 @@ triggers:
     disabled: true
     cron: "20 8 * * *"
     timezone: America/Mexico_City
-    recoverMissedSchedules: LAST
+    # NONE: al encenderlo no lanza un turno atrasado. No basta con quitar la línea,
+    # el valor por defecto de Kestra es ALL. Un turno perdido lo cubre el siguiente.
+    recoverMissedSchedules: NONE
 
 errors:
   - id: slack_alert

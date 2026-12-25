@@ -56,6 +56,19 @@ Variables:
     COPPEL_PAGOS_ARCHIVO, COPPEL_PAGOS_DRIVE_FOLDER, COPPEL_PAGOS_DRIVE_DIAS,
     GOOGLE_CREDS_JSON, DB_HOST/DB_USER/DB_PASSWORD
     MKP_COBROS_DRY_RUN=0  escribe en MySQL. Por defecto solo lee y valida
+    MKP_ENTORNO=prod      sin esto NUNCA escribe: la tabla es la real, no hay
+                          una de pruebas
+    MKP_COPPEL_PREVIO     cuando no escribe, archivo donde deja lo leido para
+                          que 03 y 04 en seco vean el corte nuevo
+
+Un archivo que no es un reporte de Coppel se ignora con aviso; uno que si lo es
+y no se puede leer se reporta y hace fallar la corrida AL FINAL, despues de
+cargar los demas.
+
+ARCHIVO CORREGIDO. Si Finanzas reemplaza un reporte con el mismo nombre, los
+renglones que ya no vienen se retiran en la misma transaccion, junto con su cobro
+si todavia no se aplico (RETIRADO). Si ya se aplico no se toca y se avisa. Si
+desaparece mas del 10% del archivo no se carga nada: parece otro reporte.
 """
 
 import os
@@ -70,10 +83,14 @@ from io import BytesIO
 from datetime import date, datetime, timedelta, timezone
 from collections import OrderedDict, defaultdict
 
-import mysql.connector
-from dotenv import load_dotenv
+os.environ.setdefault('MKP', 'COPPEL')
+_dir = os.path.dirname(os.path.abspath(__file__))
+if _dir not in sys.path:
+    sys.path.append(_dir)
 
-load_dotenv()
+from _mkp_common import ENTORNO, TBL_PAYMENTS, get_db_connection, notify_slack
+from _mkp_cobros import (COPPEL_PREVIO, DRY_RUN, SIN_ESCRITURA, ST_ALREADY_PAID, ST_DEVOLUCION, ST_PAGO_DOBLE,
+                         ST_RETIRADO, id_coppel)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s',
                     handlers=[logging.StreamHandler(sys.stdout)])
@@ -83,7 +100,8 @@ TABLA = 'somos_reyes.coppel_payment_report'
 ARCHIVO = (os.getenv('COPPEL_PAGOS_ARCHIVO') or '').strip()
 DRIVE_FOLDER = (os.getenv('COPPEL_PAGOS_DRIVE_FOLDER') or '14P2mEK3twJAko5Ralz3WTr3YmhAK8OhK').strip()
 DRIVE_DIAS = int(os.getenv('COPPEL_PAGOS_DRIVE_DIAS', '60'))
-DRY_RUN = os.getenv('MKP_COBROS_DRY_RUN', '1').strip().lower() not in ('0', 'false', 'no')
+ESCRIBE = ENTORNO == 'prod' and not DRY_RUN
+MAX_RETIRADAS = 0.10       # del archivo: mas que eso no es una correccion
 
 TBL_MARCAS = 'finance.mkp_sync_watermarks'
 MARCA_PREFIJO = 'COPPEL_PAGOS:'
@@ -102,6 +120,7 @@ COLUMNAS = OrderedDict([
 ])
 IMPORTES = [c for c in COLUMNAS.values() if c not in ('fecha_corte', 'pedido', 'comentarios')]
 
+# La tabla ya existe (dic-2026). Se deja como referencia; el flujo no la crea.
 DDL = f"""
 CREATE TABLE IF NOT EXISTS {TABLA} (
     id INT NOT NULL AUTO_INCREMENT,
@@ -128,6 +147,10 @@ CREATE TABLE IF NOT EXISTS {TABLA} (
 # =============================================================================
 NS = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
       'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'}
+
+
+class ArchivoAjeno(Exception):
+    """No es un reporte de pago de Coppel."""
 
 
 def _col(ref):
@@ -192,13 +215,15 @@ def a_fecha(valor):
 
 
 def a_num(valor):
-    valor = str(valor or '').replace('$', '').replace(',', '').strip()
-    if not valor:
+    texto = str(valor or '').replace('$', '').replace(',', '').strip()
+    if texto in ('', '-'):
         return 0.0
+    negativo = texto.startswith('(') and texto.endswith(')')      # formato contable
     try:
-        return round(float(valor), 2)
+        numero = round(float(texto.strip('()')), 2)
     except ValueError:
-        return 0.0
+        raise Exception(f"importe ilegible: '{valor}'")           # nunca se toma como cero
+    return -numero if negativo else numero
 
 
 def clasificar(f):
@@ -207,7 +232,7 @@ def clasificar(f):
         return None
     if 'DEUDA' in normalizar(f['pedido']) or 'DEUDA' in comentario:
         return 'DEUDA_COMISIONES'
-    if 'DEVOLUCION' in comentario or f['imp_contado'] < 0:
+    if f['imp_contado'] < 0 or (f['imp_contado'] and 'DEVOLUCION' in comentario):
         return 'DEVOLUCION'
     if 'EXCEDENTE' in comentario:
         return 'EXCEDENTE_RET3'
@@ -223,7 +248,7 @@ def interpretar(filas, nombre):
     inicio = next((i for i, f in enumerate(filas[:20])
                    if 'PEDIDO' in [normalizar(x) for x in f]), None)
     if inicio is None:
-        raise Exception(f"{nombre}: no se encontro el encabezado (columna PEDIDO).")
+        raise ArchivoAjeno(f"{nombre}: no tiene la columna PEDIDO.")
     encabezado = [normalizar(x) for x in filas[inicio]]
     faltan = [h for h in COLUMNAS if h not in encabezado]
     if faltan:
@@ -342,23 +367,55 @@ def marcar(db_conn, a):
 # CARGA
 # =============================================================================
 
-def cargar(db_conn, registros):
-    cur = db_conn.cursor()
-    cur.execute(DDL)
+def retirar_ausentes(cur, registros, nombre):
+    """Renglones que el archivo traia antes y ya no trae. Devuelve los avisos."""
+    llave = lambda r: (r['fecha_corte'], r['pedido'], r['tipo'], r['seq'])
+    vigentes = {llave(r) for r in registros}
+    cur.execute(f"SELECT id, fecha_corte, pedido, tipo, seq, imp_contado FROM {TABLA} WHERE archivo = %s",
+                (nombre[:255],))
+    antes = cur.fetchall()
+    ausentes = [r for r in antes if llave(r) not in vigentes]
+    if len(ausentes) > MAX_RETIRADAS * len(antes) and len(ausentes) > 5:
+        raise Exception(f"{nombre}: faltan {len(ausentes)} de los {len(antes)} renglones que ya tenia. No parece "
+                        f"una correccion; no se cargo. Si es otro reporte, subirlo con otro nombre.")
+    libres = SIN_ESCRITURA + (ST_DEVOLUCION, ST_PAGO_DOBLE)
+    avisos = []
+    for r in ausentes:
+        pid = id_coppel(r['fecha_corte'], r['pedido'], r['tipo'], r['seq'])
+        cur.execute(f"SELECT status FROM {TBL_PAYMENTS} WHERE marketplace = 'COPPEL' AND payment_id = %s FOR UPDATE",
+                    (pid,))
+        cobro = cur.fetchone()
+        if cobro and cobro['status'] not in libres + (ST_ALREADY_PAID, ST_RETIRADO):
+            avisos.append(f"{pid} ${r['imp_contado']:,.2f}: ya no viene en {nombre} y su cobro esta en "
+                          f"{cobro['status']}. No se toco: revisarlo en Odoo.")
+            continue
+        cur.execute(f"DELETE FROM {TABLA} WHERE id = %s", (r['id'],))
+        cur.execute(f"UPDATE {TBL_PAYMENTS} SET status = %s, processed_at = NOW(), error_log = %s "
+                    f"WHERE marketplace = 'COPPEL' AND payment_id = %s AND status IN "
+                    f"({', '.join(['%s'] * len(libres))})",
+                    (ST_RETIRADO, f"Ya no viene en {nombre}", pid) + libres)
+        avisos.append(f"{pid} ${r['imp_contado']:,.2f}: retirado, ya no viene en {nombre}.")
+    return avisos
+
+
+def cargar(db_conn, registros, nombre):
+    """Todo el archivo en una transaccion: entra completo o no entra."""
     columnas = ['fecha_corte', 'pedido', 'tipo', 'seq'] + IMPORTES + ['comentarios', 'archivo']
     actualizar = ', '.join(f"{c} = VALUES({c})" for c in IMPORTES + ['comentarios', 'archivo'])
     sql = (f"INSERT INTO {TABLA} ({', '.join(columnas)}) VALUES ({', '.join(['%s'] * len(columnas))}) "
            f"ON DUPLICATE KEY UPDATE {actualizar}")
-    # executemany arma un INSERT de varias filas por lote (una ida al RDS por
-    # lote en vez de una por fila). rowcount suma 1 por fila nueva y 2 por fila
-    # actualizada; las que no cambian suman 0.
-    afectadas = 0
-    for i in range(0, len(registros), 500):
-        cur.executemany(sql, [[r[c] for c in columnas] for r in registros[i:i + 500]])
-        afectadas += max(cur.rowcount, 0)
+    cur = db_conn.cursor(dictionary=True)
+    try:
+        avisos = retirar_ausentes(cur, registros, nombre)
+        for i in range(0, len(registros), 500):
+            cur.executemany(sql, [[r[c] for c in columnas] for r in registros[i:i + 500]])
         db_conn.commit()
-    cur.close()
-    return afectadas
+    except Exception:
+        db_conn.rollback()
+        raise
+    finally:
+        cur.close()
+    return avisos
 
 
 def reportar(registros):
@@ -391,55 +448,76 @@ def reportar(registros):
     log.info("Filas por tipo: " + ', '.join(f"{k} {v}" for k, v in sorted(tipos.items())))
 
 
-def conectar():
-    return mysql.connector.connect(host=os.getenv('DB_HOST'), user=os.getenv('DB_USER'),
-                                   password=os.getenv('DB_PASSWORD'))
-
-
 def procesar_archivo(db_conn, nombre, contenido):
+    """(registros, avisos)."""
     registros = interpretar(leer_xlsx(contenido), nombre)
     if not registros:
-        log.info(f"{nombre}: sin filas con importe.")
-        return
+        return [], [f"{nombre}: sin renglones con importe."]
     reportar(registros)
-    if DRY_RUN:
-        log.info("DRY RUN: no se escribio en MySQL.")
+    if not ESCRIBE:
+        return registros, []
+    avisos = cargar(db_conn, registros, nombre)
+    log.info(f"{TABLA}: {len(registros)} filas de {nombre}.")
+    return registros, avisos
+
+
+def guardar_previo(leidos):
+    """Lo leido y no guardado, para que 03 y 04 en seco lo tomen en cuenta."""
+    if not COPPEL_PREVIO:
         return
-    afectadas = cargar(db_conn, registros)
-    log.info(f"{TABLA}: {len(registros)} filas de {nombre}; rowcount de MySQL {afectadas} "
-             f"(1 por fila nueva, 2 por fila actualizada, 0 sin cambio).")
+    filas = [{'fecha_corte': str(r['fecha_corte']), 'pedido': r['pedido'], 'tipo': r['tipo'], 'seq': r['seq'],
+              'imp_contado': r['imp_contado'], 'total_a_pagar': r['total_a_pagar'], 'archivo': r['archivo']}
+             for registros in leidos.values() for r in registros]
+    with open(COPPEL_PREVIO, 'w', encoding='utf-8') as fh:
+        json.dump({'archivos': sorted(leidos), 'filas': filas}, fh)
+    log.info(f"En seco: {len(filas)} filas de {len(leidos)} archivo(s) en {COPPEL_PREVIO} para 03 y 04.")
+
+
+def origenes(db_conn):
+    """[(nombre, funcion que da el contenido, funcion que lo marca cargado)]."""
+    if ARCHIVO:
+        def local():
+            with open(ARCHIVO, 'rb') as fh:
+                return fh.read()
+        return [(os.path.basename(ARCHIVO), local, lambda: None)]
+    s, cuenta = sesion_drive()
+    archivos = listar_drive(s, cuenta)
+    marcas = ya_cargados(db_conn, archivos)
+    nuevos = [a for a in archivos if marcas.get(_marca(a)[0]) != _marca(a)[1]]
+    log.info(f"{len(archivos)} reporte(s) en la carpeta, {len(archivos) - len(nuevos)} ya cargado(s), "
+             f"{len(nuevos)} por cargar.")
+    return [(a['name'], lambda a=a: descargar_drive(s, a), lambda a=a: marcar(db_conn, a)) for a in nuevos]
 
 
 def main():
     log.info('=' * 82)
-    log.info(f"Carga del reporte de pago de Coppel -> {TABLA}{' (DRY RUN)' if DRY_RUN else ''}")
+    log.info(f"Carga del reporte de pago de Coppel -> {TABLA} | {ENTORNO.upper()}{'' if ESCRIBE else ' | SIN ESCRIBIR'}")
     log.info(f"Origen: {ARCHIVO or f'Drive {DRIVE_FOLDER} (ultimos {DRIVE_DIAS} dias)'}")
     log.info('=' * 82)
-    if ARCHIVO:
-        with open(ARCHIVO, 'rb') as fh:
-            contenido = fh.read()
-        db = None if DRY_RUN else conectar()
-        try:
-            procesar_archivo(db, os.path.basename(ARCHIVO), contenido)
-        finally:
-            if db:
-                db.close()
-        return
-
-    s, cuenta = sesion_drive()
-    archivos = listar_drive(s, cuenta)
-    db = conectar()
+    db = get_db_connection()
+    leidos, avisos, fallos = {}, [], []
     try:
-        marcas = ya_cargados(db, archivos)
-        nuevos = [a for a in archivos if marcas.get(_marca(a)[0]) != _marca(a)[1]]
-        log.info(f"{len(archivos)} reporte(s) en la carpeta, {len(archivos) - len(nuevos)} ya cargado(s), "
-                 f"{len(nuevos)} por cargar.")
-        for a in nuevos:
-            procesar_archivo(db, a['name'], descargar_drive(s, a))
-            if not DRY_RUN:
-                marcar(db, a)
+        for nombre, contenido, marcar_cargado in origenes(db):
+            try:
+                registros, nuevos = procesar_archivo(db, nombre, contenido())
+                avisos += nuevos
+                leidos[nombre] = registros
+                if ESCRIBE:
+                    marcar_cargado()
+            except (ArchivoAjeno, zipfile.BadZipFile) as e:
+                avisos.append(f"Archivo que no es un reporte de Coppel, se ignora: {nombre} ({e})")
+            except Exception as e:
+                fallos.append(f"{nombre}: {e}")
     finally:
         db.close()
+    if leidos and not ESCRIBE:
+        guardar_previo(leidos)
+    for a in avisos + fallos:
+        log.warning(a)
+    if (avisos or fallos) and ESCRIBE:
+        notify_slack(":warning: *Reporte de pago de Coppel*\n" + '\n'.join((fallos + avisos)[:20]))
+    if fallos:
+        sys.exit(1)
 
 
 if __name__ == '__main__':

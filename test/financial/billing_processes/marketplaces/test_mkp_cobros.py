@@ -8,16 +8,23 @@ una clase en memoria a la que se le inyectan fallos.
     ..\\..\\..\\..\\.venv\\Scripts\\python.exe test_mkp_cobros.py
 """
 import os
+import re
 import sys
+import json
+import shutil
 import socket
+import sqlite3
 import logging
+import tempfile
 import unittest
+import subprocess
 import importlib.util
 import xmlrpc.client
 from collections import Counter
 from datetime import date, datetime
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
+RAIZ = os.path.abspath(os.path.join(AQUI, *['..'] * 4))
 for _k in ('ODOO_URL', 'DB_HOST', 'ODOO_TEST_URL'):
     os.environ[_k] = 'https://simulado.invalid'
 os.environ.update(SLACK_WEBHOOK='', MKP_COBROS_DESDE='2026-12-01', MKP_COBROS_DRY_RUN='0')
@@ -51,11 +58,22 @@ def cargar(mkp, entorno='staging'):
 TK = cargar('TIKTOK')
 TK_PROD = cargar('TIKTOK', 'prod')
 CP = cargar('COPPEL')
+
+
+def cargar_02(entorno):
+    cargar('COPPEL', entorno)
+    spec = importlib.util.spec_from_file_location('c02', os.path.join(AQUI, '02_mkp_carga_pagos_coppel.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+C02, C02_PRUEBAS = cargar_02('prod'), cargar_02('staging')
 logging.disable(logging.CRITICAL)
 
 CXC, PUENTE, CENTAVOS, CUPON, IVA = 11, 3010, 704, 403, 208
 CTX = {'cxc': CXC, 'puente': PUENTE, 'centavos': CENTAVOS, 'cupon': CUPON, 'iva_cobrado': IVA,
-       'diario': 239, 'metodo': 89}
+       'diario': 239, 'metodo': 89, 'bloqueo': ''}
 
 
 class Odoo:
@@ -66,7 +84,7 @@ class Odoo:
         self.factura = dict(fac(total))
         self.pagos, self.moves, self.wiz, self.escrituras = [], [], {}, []
         self.al_cobro, self.fallo, self.despues = al_cobro, {}, False
-        self.con_cbmx, self.mover_fecha = al_cobro, None
+        self.con_cbmx, self.mover_fecha, self.mover_asiento, self.bloqueo = al_cobro, None, None, False
 
     def execute_kw(self, modelo, metodo, args, kwargs=None):
         clave = f'{modelo}.{metodo}'
@@ -82,7 +100,12 @@ class Odoo:
         memos = next(c[2] for c in args[0] if c[0] == 'memo')
         return [dict(p) for p in self.pagos if p['memo'] in memos and p['state'] != 'canceled']
 
+    def res_company_search_read(self, args, kw):
+        return [{c: self.bloqueo if c == 'user_tax_lock_date' else '1-01-01' for c in kw['fields']}]
+
     def account_move_read(self, args, kw):
+        if args[0][0] >= 5000:
+            return [dict(m) for m in self.moves if m['id'] == args[0][0]]
         return [dict(self.factura)]
 
     def account_payment_register_create(self, args, kw):
@@ -101,7 +124,8 @@ class Odoo:
         self.factura['amount_residual'] = resto
         self.pagos.append({'id': len(self.pagos) + 1, 'name': f'PTTK/{len(self.pagos) + 1}',
                            'memo': w['communication'], 'amount': w['amount'], 'state': 'paid',
-                           'date': self.mover_fecha or w['payment_date'], 'move_id': [self._move(lineas), '']})
+                           'date': self.mover_fecha or w['payment_date'], 'move_id': [self._move(lineas, state='posted',
+                                                  date=self.mover_asiento or w['payment_date']), '']})
 
     def _move(self, lineas, **k):
         self.moves.append(dict(k, id=5000 + len(self.moves), lineas=lineas))
@@ -138,11 +162,12 @@ def fac(total=1000.0, saldo=None, **k):
     return dict({'id': 1, 'name': 'INV/1', 'state': 'posted', 'ref': 'AUTOINV:SO1', 'invoice_origin': 'SO1',
                  'amount_total': total, 'amount_residual': total if saldo is None else saldo,
                  'payment_state': 'not_paid', 'l10n_mx_edi_cfdi_uuid': 'U', 'l10n_mx_edi_cfdi_sat_state': 'valid',
-                 'cuentas': {(CXC, '105.01.011 TIKTOK')}}, **k)
+                 'cuentas': {(CXC, '105.01.011 TIKTOK')}, 'nc': 0.0}, **k)
 
 
 def dato(cupon=0.0, envio=0.0, **k):
-    return dict({'sos': {'SO1'}, 'cupon': cupon, 'envio': envio, 'sin_orden': False, 'cobros': []}, **k)
+    return dict({'sos': {'SO1'}, 'cupon': cupon, 'envio': envio, 'sin_orden': False, 'cobros': [],
+                 'reembolsos': {}, 'devuelto': 0.0}, **k)
 
 
 def fila(monto=1000.0, pid='S1:O1'):
@@ -231,7 +256,7 @@ class Fuentes(unittest.TestCase):
 
     def test_coppel_solo_ventas_y_devoluciones(self):
         c = date(2026, 12, 1)
-        r = [dict(fecha_corte=c, pedido='A', tipo=t, seq=s, imp_contado=m, total_a_pagar=-5)
+        r = [dict(fecha_corte=c, pedido='A', tipo=t, seq=s, imp_contado=m, total_a_pagar=-5, archivo='x')
              for t, s, m in (('VENTA', 1, 10), ('VENTA', 2, 10), ('DEVOLUCION', 1, -10), ('EXCEDENTE_RET3', 1, 0))]
         p, _, notas = CP[1].leer_coppel(Cur(r), c)
         self.assertEqual([x['payment_id'] for x in p], ['2026-12-01:A', '2026-12-01:A:2', '2026-12-01:A:DEV'])
@@ -444,7 +469,7 @@ class Aplicacion(unittest.TestCase):
 class Corrida(unittest.TestCase):
     """run() con la base simulada: tope, detencion y pago doble en el lote."""
 
-    def correr(self, filas, odoo, tope=20, sin_factura=False):
+    def correr(self, filas, odoo, tope=20, sin_factura=False, abiertos=(), slack=None, notas=None):
         L, cerradas = TK[3], []
 
         class Db:
@@ -454,7 +479,10 @@ class Corrida(unittest.TestCase):
         cambios = {'validar_entorno': lambda: None, 'OdooModelProxy': lambda: odoo,
                    'cargar_contexto': lambda o: CTX, 'get_db_connection': Db,
                    'reabrir_cancelados': lambda o, d: [], 'leer_cola': lambda c, d: filas,
-                   'tomar': lambda d, f: True, 'cerrar': lambda d, f, e, n: cerradas.append((f['payment_id'], e)),
+                   'tomar': lambda d, f: True, 'leer_abiertos': lambda c, d: list(abiertos),
+                   'notify_slack': (slack if slack is not None else []).append,
+                   'cerrar': lambda d, f, e, n: (cerradas.append((f['payment_id'], e)),
+                                                 (notas if notas is not None else []).append(n)),
                    'leer_mysql': lambda c, l: {f['mkp_order_id']: dato() for f in l},
                    'leer_facturas': lambda o, d: {k: [] if sin_factura else [fac()] for k in d},
                    'MAX_COBROS': tope}
@@ -486,6 +514,384 @@ class Corrida(unittest.TestCase):
         self.assertEqual([e for _, e in r], ['ODOO_PAID', 'PAGO_DOBLE'])
         r = self.correr([fila(pid='S1:O1'), fila(pid='S2:O1')], Odoo(), tope=1)
         self.assertEqual(r, [('S1:O1', 'ODOO_PAID')])
+
+
+class PeriodoCerrado(unittest.TestCase):
+    def correr(self, o, **k):
+        return Aplicacion().correr(o, **k)
+
+    def test_no_se_paga_y_la_fila_espera(self):
+        for bloqueo in ('2026-12-07', '2026-12-31'):
+            o = Odoo()
+            o.bloqueo = bloqueo
+            estado, nota = self.correr(o)
+            self.assertEqual((estado, o.escrituras), ('PERIODO_CERRADO', []))
+            self.assertIn(bloqueo, nota)
+        self.assertIn('PERIODO_CERRADO', TK[1].ESPERA_CORTA)
+
+    def test_abierto_si_paga(self):
+        o = Odoo()
+        o.bloqueo = '2026-12-06'
+        self.assertEqual(self.correr(o)[0], 'ODOO_PAID')
+
+    def test_si_no_se_pueden_leer_los_bloqueos_no_se_escribe(self):
+        o = Odoo()
+        o.fallo = {'res.company.search_read': OSError('red')}
+        self.correr(o)
+        self.assertEqual(o.escrituras, [])
+
+    def test_asiento_en_otra_fecha_aunque_el_pago_diga_la_correcta(self):
+        o = Odoo()
+        o.mover_asiento = '2027-01-02'
+        estado, nota = self.correr(o)
+        self.assertEqual(estado, 'COBRO_REVISAR')
+        self.assertIn('2027-01-02', nota)
+
+    def test_cupon_en_otra_fecha(self):
+        o = Odoo(656.10)
+        crear = o.account_move_create
+        o.account_move_create = lambda a, k: (crear(a, k), o.moves[-1].update(date='2027-01-02'), o.moves[-1]['id'])[2]
+        self.assertEqual(self.correr(o, monto=729, d=dato(cupon=72.90))[0], 'COBRO_REVISAR')
+
+    def test_se_cierra_entre_el_pago_y_el_cupon(self):
+        o = Odoo(656.10)
+        o.fallo = {'account.move.create': xmlrpc.client.Fault(1, 'no')}
+        self.correr(o, monto=729, d=dato(cupon=72.90))
+        o.fallo, o.bloqueo = {}, '2026-12-31'
+        self.assertEqual(self.correr(o, monto=729, d=dato(cupon=72.90))[0], 'PERIODO_CERRADO')
+        self.assertEqual(o.escrituras, ['pago'])
+
+    def test_un_cobro_completo_se_cierra_aunque_el_periodo_ya_no_este_abierto(self):
+        o = Odoo(656.10)
+        self.correr(o, monto=729, d=dato(cupon=72.90))
+        o.bloqueo = '2026-12-31'
+        self.assertEqual(self.correr(o, monto=729, d=dato(cupon=72.90))[0], 'ODOO_PAID')
+
+
+class Retomar(unittest.TestCase):
+    def cupon_pendiente(self, facturas=None, despues=72.90):
+        o = Odoo(656.10)
+        o.fallo = {'account.move.create': xmlrpc.client.Fault(1, 'no')}
+        lectura = lambda: None if facturas is None else facturas + [dict(o.factura)]
+        a = Aplicacion()
+        self.assertEqual(a.correr(o, 729, dato(cupon=72.90), lectura())[0], 'ERROR')
+        o.fallo = {}
+        return a.correr(o, 729, dato(cupon=despues), lectura()), o
+
+    def test_cupon_que_cambia_entre_intentos(self):
+        for despues in (36.45, 0.0):
+            (estado, nota), o = self.cupon_pendiente(despues=despues)
+            self.assertEqual((estado, o.escrituras), ('COBRO_REVISAR', ['pago']))
+            self.assertIn('72.90', nota)
+
+    def test_refacturada(self):
+        original = fac(656.10, saldo=0, payment_state='reversed', id=9, name='INV/9')
+        (estado, _), o = self.cupon_pendiente(facturas=[original])
+        self.assertEqual((estado, o.escrituras), ('ODOO_PAID', ['pago', 'cupon']))
+
+
+class ReembolsoEnLaLiquidacion(unittest.TestCase):
+    """587172470412707373: factura 2,639.00, cupon 30.00; TikTok desconto 266.90
+    (263.90 del cliente y 3.00 de cupon) y pago 2,402.10."""
+
+    def dato(self, **k):
+        return dato(**dict({'cupon': 30.0, 'reembolsos': {'S1:O1': 266.90}, 'devuelto': 263.90}, **k))
+
+    def decidir(self, saldo=2375.10, nc=263.90, **k):
+        f = fac(2639.0, saldo=saldo, nc=nc, payment_state='partial')
+        return TK[3].decidir(fila(2402.10), self.dato(**k), [f], CXC)
+
+    def rechazo(self, texto, **k):
+        with self.assertRaises(TK[3].NoAplicar) as e:
+            self.decidir(**k)
+        self.assertIn(texto, str(e.exception))
+
+    def test_espera_la_nota_de_credito(self):
+        self.rechazo('REEMBOLSO_EN_LA_LIQUIDACION', saldo=2639.0, nc=0.0)
+
+    def test_con_la_nota_se_cobra_el_resto(self):
+        d = self.decidir()
+        self.assertEqual((d['pago'], d['centavos'], d['cupon']), (2375.10, 0, 27.0))
+
+    def test_la_nota_tiene_que_cubrir_la_diferencia(self):
+        self.rechazo('REEMBOLSO_EN_LA_LIQUIDACION', saldo=2539.0, nc=100.0)
+
+    def test_un_abono_que_no_es_nuestra_nota(self):
+        self.rechazo('CON_ABONOS', nc=0.0)
+
+    def test_sin_reembolso_en_esta_liquidacion(self):
+        self.rechazo('CON_ABONOS', reembolsos={'OTRO:O1': 266.90})
+
+    def test_descuento_que_no_se_explica(self):
+        self.rechazo('REEMBOLSO_SIN_EXPLICAR', devuelto=200.0)
+        self.rechazo('REEMBOLSO_SIN_EXPLICAR', devuelto=300.0)
+
+    def test_se_aplica_y_se_retoma(self):
+        o = Odoo(2639.0)
+        o.factura.update(amount_residual=2375.10, nc=263.90)
+        o.fallo = {'account.move.create': xmlrpc.client.Fault(1, 'no')}
+        a = Aplicacion()
+        self.assertEqual(a.correr(o, 2402.10, self.dato())[0], 'ERROR')
+        o.fallo = {}
+        self.assertEqual(a.correr(o, 2402.10, self.dato())[0], 'ODOO_PAID')
+        self.assertEqual(o.escrituras, ['pago', 'cupon'])
+        self.assertEqual(o.moves[1]['lineas'][0], (PUENTE, 27.0, 0.0))
+
+
+class Avisos(unittest.TestCase):
+    def test_pago_doble_del_miner_llega_a_slack_una_vez(self):
+        m, filas = CP[2], CP[1].clasificar([pago('A', 10, date(2026, 12, 1), 'x:A'),
+                                            pago('A', 10, date(2026, 12, 1), 'x:A:2')], date(2026, 12, 1))
+
+        class Db:
+            rowcount = 0
+            def cursor(self, **k): return self
+            def execute(self, *a): pass
+            def executemany(self, *a): pass
+            def commit(self): pass
+            def close(self): pass
+        r = m.guardar(Db(), filas, {})
+        self.assertEqual([('PAGO DOBLE' in a, 'x:A:2' in a) for a in r['avisos']], [(True, True)])
+        ya = {f['payment_id']: {'id': 1, 'amount': 10, 'status': f['status']} for f in filas}
+        self.assertEqual(m.guardar(Db(), filas, ya)['avisos'], [])
+
+    def test_abiertos_en_slack_y_csv_aunque_no_haya_cola(self):
+        abiertos = [dict(fila(pid=f'S:{e}'), status=e, error_log='causa') for e in
+                    ('PAGO_DOBLE', 'COBRO_REVISAR', 'NO_INVOICE')]
+        slack, ruta = [], os.path.join(tempfile.mkdtemp(), 'r.csv')
+        TK[3].REPORTE_CSV = ruta
+        try:
+            Corrida().correr([], Odoo(), abiertos=abiertos, slack=slack)
+        finally:
+            TK[3].REPORTE_CSV = ''
+        with open(ruta, encoding='utf-8-sig') as fh:
+            texto = fh.read()
+        shutil.rmtree(os.path.dirname(ruta))
+        for e in ('PAGO_DOBLE', 'COBRO_REVISAR', 'NO_INVOICE'):
+            self.assertIn(f'1 {e}', slack[0])
+            self.assertIn(f'S:{e}', texto)
+
+    def test_tope_de_intentos(self):
+        L = TK[3]
+        self.assertEqual(L.nota_de_error({'error_log': None}, 'x'), 'INTENTO 1/3 | x')
+        self.assertEqual(L.nota_de_error({'error_log': 'INTENTO 2/3 | y'}, 'x'), 'INTENTO 3/3 | x')
+        self.assertEqual(L.causa_de('MONTO_DIFF', 'INTENTO 1/3 | CUPON_FACTURADO: x'), 'MONTO_DIFF / CUPON_FACTURADO')
+        o, notas = Odoo(), []
+        o.fallo = {'account.payment.register.create': xmlrpc.client.Fault(1, 'no')}
+        Corrida().correr([dict(fila(), status='ERROR', error_log='INTENTO 2/3 | y')], o, notas=notas)
+        self.assertTrue(notas[0].startswith('INTENTO 3/3 | '))
+
+
+class FuentesCorregidas(unittest.TestCase):
+    def test_statement_de_noviembre_pagado_en_diciembre(self):
+        F = Fuentes()
+        _, avisos, _ = F.leer(F.st(revenue_amount=150, statement_time=datetime(2026, 11, 30, 12)))
+        self.assertIn('Data los complete', avisos[0])
+        _, avisos, _ = F.leer(F.st(revenue_amount=150, payment_time=datetime(2026, 12, 1, 3)))    # 30-nov en CDMX
+        self.assertFalse([a for a in avisos if 'complete' in a])
+
+    def leer(self, *filas):
+        base = dict(tipo='VENTA', seq=1, total_a_pagar=0, archivo='viejo.xlsx')
+        return CP[1].leer_coppel(Cur([dict(base, **f) for f in filas]), date(2026, 12, 1))
+
+    def test_devolucion_en_cero_no_ocupa_el_lugar_de_la_venta(self):
+        p, _, _ = self.leer(dict(fecha_corte=date(2026, 12, 1), pedido='A', tipo='DEVOLUCION', imp_contado=0),
+                            dict(fecha_corte=date(2026, 12, 8), pedido='A', imp_contado=1000))
+        self.assertEqual([f['status'] for f in CP[1].clasificar(p, date(2026, 12, 1))], ['PENDING'])
+
+    def test_signo_al_reves_se_avisa(self):
+        p, avisos, _ = self.leer(dict(fecha_corte=date(2026, 12, 1), pedido='A', tipo='DEVOLUCION', imp_contado=50))
+        self.assertEqual(p, [])
+        self.assertTrue(any('signo' in a for a in avisos))
+
+    def test_en_seco_se_ve_el_corte_que_02_no_guardo(self):
+        K, ruta = CP[1], os.path.join(tempfile.mkdtemp(), 'previo.json')
+        nueva = dict(fecha_corte='2026-12-08', pedido='N', tipo='VENTA', seq=1, imp_contado=5, total_a_pagar=4,
+                     archivo='nuevo.xlsx')
+        with open(ruta, 'w', encoding='utf-8') as fh:
+            json.dump({'archivos': ['nuevo.xlsx'], 'filas': [nueva]}, fh)
+        vieja = dict(fecha_corte=date(2026, 12, 1), pedido='V', imp_contado=7)
+        previos = K.COPPEL_PREVIO, K.DRY_RUN, K.ENTORNO
+        try:
+            K.COPPEL_PREVIO, K.DRY_RUN = ruta, True
+            self.assertEqual([p['order_id'] for p in self.leer(vieja)[0]], ['V', 'N'])
+            # El archivo reemplazado sustituye a los renglones que tenia.
+            self.assertEqual([p['order_id'] for p in self.leer(dict(vieja, archivo='nuevo.xlsx'))[0]], ['N'])
+            K.DRY_RUN, K.ENTORNO = False, 'prod'         # escribiendo en produccion nunca se usa
+            self.assertEqual([p['order_id'] for p in self.leer(vieja)[0]], ['V'])
+        finally:
+            K.COPPEL_PREVIO, K.DRY_RUN, K.ENTORNO = previos
+            shutil.rmtree(os.path.dirname(ruta))
+
+
+class Lite:
+    """MySQL sobre SQLite: ejecuta el SQL real de 02, traducido."""
+
+    def __init__(self):
+        self.c = sqlite3.connect(':memory:', isolation_level='DEFERRED')
+        self.c.row_factory = sqlite3.Row
+        self.c.execute('CREATE TABLE coppel_payment_report (id INTEGER PRIMARY KEY, fecha_corte TEXT, pedido TEXT, '
+                       'tipo TEXT, seq INT, imp_contado REAL, retencion_3 REAL, retencion_isr REAL, retencion_iva REAL, '
+                       'dev_retencion REAL, total_a_pagar REAL, comision REAL, cobro_guia REAL, penalizacion REAL, '
+                       'total_a_cobrar REAL, comentarios TEXT, archivo TEXT, UNIQUE (fecha_corte, pedido, tipo, seq))')
+        self.c.execute('CREATE TABLE mkp_payments_prod (marketplace TEXT, payment_id TEXT, status TEXT, '
+                       'processed_at TEXT, error_log TEXT)')
+
+    def _sql(self, sql):
+        for a, b in (('somos_reyes.', ''), ('finance.', ''), (' FOR UPDATE', ''), ('NOW()', 'CURRENT_TIMESTAMP'),
+                     ('ON DUPLICATE KEY UPDATE', 'ON CONFLICT (fecha_corte, pedido, tipo, seq) DO UPDATE SET'), ('%s', '?')):
+            sql = sql.replace(a, b)
+        return re.sub(r'= VALUES\((\w+)\)', r'= excluded.\1', sql)
+
+    def cursor(self, **k): return self
+    def execute(self, sql, p=()): self.r = self.c.execute(self._sql(sql), [str(x) if isinstance(x, date) else x for x in p])
+    def executemany(self, sql, ps): [self.execute(sql, p) for p in ps]
+    def fetchall(self): return [self._fila(r) for r in self.r.fetchall()]
+    def fetchone(self): return next(iter(self.fetchall()), None)
+    def commit(self): self.c.commit()
+    def rollback(self): self.c.rollback()
+    def close(self): pass
+
+    @staticmethod
+    def _fila(r):
+        d = dict(r)
+        if 'fecha_corte' in d:
+            d['fecha_corte'] = datetime.strptime(d['fecha_corte'], '%Y-%m-%d').date()
+        return d
+
+
+class CargaCoppel(unittest.TestCase):
+    def archivo(self, *filas):
+        H = list(C02.COLUMNAS)
+        return [H] + [[str(dict({'fecha_corte': '2026-12-08'}, **f).get(C02.COLUMNAS[h], '')) for h in H] for f in filas]
+
+    def registros(self, *pedidos, nombre='dic.xlsx'):
+        return C02.interpretar(self.archivo(*[{'pedido': p, 'imp_contado': 10, 'total_a_pagar': 9} for p in pedidos]),
+                               nombre)
+
+    def tabla(self, db):
+        db.execute('SELECT pedido FROM coppel_payment_report ORDER BY pedido')
+        return [r['pedido'] for r in db.fetchall()]
+
+    def cobros(self, db):
+        db.execute('SELECT payment_id, status FROM mkp_payments_prod')
+        return {r['payment_id']: r['status'] for r in db.fetchall()}
+
+    def test_archivo_corregido_retira_lo_que_ya_no_viene(self):
+        db = Lite()
+        C02.cargar(db, self.registros('A', 'B', 'C'), 'dic.xlsx')
+        for p, e in (('A', 'PENDING'), ('B', 'ODOO_PAID'), ('C', 'PENDING')):
+            db.execute("INSERT INTO mkp_payments_prod (marketplace, payment_id, status) VALUES ('COPPEL', %s, %s)",
+                       (f'2026-12-08:{p}', e))
+        db.commit()
+        avisos = C02.cargar(db, self.registros('C'), 'dic.xlsx')
+        self.assertEqual(self.tabla(db), ['B', 'C'])                     # B ya se aplico: no se toca
+        self.assertEqual(self.cobros(db), {'2026-12-08:A': 'RETIRADO', '2026-12-08:B': 'ODOO_PAID',
+                                           '2026-12-08:C': 'PENDING'})
+        self.assertTrue(any('revisarlo en Odoo' in a for a in avisos))
+        self.assertEqual(TK[2].decidir_cambio({'status': 'RETIRADO', 'amount': 10}, {'amount': 10, 'status': 'PENDING'}),
+                         'actualizar')
+
+    def test_otro_archivo_no_retira_nada(self):
+        db = Lite()
+        C02.cargar(db, self.registros('A'), 'dic.xlsx')
+        C02.cargar(db, self.registros('B', nombre='ene.xlsx'), 'ene.xlsx')
+        self.assertEqual(self.tabla(db), ['A', 'B'])
+
+    def test_reemplazo_sospechoso_no_carga_nada(self):
+        db, antes = Lite(), [f'P{i:02}' for i in range(30)]
+        C02.cargar(db, self.registros(*antes), 'dic.xlsx')
+        with self.assertRaises(Exception):
+            C02.cargar(db, self.registros('OTRO'), 'dic.xlsx')
+        self.assertEqual(self.tabla(db), antes)
+
+    def test_carga_interrumpida_no_deja_nada_a_medias(self):
+        db = Lite()
+        C02.cargar(db, self.registros('A', 'B', 'C'), 'dic.xlsx')
+        db.executemany = lambda *a: (_ for _ in ()).throw(OSError('se corto'))
+        with self.assertRaises(OSError):
+            C02.cargar(db, self.registros('C'), 'dic.xlsx')      # A y B ya se habian retirado
+        self.assertEqual(self.tabla(db), ['A', 'B', 'C'])
+
+    def test_importes_y_tipos(self):
+        r = C02.interpretar(self.archivo(
+            {'pedido': 'A', 'dev_retencion': 30, 'total_a_pagar': 30, 'comentarios': 'Devolución de retención 3%'},
+            {'pedido': 'B', 'imp_contado': '(1,000.00)', 'total_a_pagar': -900},
+            {'pedido': 'C', 'imp_contado': '$1,000.00', 'total_a_pagar': 900}), 'x')
+        self.assertEqual([(x['tipo'], x['imp_contado']) for x in r],
+                         [('DEV_RETENCION', 0.0), ('DEVOLUCION', -1000.0), ('VENTA', 1000.0)])
+        with self.assertRaises(Exception):
+            C02.interpretar(self.archivo({'pedido': 'A', 'imp_contado': 'mil'}), 'x')
+
+    def correr(self, mod, archivos):
+        """main() con esos {nombre: filas o excepcion}. (codigo, marcados, slack, tabla, previo)"""
+        db, marcados, slack = Lite(), [], []
+        ruta = os.path.join(tempfile.mkdtemp(), 'previo.json')
+        cambios = {'get_db_connection': lambda: db, 'leer_xlsx': lambda c: c, 'notify_slack': slack.append,
+                   'COPPEL_PREVIO': ruta,
+                   'origenes': lambda d: [(n, lambda c=c: c, lambda n=n: marcados.append(n)) for n, c in archivos.items()]}
+        previos = {k: getattr(mod, k) for k in cambios}
+        for k, v in cambios.items():
+            setattr(mod, k, v)
+        codigo = 0
+        try:
+            mod.main()
+        except SystemExit as e:
+            codigo = e.code
+        finally:
+            for k, v in previos.items():
+                setattr(mod, k, v)
+        previo = None
+        if os.path.exists(ruta):
+            with open(ruta, encoding='utf-8') as fh:
+                previo = [f['pedido'] for f in json.load(fh)['filas']]
+        shutil.rmtree(os.path.dirname(ruta))
+        return codigo, marcados, slack, self.tabla(db), previo
+
+    BUENO = property(lambda s: s.archivo({'pedido': 'A', 'imp_contado': 10, 'total_a_pagar': 9}))
+
+    def test_un_archivo_ajeno_no_frena_a_los_demas(self):
+        codigo, marcados, slack, tabla, _ = self.correr(C02, {'menu.xlsx': [['hola']], 'dic.xlsx': self.BUENO})
+        self.assertEqual((codigo, marcados, tabla), (0, ['dic.xlsx'], ['A']))
+        self.assertIn('menu.xlsx', slack[0])
+
+    def test_un_reporte_ilegible_falla_al_final(self):
+        malo = [['PEDIDO', 'IMP CONTADO'], ['A', '10']]
+        codigo, marcados, _, tabla, _ = self.correr(C02, {'malo.xlsx': malo, 'dic.xlsx': self.BUENO})
+        self.assertEqual((codigo, marcados, tabla), (1, ['dic.xlsx'], ['A']))
+
+    def test_fuera_de_produccion_no_escribe_y_deja_lo_leido(self):
+        self.assertFalse(C02_PRUEBAS.DRY_RUN)
+        _, marcados, slack, tabla, previo = self.correr(C02_PRUEBAS, {'dic.xlsx': self.BUENO})
+        self.assertEqual((marcados, slack, tabla, previo), ([], [], [], ['A']))
+
+
+class Flujo(unittest.TestCase):
+    YML = os.path.join(RAIZ, 'flows', 'wonderbrands', 'financial', 'billing_processes', 'marketplaces',
+                       'mkp_payments_flow.yml')
+
+    def test_no_recupera_turnos_perdidos(self):
+        with open(self.YML, encoding='utf-8') as fh:
+            texto = fh.read()
+        self.assertIn('recoverMissedSchedules: NONE', texto)
+        self.assertIn('disabled: true', texto)
+
+    @unittest.skipUnless(shutil.which('sh'), 'sin sh')
+    def test_una_fuente_no_frena_a_la_otra(self):
+        """Corre el bloque real del YAML con un python de mentira."""
+        with open(self.YML, encoding='utf-8') as fh:
+            bloque = re.search(r'          - \|\n(.*?)\n\ntriggers:', fh.read(), re.S).group(1)
+        bloque = re.sub(r'^ {12}', '', bloque, flags=re.M).replace('{{ vars.scripts }}', 's')
+        for falla, codigo, esperado in (
+                ('nada', 0, ['TIKTOK 03', 'TIKTOK 04', ' 02', 'COPPEL 03', 'COPPEL 04']),
+                ('TIKTOK 04', 1, ['TIKTOK 03', 'TIKTOK 04', ' 02', 'COPPEL 03', 'COPPEL 04']),
+                ('TIKTOK 03', 1, ['TIKTOK 03', ' 02', 'COPPEL 03', 'COPPEL 04']),
+                (' 02', 1, ['TIKTOK 03', 'TIKTOK 04', ' 02', 'COPPEL 03', 'COPPEL 04'])):
+            guion = ('set -e\npython() { n=${1#s/}; n=${n%%_*}; echo "$MKP $n"; [ "$MKP $n" != "' + falla + '" ]; }\n'
+                     + bloque)
+            r = subprocess.run(['sh', '-c', guion], capture_output=True, text=True,
+                               env={k: v for k, v in os.environ.items() if k != 'MKP'})
+            self.assertEqual((r.returncode, r.stdout.splitlines()), (codigo, esperado), (falla, r.stderr))
 
 
 if __name__ == '__main__':

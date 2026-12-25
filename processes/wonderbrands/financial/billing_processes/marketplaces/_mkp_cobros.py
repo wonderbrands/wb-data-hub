@@ -22,12 +22,15 @@ VARIABLES
     MKP_COBROS_DESDE=AAAA-MM-DD  primer dia de pago que aplica el flujo.
                                  OBLIGATORIA y sin valor por defecto.
     MKP_COBROS_DRY_RUN=0         escribe. Por defecto solo reporta.
+    MKP_COPPEL_PREVIO=ruta       donde 02 deja, en seco, los renglones que leyo
+                                 y no guardo, para que 03 y 04 los vean.
 """
 
 import os
+import json
 from datetime import date, datetime, timedelta
 
-from _mkp_common import MKP, a_float, ahora_cdmx
+from _mkp_common import ENTORNO, MKP, a_float, ahora_cdmx
 
 # En seco salvo que se pida lo contrario.
 DRY_RUN = os.getenv('MKP_COBROS_DRY_RUN', '1').strip().lower() not in ('0', 'false', 'no')
@@ -36,6 +39,8 @@ DRY_RUN = os.getenv('MKP_COBROS_DRY_RUN', '1').strip().lower() not in ('0', 'fal
 # por cobrar, sin conciliar factura por factura. Cobrar una factura de esos
 # depositos abonaria la cuenta dos veces y el saldo de la factura NO lo delata.
 COBROS_DESDE = os.getenv('MKP_COBROS_DESDE', '').strip()
+
+COPPEL_PREVIO = os.getenv('MKP_COPPEL_PREVIO', '').strip()
 
 COBRO = {
     'TIKTOK': {'diario': 'TTK', 'puente': '102.03.010', 'cupon': '403.01.004'},
@@ -65,13 +70,18 @@ ST_NO_INVOICE = 'NO_INVOICE'            # sin SO, sin factura, en borrador o sin
 ST_CXC = 'CXC_INCORRECTA'               # la factura no esta en la CxC del canal
 ST_MONTO_DIFF = 'MONTO_DIFF'            # diferencia mayor a $1, con su causa
 ST_FACTURA_REVISAR = 'FACTURA_REVISAR'  # varias facturas, global, con abonos o cancelada en el SAT
-ST_ERROR = 'ERROR'                      # Odoo rechazo o fallo una lectura: no se escribio
+ST_PERIODO = 'PERIODO_CERRADO'          # la fecha del pago esta bloqueada en Odoo
+ST_ERROR = 'ERROR'                      # Odoo rechazo la operacion; hasta 3 intentos
 ST_INCIERTO = 'COBRO_INCIERTO'          # no se sabe si Odoo guardo el pago
 ST_COBRO_REVISAR = 'COBRO_REVISAR'      # se escribio y no quedo como se esperaba. No se reintenta
 
+# --- Lo pone 02 ---
+ST_RETIRADO = 'RETIRADO'                # Finanzas corrigio el reporte y el renglon ya no viene
+
 # 04 los vuelve a evaluar solo: no hay nada escrito en Odoo por ellos.
-ESPERA_CORTA = (ST_ERROR, ST_NO_INVOICE)
+ESPERA_CORTA = (ST_NO_INVOICE, ST_PERIODO)
 ESPERA_LARGA = (ST_CXC, ST_MONTO_DIFF, ST_FACTURA_REVISAR)
+SIN_ESCRITURA = (ST_PENDING, ST_ERROR) + ESPERA_CORTA + ESPERA_LARGA
 
 
 def primer_dia():
@@ -89,6 +99,10 @@ def memo_de(payment_id):
     """Memo del pago en Odoo. Es la llave contra el doble cobro y lo que busca
     el flujo de notas de credito para saber si la venta se cobro."""
     return f"{CFG['diario']} {payment_id}"
+
+
+def id_coppel(fecha_corte, pedido, tipo, seq):
+    return f"{fecha_corte}:{pedido}" + (':DEV' if tipo == 'DEVOLUCION' else '') + (f":{seq}" if seq > 1 else '')
 
 
 def ref_cupon(payment_id):
@@ -154,11 +168,13 @@ def leer_tiktok(cur, desde):
 
     pagos, incompletos, sin_fecha, en_proceso = [], [], [], 0.0
     for sid, s in statements.items():
-        reciente = s['statement_time'].date() >= desde
+        # Manda la fecha de pago: un statement de noviembre pagado en diciembre es de diciembre.
+        pagado = s['payment_time'] - timedelta(hours=6) if s['payment_time'] else None
+        reciente = (pagado or s['statement_time']).date() >= desde
         if s['payment_status'] != 'PAID':
             en_proceso += a_float(s['revenue_amount']) if reciente else 0.0
             continue
-        if not s['payment_time']:
+        if not pagado:
             sin_fecha += [sid] if reciente else []
             continue
         ordenes = por_statement.get(sid, [])
@@ -169,7 +185,7 @@ def leer_tiktok(cur, desde):
             monto = round(a_float(t['venta']) + a_float(t['envio']), 2)
             if monto:       # en cero: venta y reembolso en el mismo statement
                 pagos.append({'order_id': str(t['order_id']), 'payment_id': f"{sid}:{t['order_id']}",
-                              'amount': monto, 'fecha': s['payment_time'] - timedelta(hours=6)})
+                              'amount': monto, 'fecha': pagado})
     avisos, notas = [], []
     if incompletos:
         avisos.append(f"{len(incompletos)} statement(s) cuya venta no es la suma de sus ordenes; no se "
@@ -184,21 +200,39 @@ def leer_tiktok(cur, desde):
     return pagos, avisos, notas
 
 
+def con_previo(filas):
+    """En seco (o en pruebas) agrega lo que 02 leyo del archivo y no guardo. Un
+    archivo reemplazado sustituye a los renglones que ya estaban con su nombre."""
+    if not COPPEL_PREVIO or not os.path.exists(COPPEL_PREVIO) or (ENTORNO == 'prod' and not DRY_RUN):
+        return filas
+    with open(COPPEL_PREVIO, encoding='utf-8') as fh:
+        previo = json.load(fh)
+    nuevas = [dict(r, fecha_corte=datetime.strptime(r['fecha_corte'], '%Y-%m-%d').date()) for r in previo['filas']]
+    llave = lambda r: (r['fecha_corte'], r['pedido'], r['tipo'], r['seq'])
+    vistas = {llave(r) for r in nuevas}
+    return [r for r in filas if r['archivo'] not in previo['archivos'] and llave(r) not in vistas] + nuevas
+
+
 def leer_coppel(cur, desde):
     """(pagos, avisos, notas). Solo VENTA y DEVOLUCION son dinero de un pedido; lo
     demas (excedente de retencion del 3%, comisiones, ajustes) se reporta."""
-    cur.execute("SELECT fecha_corte, pedido, tipo, seq, imp_contado, total_a_pagar "
+    cur.execute("SELECT fecha_corte, pedido, tipo, seq, imp_contado, total_a_pagar, archivo "
                 "FROM somos_reyes.coppel_payment_report")
-    pagos, otros, cargados = [], {}, set()
-    for r in cur.fetchall():
+    pagos, otros, cargados, raros = [], {}, set(), []
+    for r in con_previo(cur.fetchall()):
         cargados.add(r['fecha_corte'])
         if r['tipo'] not in ('VENTA', 'DEVOLUCION'):
             if r['fecha_corte'] >= desde:
                 otros[r['tipo']] = otros.get(r['tipo'], 0.0) + a_float(r['total_a_pagar'])
             continue
-        pid = f"{r['fecha_corte']}:{r['pedido']}" + (':DEV' if r['tipo'] == 'DEVOLUCION' else '')
-        pagos.append({'order_id': r['pedido'], 'payment_id': pid + (f":{r['seq']}" if r['seq'] > 1 else ''),
-                      'amount': round(a_float(r['imp_contado']), 2),
+        monto = round(a_float(r['imp_contado']), 2)
+        if not monto:
+            continue
+        pid = id_coppel(r['fecha_corte'], r['pedido'], r['tipo'], r['seq'])
+        if (r['tipo'] == 'VENTA') != (monto > 0):
+            raros += [pid] if r['fecha_corte'] >= desde else []
+            continue
+        pagos.append({'order_id': r['pedido'], 'payment_id': pid, 'amount': monto,
                       'fecha': datetime.combine(r['fecha_corte'], datetime.min.time())})
     avisos, notas = [], []
     faltan = cortes_faltantes(cargados, desde, ahora_cdmx().date())
@@ -206,6 +240,8 @@ def leer_coppel(cur, desde):
         avisos.append(f"FALTA el reporte de pago de Coppel de {len(faltan)} corte(s): "
                       f"{', '.join(str(f) for f in faltan)}. Esos cobros no se aplican hasta que "
                       f"Finanzas deje el archivo en Drive.")
+    if raros:
+        avisos.append(f"{len(raros)} renglon(es) de Coppel con el signo al reves; no se toman: {', '.join(raros[:10])}")
     if otros:
         notas.append("Renglones del reporte que no son cobro de una factura (no se aplican): "
                      + ', '.join(f"{k} ${v:,.2f}" for k, v in sorted(otros.items())))

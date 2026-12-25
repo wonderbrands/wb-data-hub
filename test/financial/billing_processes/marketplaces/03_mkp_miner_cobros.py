@@ -30,7 +30,7 @@ if _dir not in sys.path:
 
 from _mkp_common import (ENTORNO, MARKETPLACE, TBL_PAYMENTS, a_float, get_db_connection, notify_slack)
 from _mkp_cobros import (CENTAVO, DRY_RUN, ESPERA_CORTA, ESPERA_LARGA, ESTADOS_MINER, ST_ALREADY_PAID,
-                         ST_PAGO_DOBLE, ST_PAID, ST_PENDING, leer_cobros, primer_dia)
+                         ST_ERROR, ST_PAGO_DOBLE, ST_PAID, ST_PENDING, ST_RETIRADO, leer_cobros, primer_dia)
 
 
 def decidir_cambio(existente, fila):
@@ -38,7 +38,9 @@ def decidir_cambio(existente, fila):
     'avisar' (ya se aplico y el reporte del marketplace cambio)."""
     estado = existente['status']
     distinto = abs(a_float(existente['amount']) - fila['amount']) > CENTAVO
-    if estado in ESPERA_CORTA + ESPERA_LARGA:
+    if estado == ST_RETIRADO:
+        return 'actualizar'          # el renglon volvio al reporte
+    if estado in (ST_ERROR,) + ESPERA_CORTA + ESPERA_LARGA:
         return 'actualizar' if distinto or fila['status'] == ST_PAGO_DOBLE else 'nada'
     if estado == ST_PAGO_DOBLE and fila['status'] == ST_PENDING:
         return 'nada'        # lo marco 04 al ver la factura ya cobrada
@@ -63,6 +65,9 @@ def guardar(db, filas, existentes):
     for f in filas:
         ya = existentes.get(f['payment_id'])
         accion = decidir_cambio(ya, f) if ya else 'insertar'
+        # Se avisa una vez, al detectarlo; 04 lo lista en su CSV en cada corrida.
+        if f['status'] == ST_PAGO_DOBLE and accion in ('insertar', 'actualizar'):
+            res['avisos'].append(f"PAGO DOBLE para reclamar: {f['payment_id']} ${f['amount']:,.2f}. {f['nota']}")
         if accion == 'insertar':
             res['nuevas'] += 1
             nuevas.append((MARKETPLACE, f['order_id'], f['payment_id'], f['amount'], f['fecha'],
@@ -107,9 +112,6 @@ def main():
     for estado in ESTADOS_MINER:
         grupo = [f for f in filas if f['status'] == estado]
         log.info(f"  {estado:<12}{len(grupo):>6}{sum(f['amount'] for f in grupo):>16,.2f}")
-        if estado == ST_PAGO_DOBLE:
-            for f in grupo:
-                log.warning(f"      {f['payment_id']} ${f['amount']:,.2f}: {f['nota']}")
     log.info(f"Nuevas {res['nuevas']} | actualizadas {res['actualizadas']} | sin cambio {res['sin_cambio']}")
     for n in notas:
         log.info(n)

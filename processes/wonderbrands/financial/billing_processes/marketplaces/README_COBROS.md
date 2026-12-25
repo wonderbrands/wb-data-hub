@@ -11,7 +11,7 @@ Registra en Odoo un pago por factura con lo que TikTok y Coppel ya nos pagaron. 
 | `04_mkp_loader_cobros.py` | Aplica cada cobro en Odoo |
 | `_mkp_cobros.py` | Fecha de arranque, estados, memo y lectura de las fuentes |
 
-En `test/` están además `test_mkp_cobros.py` (pruebas simuladas, sin red) y `00_diag_mkp_cobros.py` (qué se aplicaría en producción, solo `SELECT`). Todo corre **en seco** salvo `MKP_COBROS_DRY_RUN=0`.
+En `test/` están además `test_mkp_cobros.py` (pruebas simuladas, sin red) y `00_diag_mkp_cobros.py` (qué se aplicaría en producción, solo `SELECT`). Todo corre **en seco** salvo `MKP_COBROS_DRY_RUN=0`. 02 escribe en la tabla real, así que además exige `MKP_ENTORNO=prod`.
 
 ## Asientos
 
@@ -53,26 +53,31 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 | `PENDING` | Por aplicar | Lo toma 04 |
 | `ODOO_PAID` | Aplicado y comprobado en Odoo | Final. Si Finanzas cancela el pago, se vuelve a aplicar solo (30 días) |
 | `ALREADY_PAID` | La factura ya no tenía saldo (por ejemplo, tiene nota de crédito) | Final |
-| `PAGO_DOBLE` | Segundo pago de una orden ya pagada, aunque el primero sea anterior al arranque | Finanzas reclama |
+| `PAGO_DOBLE` | Segundo pago de una orden ya pagada, aunque el primero sea anterior al arranque | Finanzas reclama. Se avisa al detectarlo y sale en el CSV de cada corrida |
 | `DEVOLUCION` | Importe negativo | Insumo del flujo de notas de crédito |
-| `NO_INVOICE` | Sin SO, sin factura, en borrador o `FACTURA_SIN_CFDI` | Se revisa cada 12 h |
+| `NO_INVOICE` | Sin SO, sin factura, en borrador o `FACTURA_SIN_CFDI` | Se revisa cada 12 h. Con más de 7 días desde el pago se avisa |
+| `PERIODO_CERRADO` | La fecha del pago está bloqueada en Odoo | Se aplica solo cuando Finanzas abra el periodo; se revisa cada 12 h |
 | `CXC_INCORRECTA` | La factura está en otra cuenta por cobrar | Contabilidad corrige; se revisa cada 72 h |
-| `MONTO_DIFF` | Diferencia mayor a $1. Causas: `CUPON_FACTURADO`, `ENVIO_NO_FACTURADO`, `PAGADO_DE_MENOS`, `PAGADO_DE_MAS`, `SIN_ORDEN` | Se revisa cada 72 h |
+| `MONTO_DIFF` | Diferencia mayor a $1. Causas: `CUPON_FACTURADO`, `ENVIO_NO_FACTURADO`, `REEMBOLSO_EN_LA_LIQUIDACION`, `REEMBOLSO_SIN_EXPLICAR`, `PAGADO_DE_MENOS`, `PAGADO_DE_MAS`, `SIN_ORDEN` | Se revisa cada 72 h |
 | `FACTURA_REVISAR` | `VARIAS_FACTURAS`, `FACTURA_GLOBAL`, `CON_ABONOS` o `CANCELADA_EN_SAT` | Se revisa cada 72 h |
-| `ERROR` | Odoo rechazó la operación | Se revisa a las 12 h; antes de escribir se busca el memo |
+| `ERROR` | Odoo rechazó la operación. La nota dice `INTENTO n/3` | Se reintenta a las 12 h, hasta 3 veces. Después espera a `reintentar_errores` |
 | `COBRO_INCIERTO` | Se perdió la respuesta de Odoo | Pasadas 2 h se busca el memo y se completa lo que falte |
-| `COBRO_REVISAR` | Se escribió y no quedó como se esperaba | A mano. No se reintenta |
+| `COBRO_REVISAR` | Se escribió y no quedó como se esperaba | A mano. No se reintenta. Se recuerda en cada corrida |
+| `RETIRADO` | Finanzas corrigió el reporte de Coppel y el renglón ya no viene | Final, salvo que vuelva a aparecer |
 
 **`CUPON_FACTURADO`:** desde diciembre la SO de TikTok llega con el cupón sumado y el 1a1 lo facturó (277 facturas, $746,869.35 al 24-dic). Por defecto se retienen. Con `MKP_CUPON_FACTURADO=aplicar` la factura se cobra completa y el cupón no se asienta aparte. Lo decide Finanzas.
+
+**`REEMBOLSO_EN_LA_LIQUIDACION`:** TikTok pagó la venta y descontó un reembolso parcial en el mismo statement (6 casos del 1 al 24-dic, $19,400.46). Siempre se cumple *pagado + reembolso = factura + cupón*. El cobro espera la nota de crédito `AUTONC:` por la parte del cliente (`tiktok_returns`) y con ella salda el resto de la factura. El cupón se asienta sin la parte que TikTok recuperó. Ejemplo, orden 587172470412707373: factura 2,639.00; NC 263.90; cobro 2,375.10; cupón 30.00 − 3.00 = 27.00; pagado 2,402.10.
 
 ## Contra el doble cobro
 
 1. Memo único por orden y liquidación.
 2. Antes de escribir se busca ese memo en Odoo y se relee el saldo. Si la lectura falla, no se escribe.
 3. Una escritura sin respuesta nunca se repite: se busca el pago.
-4. Después de escribir se comprueban pago, fecha, asiento, saldo, IVA y cupón.
-5. Tres fallos seguidos detienen la corrida.
-6. Kestra: `concurrency: 1`, `FAIL`, sin retry.
+4. Después de escribir se comprueban pago, asiento, saldo, IVA y cupón, y que los tres lleven la fecha pedida. Odoo no rechaza un pago con fecha bloqueada: deja su asiento con fecha de hoy.
+5. Pago más cupón tiene que ser todo lo que pagó el marketplace. Si el cupón cambió en la fuente entre dos intentos, la fila queda en `COBRO_REVISAR`.
+6. Tres fallos seguidos detienen esa fuente; la otra corre igual y el flujo falla al final.
+7. Kestra: `concurrency: 1`, `FAIL`, sin retry.
 
 ## Para el flujo de notas de crédito
 
@@ -88,6 +93,7 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 - **`COBRO_INCIERTO` y `COBRO_REVISAR`:** esperar; no revertir.
 - Las filas `DEVOLUCION` traen el reembolso con importe negativo. TikTok usa el mismo formato de `payment_id`; Coppel agrega `:DEV`.
 - No conciliar una NC contra una factura cuya fila esté en `PROCESSING`.
+- **Reembolso parcial en la misma liquidación:** conciliar la NC con su factura (`ref` `AUTONC:…` y `reversed_entry_id` lleno). El cobro la reconoce y aplica solo el resto. El cupón queda asentado neto: no hace falta `AUTOCUPONREV`.
 
 ## Fuentes
 
@@ -98,7 +104,10 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 - Solo cuentan los statements `PAID`. Ninguna orden ha tenido dos pagos positivos.
 
 **Coppel** (reporte de pago, sin API):
-- Finanzas deja el archivo en Drive, en "Coppel - Reporte de pagos". 02 revisa la carpeta y carga cada archivo una vez.
+- Finanzas deja el archivo en Drive, en "Coppel - Reporte de pagos". 02 revisa la carpeta y carga cada archivo una vez, completo o nada.
+- **Archivo corregido:** hay que subirlo con el mismo nombre. Los renglones que ya no vienen se retiran, salvo los que ya se cobraron, que se avisan. Si faltan más del 10 % de los renglones (y más de 5), no se carga: parece otro reporte.
+- **Archivo ajeno en la carpeta:** se ignora con aviso. Un reporte que no se puede leer hace fallar el flujo al final, después de cargar los demás.
+- **En seco,** 02 deja lo que leyó en `MKP_COPPEL_PREVIO` y 03 y 04 lo toman en cuenta: se puede revisar un corte nuevo antes de guardarlo.
 - 4,514 de 4,515 ventas de octubre y noviembre coinciden con la orden a ±$1.
 - Hay corte los días 1, 8, 16 y 24. Si falta uno, el flujo avisa a los 3 días por Slack y no inventa nada. **Al 24-dic faltan los del 1, 8 y 16 de diciembre.**
 
@@ -106,7 +115,8 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 
 - **Horario al encenderlo:** 08:20 CDMX, después de `mkp_billing_flow`.
 - **Tiempo:** unos 2 segundos por cobro. Tope de 300 por fuente y corrida.
-- **Reporte:** `cobros_tiktok.csv` y `cobros_coppel.csv` en las salidas de Kestra.
+- **Reporte:** `cobros_tiktok.csv` y `cobros_coppel.csv` en las salidas de Kestra. Incluyen lo abierto de corridas anteriores que nadie va a resolver solo: `PAGO_DOBLE`, `COBRO_REVISAR`, `ERROR` agotado y pagos con más de 7 días sin factura.
+- **Turnos perdidos:** el trigger lleva `recoverMissedSchedules: NONE`, para que al encenderlo no lance una corrida atrasada. El valor por defecto de Kestra es `ALL`, así que no hay que borrar la línea.
 
 **Para encenderlo:**
 1. Finanzas fija las fechas de arranque y confirma cómo registrará los depósitos desde ese mes.
@@ -117,11 +127,14 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 ## Probado y sin probar
 
 **En Odoo de pruebas** (24-dic, `somosreyes-test-7-12-2026-43498578`), con los asientos revisados línea por línea:
-- 10 cobros: exactos, con centavos a favor y en contra, con cupón, con impuesto 39 y con impuesto 38.
-- Retenidos: factura en otra cuenta, importe que no cuadra y factura ya reembolsada con nota de crédito.
+- 12 cobros: exactos, con centavos a favor y en contra, con cupón, con impuesto 39 y con impuesto 38, y dos con reembolso parcial y su nota de crédito.
+- Retenidos: factura en otra cuenta, importe que no cuadra, factura ya reembolsada y fecha en periodo cerrado.
 - Repetición: filas regresadas a pendiente, asiento de cupón cancelado y pago cancelado. No se duplicó nada.
-- En seco contra esa base: 2,585 cobros de TikTok en 29 segundos.
+- Sin el control de periodo cerrado, Odoo dejó el pago con fecha 15-mar y su asiento con fecha 24-dic; la comprobación posterior lo detectó.
+- En seco contra esa base: unos 2,570 cobros de TikTok en menos de 30 segundos.
 
-**Simulado:** respuesta perdida de Odoo, saldo que cambia durante la corrida, periodo cerrado, búsqueda que falla y tres fallos seguidos.
+**Con el archivo real de Coppel:** el lector da las mismas 5,990 filas que ya están en la tabla.
 
-**Sin probar:** nada en Odoo de producción, el flujo en Kestra, el permiso de `kestra_bot` para escribir en `somos_reyes.coppel_payment_report` y un corte de Coppel de diciembre.
+**Simulado:** respuesta perdida de Odoo, saldo que cambia durante la corrida, búsqueda que falla, cupón que cambia entre intentos, tres fallos seguidos, archivo de Coppel corregido o ajeno, y que una fuente no frene a la otra.
+
+**Sin probar:** nada en Odoo de producción, el flujo en Kestra, el permiso de `kestra_bot` para escribir y borrar en `somos_reyes.coppel_payment_report`, la carga corregida contra MySQL real y un corte de Coppel de diciembre.

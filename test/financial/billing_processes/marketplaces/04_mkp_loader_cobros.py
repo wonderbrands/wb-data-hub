@@ -25,6 +25,11 @@ ASIENTOS
 TODO O NADA. El cobro salda la factura completa o no se aplica: no hay pagos
 parciales ni reparto entre facturas. Lo que no cuadra queda con su causa.
 
+REEMBOLSO PARCIAL EN LA MISMA LIQUIDACION (TikTok). TikTok deposita solo la
+diferencia: pagado + reembolso = factura + cupon. El cobro espera la nota de
+credito AUTONC: por la parte del cliente (tiktok_returns); con ella salda el
+resto de la factura, y el cupon se asienta sin la parte que TikTok recupero.
+
 CONTRA EL DOBLE COBRO
     1. Memo unico: '<TTK|CPL> <payment_id>'.
     2. Antes de escribir, SIEMPRE, se busca ese memo en Odoo y se relee el saldo.
@@ -32,9 +37,13 @@ CONTRA EL DOBLE COBRO
     3. Una escritura sin respuesta deja la fila en COBRO_INCIERTO. Se retoma en
        otra corrida, pasadas HORAS_INCIERTO, y siempre por el punto 2.
     4. Una orden que ya tiene un cobro aplicado no recibe otro (PAGO_DOBLE).
-    5. Despues de escribir se comprueba leyendo: pago, fecha, asiento, saldo,
+    5. Despues de escribir se comprueba leyendo: pago, fechas, asiento, saldo,
        traslado del IVA y cupon. Si algo no es lo esperado, COBRO_REVISAR.
     6. MAX_FALLOS seguidos detienen la corrida.
+
+PERIODO CERRADO. Odoo no rechaza un pago con fecha bloqueada: lo registra con
+fecha de hoy. Se leen los bloqueos justo antes de escribir y la fila espera en
+PERIODO_CERRADO hasta que Finanzas abra el periodo.
 
 Un cobro que Finanzas cancela en Odoo se vuelve a aplicar solo (REAPLICAR_DIAS),
 como en Amazon.
@@ -47,10 +56,13 @@ VARIABLES
     MKP_COBROS_PAYMENT_IDS=a,b    opcional: solo esos
     MKP_CUPON_FACTURADO=retener   o 'aplicar': que hacer si la factura del 1a1
                                   ya incluye el cupon (decision de Finanzas)
+    MKP_COBROS_REINTENTAR=1       vuelve a intentar los ERROR que agotaron sus 3
+                                  intentos, despues de corregir la causa
     MKP_COBROS_CSV=archivo.csv    reporte, una linea por cobro
 """
 
 import os
+import re
 import sys
 import csv
 import logging
@@ -69,10 +81,11 @@ if _dir not in sys.path:
 from _mkp_common import (ENTORNO, FUENTE, IDEMPOTENCY_PREFIX, KESTRA_EXECUTION_ID, MARKETPLACE, MKP, ODOO_DB,
                          TBL_BILLING, TBL_PAYMENTS, OdooModelProxy, OdooWriteUncertain, a_float,
                          get_account_id, get_db_connection, notify_slack, validar_entorno)
+from mkp_sources import RETURN_DECIDIDO
 from _mkp_cobros import (CENTAVO, CFG, DRY_RUN, ESPERA_CORTA, ESPERA_LARGA, ST_ALREADY_PAID,
                          ST_COBRO_REVISAR, ST_CXC, ST_ERROR, ST_FACTURA_REVISAR, ST_INCIERTO,
-                         ST_MONTO_DIFF, ST_NO_INVOICE, ST_PAGO_DOBLE, ST_PAID, ST_PENDING, ST_PROCESSING,
-                         TOLERANCIA, leer_cobros, memo_de, primer_dia, ref_cupon)
+                         ST_MONTO_DIFF, ST_NO_INVOICE, ST_PAGO_DOBLE, ST_PAID, ST_PENDING, ST_PERIODO,
+                         ST_PROCESSING, TOLERANCIA, leer_cobros, memo_de, primer_dia, ref_cupon)
 
 ACCOUNT_CXC = FUENTE['cxc']
 ACCOUNT_CENTAVOS = '704.23.001'
@@ -82,13 +95,16 @@ PAYMENT_METHOD_TRANSFERENCIA = 3      # l10n_mx_edi_payment_method_id, igual que
 MAX_COBROS = int(os.getenv('MKP_COBROS_MAX', '20') or 20)
 SOLO_IDS = [p.strip() for p in os.getenv('MKP_COBROS_PAYMENT_IDS', '').split(',') if p.strip()]
 CUPON_FACTURADO = os.getenv('MKP_CUPON_FACTURADO', 'retener').strip().lower()
+REINTENTAR = os.getenv('MKP_COBROS_REINTENTAR', '0').strip() == '1'
 REPORTE_CSV = os.getenv('MKP_COBROS_CSV', '').strip()
 
 HORAS_INCIERTO = 2          # antes de resolver un cobro del que no se sabe el resultado
-HORAS_ESPERA_CORTA = 12     # ERROR y NO_INVOICE
+HORAS_ESPERA_CORTA = 12     # ERROR, NO_INVOICE y PERIODO_CERRADO
 HORAS_ESPERA_LARGA = 72     # lo que alguien tiene que corregir
 REAPLICAR_DIAS = 30
 MAX_FALLOS = 3              # seguidos: algo esta mal en general, se detiene
+MAX_INTENTOS = 3            # rechazos de Odoo a un mismo cobro
+DIAS_SIN_FACTURA = 7        # pagado hace mas que esto y sin factura: se avisa
 LOTE = 200                  # filas que se leen de Odoo por consulta; antes de escribir se relee cada una
 PAGO_CANCELADO = ('canceled', 'cancel', 'rejected')
 FALLOS = (ST_ERROR, ST_INCIERTO, ST_COBRO_REVISAR)
@@ -128,6 +144,8 @@ def cargar_contexto(odoo):
     if not metodos:
         raise Exception(f"El diario {CFG['diario']} no tiene un pago entrante con la cuenta {CFG['puente']}.")
     ctx['diario'], ctx['metodo'] = diario[0]['id'], metodos[0]
+    ctx['bloqueo'] = fecha_bloqueada(odoo)
+    log.info(f"Odoo cerrado hasta: {ctx['bloqueo'] or 'sin bloqueo'}")
     return ctx
 
 
@@ -139,28 +157,48 @@ def leer_cola(cur, desde):
     """Primero lo que quedo a medias, luego lo nuevo y al final lo que espera."""
     corta, larga = ', '.join(['%s'] * len(ESPERA_CORTA)), ', '.join(['%s'] * len(ESPERA_LARGA))
     cur.execute(f"""
-        SELECT id, mkp_order_id, payment_id, amount, date_released, status
+        SELECT id, mkp_order_id, payment_id, amount, date_released, status, error_log
         FROM {TBL_PAYMENTS}
         WHERE marketplace = %s AND date_released >= %s
           AND (status = %s
+               OR (status = %s AND (%s OR (COALESCE(error_log, '') NOT LIKE %s
+                                           AND processed_at < NOW() - INTERVAL %s HOUR)))
                OR (status IN (%s, %s) AND processed_at < NOW() - INTERVAL %s HOUR)
                OR (status IN ({corta}) AND (processed_at IS NULL OR processed_at < NOW() - INTERVAL %s HOUR))
                OR (status IN ({larga}) AND (processed_at IS NULL OR processed_at < NOW() - INTERVAL %s HOUR)))
         ORDER BY FIELD(status, %s, %s, %s) DESC, date_released, payment_id
-    """, (MARKETPLACE, desde, ST_PENDING, ST_INCIERTO, ST_PROCESSING, HORAS_INCIERTO,
+    """, (MARKETPLACE, desde, ST_PENDING, ST_ERROR, REINTENTAR, f'INTENTO {MAX_INTENTOS}/%', HORAS_ESPERA_CORTA,
+          ST_INCIERTO, ST_PROCESSING, HORAS_INCIERTO,
           *ESPERA_CORTA, HORAS_ESPERA_CORTA, *ESPERA_LARGA, HORAS_ESPERA_LARGA,
           ST_PENDING, ST_PROCESSING, ST_INCIERTO))
     return cur.fetchall()
 
 
 def cola_en_seco(cur, desde, cola):
-    """La cola mas lo que 03 sembraria, para que en seco se vea la corrida completa."""
+    """(cola, pagos dobles) con lo que 03 sembraria, para ver en seco la corrida completa."""
     cur.execute(f"SELECT payment_id FROM {TBL_PAYMENTS} WHERE marketplace = %s", (MARKETPLACE,))
     en_tabla = {r['payment_id'] for r in cur.fetchall()}
     filas, _, _ = leer_cobros(cur, desde)
-    return cola + [{'id': None, 'mkp_order_id': f['order_id'], 'payment_id': f['payment_id'],
-                    'amount': f['amount'], 'date_released': f['fecha'], 'status': ST_PENDING}
-                   for f in filas if f['status'] == ST_PENDING and f['payment_id'] not in en_tabla]
+    nuevas = [{'id': None, 'mkp_order_id': f['order_id'], 'payment_id': f['payment_id'], 'amount': f['amount'],
+               'date_released': f['fecha'], 'status': f['status'], 'error_log': f['nota']}
+              for f in filas if f['payment_id'] not in en_tabla]
+    return cola + [f for f in nuevas if f['status'] == ST_PENDING], [f for f in nuevas if f['status'] == ST_PAGO_DOBLE]
+
+
+def leer_abiertos(cur, desde):
+    """Lo que 04 ya no toma solo y alguien tiene que resolver. Se lista en cada
+    corrida: pagos dobles (F-81), cobros por revisar, rechazos agotados y pagos
+    que llevan mas de DIAS_SIN_FACTURA sin factura."""
+    cur.execute(f"""
+        SELECT id, mkp_order_id, payment_id, amount, date_released, status, error_log
+        FROM {TBL_PAYMENTS}
+        WHERE marketplace = %s AND date_released >= %s
+          AND (status IN (%s, %s) OR (status = %s AND error_log LIKE %s)
+               OR (status = %s AND date_released < NOW() - INTERVAL %s DAY))
+        ORDER BY status, date_released, payment_id
+    """, (MARKETPLACE, desde, ST_PAGO_DOBLE, ST_COBRO_REVISAR, ST_ERROR, f'INTENTO {MAX_INTENTOS}/%',
+          ST_NO_INVOICE, DIAS_SIN_FACTURA))
+    return cur.fetchall()
 
 
 def tomar(db, fila):
@@ -184,6 +222,12 @@ def cerrar(db, fila, estado, nota):
     cur.close()
 
 
+def nota_de_error(fila, nota):
+    """'INTENTO 2/3 | ...': el contador va en la nota, la tabla no tiene columna."""
+    previo = None if REINTENTAR else re.match(r'INTENTO (\d+)/', fila.get('error_log') or '')
+    return f"INTENTO {int(previo.group(1)) + 1 if previo else 1}/{MAX_INTENTOS} | {nota}"
+
+
 def en_consulta(cur, sql, ids):
     """SELECT ... IN ({}) que no falla con la lista vacia."""
     if not ids:
@@ -193,9 +237,13 @@ def en_consulta(cur, sql, ids):
 
 
 def leer_mysql(cur, filas):
-    """{orden: {sos, cupon, envio, cobros}}. cobros = pagos de la orden ya aplicados."""
+    """{orden: {sos, cupon, envio, cobros, reembolsos, devuelto}}.
+    cobros      pagos de la orden ya aplicados
+    reembolsos  {payment_id: lo que TikTok desconto en esa misma liquidacion}
+    devuelto    parte del cliente de las devoluciones ya resueltas"""
     ordenes = sorted({str(f['mkp_order_id']) for f in filas})
-    datos = {o: {'sos': set(), 'cupon': 0.0, 'envio': 0.0, 'sin_orden': MKP == 'TIKTOK', 'cobros': []}
+    datos = {o: {'sos': set(), 'cupon': 0.0, 'envio': 0.0, 'sin_orden': MKP == 'TIKTOK', 'cobros': [],
+                 'reembolsos': {}, 'devuelto': 0.0}
              for o in ordenes}
     for b in en_consulta(cur, f"SELECT mkp_order_id, odoo_so_name FROM {TBL_BILLING} "
                               f"WHERE marketplace = '{MARKETPLACE}' AND odoo_so_name IS NOT NULL "
@@ -210,6 +258,17 @@ def leer_mysql(cur, filas):
                                   "WHERE id IN ({})", ordenes):
             datos[str(o['id'])].update(cupon=round(a_float(o['platform_discount']), 2),
                                        envio=round(a_float(o['shipping_fee']), 2), sin_orden=False)
+        for t in en_consulta(cur, "SELECT statement_id, order_id, SUM(COALESCE(refund_subtotal, 0) + "
+                                  "COALESCE(seller_discount_refund, 0)) AS reembolso "
+                                  "FROM somos_reyes.tiktok_order_transactions WHERE order_id IN ({}) "
+                                  "GROUP BY statement_id, order_id HAVING reembolso < 0", ordenes):
+            datos[str(t['order_id'])]['reembolsos'][f"{t['statement_id']}:{t['order_id']}"] = \
+                -round(a_float(t['reembolso']), 2)
+        decididas = ', '.join(f"'{e}'" for e in RETURN_DECIDIDO)
+        for r in en_consulta(cur, "SELECT order_id, SUM(COALESCE(refund_subtotal, 0) + COALESCE(refund_shipping_fee, 0)) "
+                                  f"AS cliente FROM somos_reyes.tiktok_returns WHERE return_status IN ({decididas}) "
+                                  "AND order_id IN ({}) GROUP BY order_id", ordenes):
+            datos[str(r['order_id'])]['devuelto'] = round(a_float(r['cliente']), 2)
     return datos
 
 
@@ -258,9 +317,19 @@ def leer_facturas(odoo, datos):
     for l in lineas:
         cuentas.setdefault(l['move_id'][0], set()).add(tuple(l['account_id']))
 
+    con_abono = [f['id'] for f in encontradas
+                 if abs(a_float(f['amount_total']) - a_float(f['amount_residual'])) > CENTAVO]
+    notas = odoo.execute_kw('account.move', 'search_read', [[
+        ('move_type', '=', 'out_refund'), ('state', '=', 'posted'), ('reversed_entry_id', 'in', con_abono),
+        ('ref', '=like', 'AUTONC:%')]],
+        {'fields': ['reversed_entry_id', 'amount_total', 'amount_residual']}) if con_abono else []
+
     facturas = {o: [] for o in ordenes}
     for f in encontradas:
         f['cuentas'] = cuentas.get(f['id'], set())
+        # Lo que ya conciliaron nuestras notas de credito de esta factura.
+        f['nc'] = round(sum(a_float(n['amount_total']) - a_float(n['amount_residual'])
+                            for n in notas if n['reversed_entry_id'][0] == f['id']), 2)
         duenas = set(orden_de_factura.get(f['id'], ()))
         for nombre in (f['invoice_origin'] or '', (f['ref'] or '')[len(IDEMPOTENCY_PREFIX):]):
             if nombre in orden_de_so:
@@ -274,15 +343,33 @@ def leer_facturas(odoo, datos):
 # DECISION (sin Odoo ni MySQL: es lo que prueba test_mkp_cobros.py)
 # =============================================================================
 
+def vigentes(facturas):
+    """Sin las que quedaron en cero por su nota de credito (refacturacion). Si
+    todas lo estan, se devuelven todas."""
+    if len(facturas) < 2:
+        return facturas
+    return [f for f in facturas if f['payment_state'] != 'reversed'] or facturas
+
+
+def cupon_neto(fila, dato):
+    """Cupon por asentar: sin la parte que TikTok recupero en esta liquidacion."""
+    reembolso = dato['reembolsos'].get(fila['payment_id'], 0.0)
+    if not reembolso:
+        return dato['cupon']
+    recuperado = round(reembolso - dato['devuelto'], 2)
+    if recuperado < -CENTAVO or recuperado > dato['cupon'] + CENTAVO:
+        raise NoAplicar(ST_MONTO_DIFF, f"REEMBOLSO_SIN_EXPLICAR: TikTok desconto ${reembolso:,.2f} y al cliente le "
+                                       f"devolvieron ${dato['devuelto']:,.2f} (cupon ${dato['cupon']:,.2f}).")
+    return round(dato['cupon'] - recuperado, 2)
+
+
 def elegir_factura(facturas, dato, cxc):
     """La unica factura que puede recibir el cobro, o NoAplicar con la causa."""
     if not dato['sos']:
         raise NoAplicar(ST_NO_INVOICE, 'Sin SO en Odoo para la orden.')
     if not facturas:
         raise NoAplicar(ST_NO_INVOICE, f"Sin factura para {', '.join(sorted(dato['sos']))}.")
-    if len(facturas) > 1:
-        # Refacturacion: la original quedo en cero con su nota de credito.
-        facturas = [f for f in facturas if f['payment_state'] != 'reversed'] or facturas
+    facturas = vigentes(facturas)
     nombres = ', '.join(str(f['name'] or f"borrador {f['id']}") for f in facturas)
     if len(facturas) > 1:
         raise NoAplicar(ST_FACTURA_REVISAR, f"VARIAS_FACTURAS: {nombres}. Definir cual queda vigente.")
@@ -314,18 +401,23 @@ def decidir(fila, dato, facturas, cxc):
                                        f"${monto:,.2f} no se aplica: Finanzas lo reclama.")
     if saldo <= CENTAVO:
         raise NoAplicar(ST_ALREADY_PAID, f"{f['name']} ya no tiene saldo ({f['payment_state']}).")
-    if abs(saldo - total) > CENTAVO:
+    reembolso = dato['reembolsos'].get(fila['payment_id'], 0.0)
+    abonado = round(total - saldo, 2)
+    if abs(abonado) > CENTAVO and not (reembolso and abs(abonado - f['nc']) <= CENTAVO):
         raise NoAplicar(ST_FACTURA_REVISAR, f"CON_ABONOS: {f['name']} tiene saldo ${saldo:,.2f} de "
                                             f"${total:,.2f}: ya le aplicaron un pago o una nota de credito.")
     if dato['sin_orden']:
         raise NoAplicar(ST_MONTO_DIFF, 'SIN_ORDEN: no esta en tiktok_orders y no se sabe si llevo cupon.')
 
-    cupon = dato['cupon']
+    cupon = cupon_neto(fila, dato)
     dif = round(monto - cupon - saldo, 2)
     if abs(dif) <= TOLERANCIA:
         return {'factura': f, 'pago': round(saldo + dif, 2), 'centavos': dif, 'cupon': cupon, 'nota': ''}
     sin_restar = round(monto - saldo, 2)
-    if cupon and abs(sin_restar) <= TOLERANCIA:
+    if reembolso:
+        causa = (f"REEMBOLSO_EN_LA_LIQUIDACION: TikTok desconto ${reembolso:,.2f} de este mismo pago; espera la nota "
+                 f"de credito por ${dato['devuelto']:,.2f}")
+    elif cupon and abs(sin_restar) <= TOLERANCIA:
         if CUPON_FACTURADO == 'aplicar':
             return {'factura': f, 'pago': monto, 'centavos': sin_restar, 'cupon': 0.0,
                     'nota': f"CUPON_FACTURADO ${cupon:,.2f}: ya esta en la venta, no se asienta aparte"}
@@ -385,6 +477,15 @@ def asentar_cupon(odoo, ctx, fila, d, fecha):
         odoo.execute_kw('account.move', 'action_post', [[previos[0]['id']]])
 
 
+def fecha_bloqueada(odoo):
+    """Ultima fecha cerrada en Odoo ('' si no hay). Los campos user_* ya traen las
+    excepciones de bloqueo del usuario con el que corre el flujo."""
+    campos = ['user_fiscalyear_lock_date', 'user_tax_lock_date', 'user_sale_lock_date', 'user_hard_lock_date']
+    compania = odoo.execute_kw('res.company', 'search_read', [[]], {'fields': campos, 'order': 'id', 'limit': 1})[0]
+    # Odoo manda '1-01-01' cuando no hay bloqueo.
+    return max([str(compania[c])[:10].zfill(10) for c in campos if compania[c]] or [''])
+
+
 def saldos_por_cuenta(odoo, move_id):
     """{cuenta: cargo - abono} de un asiento."""
     saldos = Counter()
@@ -413,6 +514,10 @@ def comprobar(odoo, ctx, fila, d, fecha, memo):
         raise CobroRevisar(f"{pago['name']} quedo en {pago['state']}, sin asiento.")
     if str(pago['date'])[:10] != fecha:
         raise CobroRevisar(f"{pago['name']} quedo con fecha {pago['date']} y se pidio {fecha} (periodo cerrado?).")
+    asiento = odoo.execute_kw('account.move', 'read', [[pago['move_id'][0]]], {'fields': ['state', 'date']})[0]
+    if asiento['state'] != 'posted' or str(asiento['date'])[:10] != fecha:
+        raise CobroRevisar(f"{pago['name']}: su asiento quedo {asiento['state']} con fecha {asiento['date']} y se "
+                           f"pidio {fecha} (periodo cerrado?).")
     esperado = {ctx['puente']: d['pago'], ctx['cxc']: -round(d['pago'] - d['centavos'], 2)}
     if d['centavos']:
         esperado[ctx['centavos']] = -d['centavos']
@@ -437,6 +542,8 @@ def comprobar(odoo, ctx, fila, d, fecha, memo):
         cupones = buscar_cupon(odoo, fila['payment_id'])
         if len(cupones) != 1 or cupones[0]['state'] != 'posted':
             raise CobroRevisar(f"{pago['name']}: {len(cupones)} asientos de cupon {ref_cupon(fila['payment_id'])}.")
+        if str(cupones[0]['date'])[:10] != fecha:
+            raise CobroRevisar(f"{cupones[0]['name']}: el cupon quedo con fecha {cupones[0]['date']}, no {fecha}.")
         base, iva = partir_cupon(d['cupon'])
         real = saldos_por_cuenta(odoo, cupones[0]['id'])
         esperado = {c: m for c, m in ((ctx['puente'], d['cupon']), (ctx['cupon'], -base),
@@ -464,16 +571,25 @@ def postear(odoo, factura_id, lineas):
 def retomar(odoo, ctx, fila, dato, facturas, pago):
     """El pago ya existe en Odoo (se perdio la respuesta o la corrida murio).
     No se vuelve a pagar: se completa el cupon si falta y se comprueba."""
-    ligadas = [f for f in facturas if abs(a_float(f['amount_residual'])) <= CENTAVO]
-    if len(facturas) != 1 or not ligadas:
+    facturas = vigentes(facturas)
+    if len(facturas) != 1 or abs(a_float(facturas[0]['amount_residual'])) > CENTAVO:
         raise CobroRevisar(f"{pago['name']} ya existe con el memo '{memo_de(fila['payment_id'])}' y no salda "
                            f"una unica factura de la orden.")
-    f, monto = ligadas[0], a_float(pago['amount'])
-    centavos = round(monto - a_float(f['amount_total']), 2)
-    # El cupon va si el pago fue por lo pagado MENOS el cupon.
-    con_cupon = abs(round(a_float(fila['amount']) - dato['cupon'] - monto, 2)) <= CENTAVO
-    return {'factura': f, 'pago': monto, 'centavos': centavos,
-            'cupon': dato['cupon'] if con_cupon else 0.0, 'nota': 'YA_ESTABA_EN_ODOO'}
+    f, monto = facturas[0], a_float(pago['amount'])
+    saldado = a_float(f['amount_total']) - (f['nc'] if dato['reembolsos'].get(fila['payment_id']) else 0.0)
+    # Pago + cupon tiene que ser todo lo que pago el marketplace. Si no (cambio
+    # el cupon en la fuente entre un intento y otro), el dinero no esta completo.
+    cupon = round(a_float(fila['amount']) - monto, 2)
+    if abs(cupon) > CENTAVO:
+        try:
+            esperado = cupon_neto(fila, dato)
+        except NoAplicar as e:
+            raise CobroRevisar(f"{pago['name']} ya existe y falta su cupon: {e}")
+        if abs(cupon - esperado) > CENTAVO:
+            raise CobroRevisar(f"{pago['name']} es de ${monto:,.2f} y pagaron ${a_float(fila['amount']):,.2f}: falta "
+                               f"asentar ${cupon:,.2f} de cupon, pero hoy la fuente dice ${esperado:,.2f}.")
+    return {'factura': f, 'pago': monto, 'centavos': round(monto - saldado, 2),
+            'cupon': cupon if cupon > CENTAVO else 0.0, 'nota': 'YA_ESTABA_EN_ODOO'}
 
 
 def procesar(odoo, ctx, fila, dato, facturas, pagos):
@@ -486,6 +602,14 @@ def procesar(odoo, ctx, fila, dato, facturas, pagos):
         d = retomar(odoo, ctx, fila, dato, facturas, pagos[0])
     else:
         d = decidir(fila, dato, facturas, ctx['cxc'])
+    # Solo importa si falta escribir algo: un cobro completo se cierra igual.
+    falta = not pagos or (d['cupon'] and not any(c['state'] == 'posted' for c in
+                                                 buscar_cupon(odoo, fila['payment_id'])))
+    if falta:
+        bloqueo = ctx['bloqueo'] if DRY_RUN else fecha_bloqueada(odoo)
+        if fecha <= bloqueo:
+            raise NoAplicar(ST_PERIODO, f"El pago es del {fecha} y Odoo esta cerrado hasta el {bloqueo}. Se aplica "
+                                        f"solo cuando Finanzas abra el periodo.")
     if DRY_RUN:
         return ST_PAID, f"SE APLICARIA {d['factura']['name']} ${d['pago']:,.2f} {d['nota']}".strip(), d
 
@@ -578,9 +702,9 @@ def run():
         if reabiertos:
             log.info(f"Cancelados en Odoo que se vuelven a aplicar: {', '.join(reabiertos)}")
         cur = db.cursor(dictionary=True)
-        cola = leer_cola(cur, desde)
+        cola, dobles = leer_cola(cur, desde), []
         if DRY_RUN:
-            cola = cola_en_seco(cur, desde, cola)
+            cola, dobles = cola_en_seco(cur, desde, cola)
         if SOLO_IDS:
             cola = [f for f in cola if f['payment_id'] in SOLO_IDS]
         log.info(f"{len(cola)} cobro(s) en la cola.")
@@ -602,6 +726,8 @@ def run():
                 orden = str(fila['mkp_order_id'])
                 estado, nota, d = procesar_seguro(odoo, ctx, fila, datos[orden], facturas[orden],
                                                   pagos.get(memo_de(fila['payment_id']), []))
+                if estado == ST_ERROR:
+                    nota = nota_de_error(fila, nota)
                 if not DRY_RUN:
                     cerrar(db, fila, estado, nota)
                     log.info(f"{fila['payment_id']} ${a_float(fila['amount']):,.2f} -> {estado}: {nota}")
@@ -613,21 +739,24 @@ def run():
                 if seguidos >= MAX_FALLOS and not DRY_RUN:
                     detenida = True
                     break
+        db.commit()
+        vistos = {f['payment_id'] for f, _, _, _ in resultados}
+        abiertos = [f for f in leer_abiertos(cur, desde) + dobles if f['payment_id'] not in vistos]
         cur.close()
     finally:
         db.close()
-    reportar(resultados, detenida)
+    reportar(resultados, detenida, abiertos)
     if detenida:
         raise Exception(f"{MAX_FALLOS} fallos seguidos: se detuvo la corrida. Ultimo: {resultados[-1][2]}")
 
 
 def causa_de(estado, nota):
     """'MONTO_DIFF / ENVIO_NO_FACTURADO': para agrupar el resumen."""
-    marca = nota.split(':')[0].split('.')[0]
+    marca = re.sub(r'^INTENTO \d+/\d+ \| ', '', nota or '').split(':')[0].split('.')[0]
     return f"{estado} / {marca}" if marca.isupper() and ' ' not in marca else estado
 
 
-def reportar(resultados, detenida):
+def reportar(resultados, detenida, abiertos=()):
     log.info('')
     log.info(f"{'[EN SECO] ' if DRY_RUN else ''}RESUMEN {MARKETPLACE}")
     cuenta, montos = Counter(), Counter()
@@ -637,6 +766,13 @@ def reportar(resultados, detenida):
     lineas = [f"{causa}: {n} (${montos[causa]:,.2f})" for causa, n in cuenta.most_common()]
     for l in lineas:
         log.info(f"  {l}")
+    # Abiertos de otras corridas: nadie los vuelve a tomar solo, hay que recordarlos.
+    por_resolver = Counter()
+    for a in abiertos:
+        por_resolver[a['status']] += 1
+    pendientes = ', '.join(f'{n} {e}' for e, n in por_resolver.most_common())
+    if pendientes:
+        log.warning(f"  Abiertos de corridas anteriores: {pendientes}")
     hechos = [d for _, estado, _, d in resultados if estado == ST_PAID and d]
     log.info(f"  Pagos ${sum(d['pago'] for d in hechos):,.2f} | cupones ${sum(d['cupon'] for d in hechos):,.2f} "
              f"| centavos ${sum(d['centavos'] for d in hechos):+,.2f}")
@@ -651,11 +787,16 @@ def reportar(resultados, detenida):
                                                               else estado),
                             d['factura']['name'] if d else '', f"{d['pago']:.2f}" if d else '',
                             f"{d['cupon']:.2f}" if d else '', f"{d['centavos']:.2f}" if d else '', nota])
+            for a in abiertos:
+                w.writerow([MARKETPLACE, a['mkp_order_id'], a['payment_id'], str(a['date_released'])[:10],
+                            f"{a_float(a['amount']):.2f}", a['status'], '', '', '', '', a['error_log'] or ''])
     revisar = [f"{f['payment_id']} {e}: {n}" for f, e, n, _ in resultados
-               if e in (ST_CXC, ST_FACTURA_REVISAR, ST_PAGO_DOBLE, ST_MONTO_DIFF, *FALLOS)]
+               if e in (ST_CXC, ST_FACTURA_REVISAR, ST_PAGO_DOBLE, ST_MONTO_DIFF, ST_PERIODO, *FALLOS)]
+    revisar += [f"{a['payment_id']} ${a_float(a['amount']):,.2f} {a['status']}: {a['error_log'] or ''}" for a in abiertos]
     if revisar and not DRY_RUN:
         notify_slack(f":warning: *Cobros de {MARKETPLACE}: {len(revisar)} por revisar* (`{KESTRA_EXECUTION_ID}`)"
                      f"{' - CORRIDA DETENIDA' if detenida else ''}\n" + '\n'.join(lineas) + '\n'
+                     + (f'Abiertos de corridas anteriores: {pendientes}\n' if pendientes else '')
                      + '\n'.join(revisar[:10]))
 
 
