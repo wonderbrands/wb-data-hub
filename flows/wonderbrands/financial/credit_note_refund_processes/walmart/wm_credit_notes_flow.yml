@@ -10,8 +10,9 @@ description: |
   SIN conciliar; 04 la concilia con su factura si Walmart no va a pagar la
   venta, o con el reverso del cobro (102.03.008) cuando arranquen los cobros; 05 reclasifica el producto que regreso (205.06.003 -> 107.06.001).
 
-  Arranca al terminar wm_billing_flow (10:30 CDMX), asi 03 ve las facturas y
-  las cancelaciones de dobles de esa misma corrida.
+  Arranca al terminar wm_payments_flow, que a su vez corre tras wm_billing_flow
+  (10:30 CDMX): 03 ve las facturas y las cancelaciones de dobles del dia, y 04 los
+  cobros ya aplicados.
 
 # =====================================================================
 # EXCLUSION MUTUA (incidente del 26-jul-2026: 549 dobles CFDI). 03 timbra.
@@ -110,10 +111,10 @@ tasks:
           - "*.csv"
 
 triggers:
-  # Mientras 04 no haga reversos, las NC solo necesitan las facturas del dia. En el
-  # MISMO PR que llene WM_NC_REVERSO_DESDE, cambiar el flowId a wm_payments_flow:
-  # 04 tiene que ver que facturas ya estan cobradas y los dos escriben en WMT.
-  - id: despues_de_wm_billing
+  # Despues de los cobros, no de la facturacion: 04 tiene que ver que facturas ya
+  # estan cobradas y los dos escriben en WMT. OJO: con wm_payments_flow apagado
+  # este trigger nunca se dispara (README, "Para encenderlo").
+  - id: despues_de_wm_payments
     type: io.kestra.plugin.core.trigger.Flow
     disabled: true          # se enciende con la autorizacion de produccion
     states:
@@ -121,7 +122,7 @@ triggers:
       - WARNING
     dependsOn:
       - namespace: wonderbrands.financial.billing_processes.walmart
-        flowId: wm_billing_flow
+        flowId: wm_payments_flow
 
 errors:
   - id: slack_alert

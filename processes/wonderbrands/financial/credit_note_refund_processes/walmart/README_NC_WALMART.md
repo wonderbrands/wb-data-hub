@@ -13,7 +13,7 @@
 | `04_conciliacion_wm_nc.py` | Concilia la NC con su factura si Walmart no pagó la venta, o con el reverso del cobro si la pagó (apagado, ver abajo) | Odoo y MySQL |
 | `05_retornos_wm.py` | Reclasifica el producto que regresó y cierra la 107.06.001. Reporta lo que salió, regresó y sigue sin factura | Odoo |
 | `test_nc_wm.py` (solo en `test/`) | 32 pruebas, con Odoo y MySQL simulados | — |
-| `flows/…/walmart/wm_credit_notes_flow.yml` | Flujo, encadenado al término de `wm_billing_flow` | — |
+| `flows/…/walmart/wm_credit_notes_flow.yml` | Flujo, encadenado al término de `wm_payments_flow` (cobros) | — |
 | `migrations/001_…sql` (solo en `test/`) | Agrega `WM_RETURN` a `mkp_refunds_*.source_event` | Aplicada en staging (17-dic) y prod (23-dic) |
 
 Los estados y las causas están en los encabezados de `_wm_nc_common.py` y `03`.
@@ -162,10 +162,10 @@ Total: **$4,663.44**. Se lanza con esos cuatro pedidos en `order_ids` y `max_nc 
 1. ~~`ALTER` de `source_event` en `mkp_refunds_prod`~~: aplicado el 23-dic-2026.
 2. Corrida en seco en producción (`dry_run = true`), con CSV para Finanzas. Es la única que lee el Odoo real.
 3. Visto bueno de Finanzas y piloto (arriba). Verificar cada CFDI en el SAT.
-4. Encender el trigger del flujo (`disabled: false`) y poner `dry_run` en `false`, por PR.
+4. Encender el trigger del flujo (`disabled: false`) y poner `dry_run` en `false`, por PR. **El trigger depende de `wm_payments_flow`:** mientras los cobros sigan apagados, las NC solo salen a mano. Para tenerlas automáticas antes que los cobros, ese PR debe apuntar el `flowId` a `wm_billing_flow` y regresarlo al encender los cobros.
 5. Encender FI y globales cuando Finanzas responda (`WM_NC_SOBRE_FI`, `WM_NC_SOBRE_GLOBAL`).
 6. Abrir octubre y noviembre, y después abril a septiembre (`WM_NC_EMITIR_DESDE`).
-7. Encender los reversos cuando arranquen los cobros, todo en el mismo PR: `WM_NC_REVERSO_DESDE` = primer corte de los cobros, y el trigger de `wm_credit_notes_flow` pasa a depender de `wm_payments_flow` en lugar de `wm_billing_flow`. No antes: con los cobros apagados, las NC nunca arrancarían.
+7. Encender los reversos cuando arranquen los cobros, con `WM_NC_REVERSO_DESDE` = primer corte de los cobros.
 
 ## Candado contra la refacturación
 
