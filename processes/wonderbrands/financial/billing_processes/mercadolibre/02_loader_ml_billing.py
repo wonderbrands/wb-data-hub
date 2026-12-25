@@ -144,6 +144,18 @@ class TimeoutTransport(xmlrpc.client.SafeTransport):
         conn.timeout = self.timeout
         return conn
 
+    ultimo_uso = 0
+
+    def request(self, host, handler, request_body, verbose=False):
+        """xmlrpc repite la petición una vez si el servidor corta la conexión, aunque sea una escritura: un create
+        podría quedar dos veces en Odoo. Aquí se envía una sola vez, y tras 20 s sin uso se abre conexión nueva."""
+        if time.monotonic() - self.ultimo_uso > 20:
+            self.close()
+        try:
+            return self.single_request(host, handler, request_body, verbose)
+        finally:
+            self.ultimo_uso = time.monotonic()
+
 
 class OdooWriteUncertain(Exception):
     """Una escritura falló por red (502, timeout): no se sabe si Odoo hizo commit. No se repite a ciegas,
