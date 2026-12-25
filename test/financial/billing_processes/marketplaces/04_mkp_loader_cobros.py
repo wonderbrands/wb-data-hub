@@ -27,8 +27,11 @@ parciales ni reparto entre facturas. Lo que no cuadra queda con su causa.
 
 REEMBOLSO PARCIAL EN LA MISMA LIQUIDACION (TikTok). TikTok deposita solo la
 diferencia: pagado + reembolso = factura + cupon. El cobro espera la nota de
-credito AUTONC: por la parte del cliente (tiktok_returns); con ella salda el
-resto de la factura, y el cupon se asienta sin la parte que TikTok recupero.
+credito AUTONC: por la parte del cliente; con ella salda el resto de la factura, y
+el cupon se asienta sin la parte que TikTok recupero. Las dos partes salen de
+tiktok_returns: descontado = refund_subtotal + product_platform_discount, exacto en
+las 207 liquidaciones con devolucion desde octubre. No se reparte en proporcion: el
+cupon va por linea. Sin una devolucion que lo explique al centavo, no se aplica.
 
 CONTRA EL DOBLE COBRO
     1. Memo unico: '<TTK|CPL> <payment_id>'.
@@ -65,10 +68,12 @@ import os
 import re
 import sys
 import csv
+import json
 import logging
 import xmlrpc.client
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from itertools import combinations
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s',
                     handlers=[logging.StreamHandler(sys.stdout)])
@@ -80,7 +85,7 @@ if _dir not in sys.path:
 
 from _mkp_common import (ENTORNO, FUENTE, IDEMPOTENCY_PREFIX, KESTRA_EXECUTION_ID, MARKETPLACE, MKP, ODOO_DB,
                          TBL_BILLING, TBL_PAYMENTS, OdooModelProxy, OdooWriteUncertain, a_float,
-                         get_account_id, get_db_connection, notify_slack, validar_entorno)
+                         ahora_cdmx, get_account_id, get_db_connection, notify_slack, validar_entorno)
 from mkp_sources import RETURN_DECIDIDO
 from _mkp_cobros import (CENTAVO, CFG, DRY_RUN, ESPERA_CORTA, ESPERA_LARGA, ST_ALREADY_PAID,
                          ST_COBRO_REVISAR, ST_CXC, ST_ERROR, ST_FACTURA_REVISAR, ST_INCIERTO,
@@ -237,13 +242,13 @@ def en_consulta(cur, sql, ids):
 
 
 def leer_mysql(cur, filas):
-    """{orden: {sos, cupon, envio, cobros, reembolsos, devuelto}}.
-    cobros      pagos de la orden ya aplicados
-    reembolsos  {payment_id: lo que TikTok desconto en esa misma liquidacion}
-    devuelto    parte del cliente de las devoluciones ya resueltas"""
+    """{orden: {sos, cupon, envio, cobros, reembolsos, devoluciones}}.
+    cobros        pagos de la orden ya aplicados
+    reembolsos    {payment_id: lo que TikTok desconto en esa misma liquidacion}
+    devoluciones  [(producto, envio, cupon)] de cada devolucion ya resuelta"""
     ordenes = sorted({str(f['mkp_order_id']) for f in filas})
     datos = {o: {'sos': set(), 'cupon': 0.0, 'envio': 0.0, 'sin_orden': MKP == 'TIKTOK', 'cobros': [],
-                 'reembolsos': {}, 'devuelto': 0.0}
+                 'reembolsos': {}, 'devoluciones': []}
              for o in ordenes}
     for b in en_consulta(cur, f"SELECT mkp_order_id, odoo_so_name FROM {TBL_BILLING} "
                               f"WHERE marketplace = '{MARKETPLACE}' AND odoo_so_name IS NOT NULL "
@@ -265,10 +270,13 @@ def leer_mysql(cur, filas):
             datos[str(t['order_id'])]['reembolsos'][f"{t['statement_id']}:{t['order_id']}"] = \
                 -round(a_float(t['reembolso']), 2)
         decididas = ', '.join(f"'{e}'" for e in RETURN_DECIDIDO)
-        for r in en_consulta(cur, "SELECT order_id, SUM(COALESCE(refund_subtotal, 0) + COALESCE(refund_shipping_fee, 0)) "
-                                  f"AS cliente FROM somos_reyes.tiktok_returns WHERE return_status IN ({decididas}) "
-                                  "AND order_id IN ({}) GROUP BY order_id", ordenes):
-            datos[str(r['order_id'])]['devuelto'] = round(a_float(r['cliente']), 2)
+        for r in en_consulta(cur, "SELECT order_id, refund_subtotal, refund_shipping_fee, discount_amount "
+                                  f"FROM somos_reyes.tiktok_returns WHERE return_status IN ({decididas}) "
+                                  "AND order_id IN ({})", ordenes):
+            descuentos = json.loads(r['discount_amount'] or '[]') or []
+            datos[str(r['order_id'])]['devoluciones'].append((
+                round(a_float(r['refund_subtotal']), 2), round(a_float(r['refund_shipping_fee']), 2),
+                round(sum(a_float(x.get('product_platform_discount')) for x in descuentos), 2)))
     return datos
 
 
@@ -351,16 +359,31 @@ def vigentes(facturas):
     return [f for f in facturas if f['payment_state'] != 'reversed'] or facturas
 
 
+def explicar_reembolso(reembolso, devoluciones):
+    """(parte del cliente, cupon recuperado) de lo que TikTok desconto en UNA
+    liquidacion, o None. La orden puede tener devoluciones de otra liquidacion: se
+    buscan las que suman exactamente lo descontado. Si dos combinaciones distintas
+    lo explican, no se adivina."""
+    opciones = set()
+    for n in range(1, len(devoluciones) + 1):
+        for grupo in combinations(devoluciones[:10], n):
+            producto, envio, cupon = (round(sum(x), 2) for x in zip(*grupo))
+            if abs(producto + cupon - reembolso) <= 0.02:
+                opciones.add((round(producto + envio, 2), cupon))
+    return opciones.pop() if len(opciones) == 1 else None
+
+
 def cupon_neto(fila, dato):
-    """Cupon por asentar: sin la parte que TikTok recupero en esta liquidacion."""
+    """(cupon por asentar, parte del cliente). El cupon va sin lo que TikTok
+    recupero en esta liquidacion."""
     reembolso = dato['reembolsos'].get(fila['payment_id'], 0.0)
     if not reembolso:
-        return dato['cupon']
-    recuperado = round(reembolso - dato['devuelto'], 2)
-    if recuperado < -CENTAVO or recuperado > dato['cupon'] + CENTAVO:
-        raise NoAplicar(ST_MONTO_DIFF, f"REEMBOLSO_SIN_EXPLICAR: TikTok desconto ${reembolso:,.2f} y al cliente le "
-                                       f"devolvieron ${dato['devuelto']:,.2f} (cupon ${dato['cupon']:,.2f}).")
-    return round(dato['cupon'] - recuperado, 2)
+        return dato['cupon'], 0.0
+    partes = explicar_reembolso(reembolso, dato['devoluciones'])
+    if not partes or partes[1] > dato['cupon'] + CENTAVO:
+        raise NoAplicar(ST_MONTO_DIFF, f"REEMBOLSO_SIN_EXPLICAR: TikTok desconto ${reembolso:,.2f} de este pago y "
+                                       f"ninguna devolucion registrada da ese importe (hay {len(dato['devoluciones'])}).")
+    return round(dato['cupon'] - partes[1], 2), partes[0]
 
 
 def elegir_factura(facturas, dato, cxc):
@@ -409,14 +432,16 @@ def decidir(fila, dato, facturas, cxc):
     if dato['sin_orden']:
         raise NoAplicar(ST_MONTO_DIFF, 'SIN_ORDEN: no esta en tiktok_orders y no se sabe si llevo cupon.')
 
-    cupon = cupon_neto(fila, dato)
+    cupon, devuelto = cupon_neto(fila, dato)
     dif = round(monto - cupon - saldo, 2)
     if abs(dif) <= TOLERANCIA:
         return {'factura': f, 'pago': round(saldo + dif, 2), 'centavos': dif, 'cupon': cupon, 'nota': ''}
     sin_restar = round(monto - saldo, 2)
-    if reembolso:
+    if reembolso and abonado < devuelto - TOLERANCIA:
         causa = (f"REEMBOLSO_EN_LA_LIQUIDACION: TikTok desconto ${reembolso:,.2f} de este mismo pago; espera la nota "
-                 f"de credito por ${dato['devuelto']:,.2f}")
+                 f"de credito por ${devuelto:,.2f}")
+    elif reembolso:
+        causa = f"REEMBOLSO_SIN_EXPLICAR: ya hay ${abonado:,.2f} en notas de credito y no cuadra"
     elif cupon and abs(sin_restar) <= TOLERANCIA:
         if CUPON_FACTURADO == 'aplicar':
             return {'factura': f, 'pago': monto, 'centavos': sin_restar, 'cupon': 0.0,
@@ -582,7 +607,7 @@ def retomar(odoo, ctx, fila, dato, facturas, pago):
     cupon = round(a_float(fila['amount']) - monto, 2)
     if abs(cupon) > CENTAVO:
         try:
-            esperado = cupon_neto(fila, dato)
+            esperado, _ = cupon_neto(fila, dato)
         except NoAplicar as e:
             raise CobroRevisar(f"{pago['name']} ya existe y falta su cupon: {e}")
         if abs(cupon - esperado) > CENTAVO:
@@ -766,6 +791,13 @@ def reportar(resultados, detenida, abiertos=()):
     lineas = [f"{causa}: {n} (${montos[causa]:,.2f})" for causa, n in cuenta.most_common()]
     for l in lineas:
         log.info(f"  {l}")
+    # Se reevaluan en cada corrida, pero si la factura no llega alguien tiene que verlo.
+    limite = str((ahora_cdmx() - timedelta(days=DIAS_SIN_FACTURA)).date())
+    viejos = [f for f, e, _, _ in resultados if e == ST_NO_INVOICE and str(f['date_released'])[:10] < limite]
+    if viejos:
+        lineas.append(f"Pagados hace mas de {DIAS_SIN_FACTURA} dias y sin factura: {len(viejos)} "
+                      f"(${sum(a_float(f['amount']) for f in viejos):,.2f})")
+        log.warning(f"  {lineas[-1]}")
     # Abiertos de otras corridas: nadie los vuelve a tomar solo, hay que recordarlos.
     por_resolver = Counter()
     for a in abiertos:
@@ -790,7 +822,9 @@ def reportar(resultados, detenida, abiertos=()):
             for a in abiertos:
                 w.writerow([MARKETPLACE, a['mkp_order_id'], a['payment_id'], str(a['date_released'])[:10],
                             f"{a_float(a['amount']):.2f}", a['status'], '', '', '', '', a['error_log'] or ''])
-    revisar = [f"{f['payment_id']} {e}: {n}" for f, e, n, _ in resultados
+    antiguos = {f['payment_id'] for f in viejos}
+    revisar = [f"{f['payment_id']} {e}: {n}" for f, e, n, _ in resultados if f['payment_id'] in antiguos][:5]
+    revisar += [f"{f['payment_id']} {e}: {n}" for f, e, n, _ in resultados
                if e in (ST_CXC, ST_FACTURA_REVISAR, ST_PAGO_DOBLE, ST_MONTO_DIFF, ST_PERIODO, *FALLOS)]
     revisar += [f"{a['payment_id']} ${a_float(a['amount']):,.2f} {a['status']}: {a['error_log'] or ''}" for a in abiertos]
     if revisar and not DRY_RUN:

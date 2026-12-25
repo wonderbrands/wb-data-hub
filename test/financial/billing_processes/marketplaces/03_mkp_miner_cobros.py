@@ -29,8 +29,8 @@ if _dir not in sys.path:
     sys.path.append(_dir)
 
 from _mkp_common import (ENTORNO, MARKETPLACE, TBL_PAYMENTS, a_float, get_db_connection, notify_slack)
-from _mkp_cobros import (CENTAVO, DRY_RUN, ESPERA_CORTA, ESPERA_LARGA, ESTADOS_MINER, ST_ALREADY_PAID,
-                         ST_ERROR, ST_PAGO_DOBLE, ST_PAID, ST_PENDING, ST_RETIRADO, leer_cobros, primer_dia)
+from _mkp_cobros import (CENTAVO, DRY_RUN, ESPERA_CORTA, ESPERA_LARGA, ESTADOS_MINER, NOTA_DOBLE,
+                         ST_ALREADY_PAID, ST_ERROR, ST_PAGO_DOBLE, ST_PAID, ST_PENDING, ST_RETIRADO, leer_cobros, primer_dia)
 
 
 def decidir_cambio(existente, fila):
@@ -43,7 +43,9 @@ def decidir_cambio(existente, fila):
     if estado in (ST_ERROR,) + ESPERA_CORTA + ESPERA_LARGA:
         return 'actualizar' if distinto or fila['status'] == ST_PAGO_DOBLE else 'nada'
     if estado == ST_PAGO_DOBLE and fila['status'] == ST_PENDING:
-        return 'nada'        # lo marco 04 al ver la factura ya cobrada
+        # Si lo marco 03 y el primer pago ya no viene en el reporte, este es el
+        # bueno. Si lo marco 04, la factura ya esta cobrada en Odoo: se queda.
+        return 'actualizar' if (existente['error_log'] or '').startswith(NOTA_DOBLE) else 'nada'
     if estado in ESTADOS_MINER:
         return 'actualizar' if distinto or estado != fila['status'] else 'nada'
     if estado in (ST_PAID, ST_ALREADY_PAID) and (distinto or fila['status'] != ST_PENDING):
@@ -52,7 +54,7 @@ def decidir_cambio(existente, fila):
 
 
 def leer_existentes(cur):
-    cur.execute(f"SELECT id, payment_id, amount, status FROM {TBL_PAYMENTS} WHERE marketplace = %s",
+    cur.execute(f"SELECT id, payment_id, amount, status, error_log FROM {TBL_PAYMENTS} WHERE marketplace = %s",
                 (MARKETPLACE,))
     return {r['payment_id']: r for r in cur.fetchall()}
 

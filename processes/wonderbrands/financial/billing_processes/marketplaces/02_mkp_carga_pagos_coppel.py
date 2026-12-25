@@ -68,7 +68,9 @@ cargar los demas.
 ARCHIVO CORREGIDO. Si Finanzas reemplaza un reporte con el mismo nombre, los
 renglones que ya no vienen se retiran en la misma transaccion, junto con su cobro
 si todavia no se aplico (RETIRADO). Si ya se aplico no se toca y se avisa. Si
-desaparece mas del 10% del archivo no se carga nada: parece otro reporte.
+pudo aplicarse (ERROR, COBRO_INCIERTO, PERIODO_CERRADO) pasa a COBRO_REVISAR: ni se
+retira ni se aplica. Si no coincide ningun renglon, o desaparece mas del 10%, no
+se carga nada: parece otro reporte.
 """
 
 import os
@@ -89,8 +91,9 @@ if _dir not in sys.path:
     sys.path.append(_dir)
 
 from _mkp_common import ENTORNO, TBL_PAYMENTS, get_db_connection, notify_slack
-from _mkp_cobros import (COPPEL_PREVIO, DRY_RUN, SIN_ESCRITURA, ST_ALREADY_PAID, ST_DEVOLUCION, ST_PAGO_DOBLE,
-                         ST_RETIRADO, id_coppel)
+from _mkp_cobros import (COPPEL_PREVIO, DRY_RUN, SIN_ESCRITURA, ST_ALREADY_PAID, ST_COBRO_REVISAR,
+                         ST_DEVOLUCION, ST_ERROR, ST_INCIERTO, ST_PAGO_DOBLE, ST_PERIODO, ST_PROCESSING,
+                         ST_RETIRADO, id_coppel, memo_de)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s',
                     handlers=[logging.StreamHandler(sys.stdout)])
@@ -375,16 +378,28 @@ def retirar_ausentes(cur, registros, nombre):
                 (nombre[:255],))
     antes = cur.fetchall()
     ausentes = [r for r in antes if llave(r) not in vigentes]
-    if len(ausentes) > MAX_RETIRADAS * len(antes) and len(ausentes) > 5:
-        raise Exception(f"{nombre}: faltan {len(ausentes)} de los {len(antes)} renglones que ya tenia. No parece "
-                        f"una correccion; no se cargo. Si es otro reporte, subirlo con otro nombre.")
+    if ausentes and (len(ausentes) == len(antes)
+                     or (len(ausentes) > MAX_RETIRADAS * len(antes) and len(ausentes) > 5)):
+        raise Exception(f"{nombre}: faltan {len(ausentes)} de los {len(antes)} renglones que ya tenia; no se cargo. "
+                        f"Si es OTRO corte, subirlo con otro nombre. Si es el MISMO con la fecha corregida, no basta "
+                        f"con otro nombre: los renglones con la fecha equivocada seguirian vivos y se cobrarian. "
+                        f"Pedir a Data que los retire antes.")
     libres = SIN_ESCRITURA + (ST_DEVOLUCION, ST_PAGO_DOBLE)
+    dudosos = (ST_ERROR, ST_PERIODO, ST_INCIERTO, ST_PROCESSING)
     avisos = []
     for r in ausentes:
         pid = id_coppel(r['fecha_corte'], r['pedido'], r['tipo'], r['seq'])
         cur.execute(f"SELECT status FROM {TBL_PAYMENTS} WHERE marketplace = 'COPPEL' AND payment_id = %s FOR UPDATE",
                     (pid,))
         cobro = cur.fetchone()
+        if cobro and cobro['status'] in dudosos:
+            cur.execute(f"UPDATE {TBL_PAYMENTS} SET status = %s, processed_at = NOW(), error_log = %s "
+                        f"WHERE marketplace = 'COPPEL' AND payment_id = %s AND status = %s",
+                        (ST_COBRO_REVISAR, f"Ya no viene en {nombre} y estaba en {cobro['status']}: buscar en Odoo el "
+                                           f"pago '{memo_de(pid)}'. Si no existe, marcar RETIRADO.", pid, cobro['status']))
+            avisos.append(f"{pid} ${r['imp_contado']:,.2f}: ya no viene en {nombre} y pudo haberse pagado "
+                          f"({cobro['status']}). Queda en {ST_COBRO_REVISAR}: buscar '{memo_de(pid)}' en Odoo.")
+            continue
         if cobro and cobro['status'] not in libres + (ST_ALREADY_PAID, ST_RETIRADO):
             avisos.append(f"{pid} ${r['imp_contado']:,.2f}: ya no viene en {nombre} y su cobro esta en "
                           f"{cobro['status']}. No se toco: revisarlo en Odoo.")

@@ -55,7 +55,7 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 | `ALREADY_PAID` | La factura ya no tenía saldo (por ejemplo, tiene nota de crédito) | Final |
 | `PAGO_DOBLE` | Segundo pago de una orden ya pagada, aunque el primero sea anterior al arranque | Finanzas reclama. Se avisa al detectarlo y sale en el CSV de cada corrida |
 | `DEVOLUCION` | Importe negativo | Insumo del flujo de notas de crédito |
-| `NO_INVOICE` | Sin SO, sin factura, en borrador o `FACTURA_SIN_CFDI` | Se revisa cada 12 h. Con más de 7 días desde el pago se avisa |
+| `NO_INVOICE` | Sin SO, sin factura, en borrador o `FACTURA_SIN_CFDI` | Se revisa cada 12 h. Con más de 7 días desde el pago sale en Slack en cada corrida |
 | `PERIODO_CERRADO` | La fecha del pago está bloqueada en Odoo | Se aplica solo cuando Finanzas abra el periodo; se revisa cada 12 h |
 | `CXC_INCORRECTA` | La factura está en otra cuenta por cobrar | Contabilidad corrige; se revisa cada 72 h |
 | `MONTO_DIFF` | Diferencia mayor a $1. Causas: `CUPON_FACTURADO`, `ENVIO_NO_FACTURADO`, `REEMBOLSO_EN_LA_LIQUIDACION`, `REEMBOLSO_SIN_EXPLICAR`, `PAGADO_DE_MENOS`, `PAGADO_DE_MAS`, `SIN_ORDEN` | Se revisa cada 72 h |
@@ -63,11 +63,17 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 | `ERROR` | Odoo rechazó la operación. La nota dice `INTENTO n/3` | Se reintenta a las 12 h, hasta 3 veces. Después espera a `reintentar_errores` |
 | `COBRO_INCIERTO` | Se perdió la respuesta de Odoo | Pasadas 2 h se busca el memo y se completa lo que falte |
 | `COBRO_REVISAR` | Se escribió y no quedó como se esperaba | A mano. No se reintenta. Se recuerda en cada corrida |
-| `RETIRADO` | Finanzas corrigió el reporte de Coppel y el renglón ya no viene | Final, salvo que vuelva a aparecer |
+| `RETIRADO` | Finanzas corrigió el reporte de Coppel y el renglón ya no viene | Final, salvo que vuelva a aparecer. Si era el primer pago de una orden con dos, el segundo se reabre solo |
 
 **`CUPON_FACTURADO`:** desde diciembre la SO de TikTok llega con el cupón sumado y el 1a1 lo facturó (277 facturas, $746,869.35 al 24-dic). Por defecto se retienen. Con `MKP_CUPON_FACTURADO=aplicar` la factura se cobra completa y el cupón no se asienta aparte. Lo decide Finanzas.
 
-**`REEMBOLSO_EN_LA_LIQUIDACION`:** TikTok pagó la venta y descontó un reembolso parcial en el mismo statement (6 casos del 1 al 24-dic, $19,400.46). Siempre se cumple *pagado + reembolso = factura + cupón*. El cobro espera la nota de crédito `AUTONC:` por la parte del cliente (`tiktok_returns`) y con ella salda el resto de la factura. El cupón se asienta sin la parte que TikTok recuperó. Ejemplo, orden 587172470412707373: factura 2,639.00; NC 263.90; cobro 2,375.10; cupón 30.00 − 3.00 = 27.00; pagado 2,402.10.
+**`REEMBOLSO_EN_LA_LIQUIDACION`:** TikTok pagó la venta y descontó un reembolso parcial en el mismo statement (6 casos del 1 al 24-dic, $19,400.46). Siempre se cumple *pagado + reembolso = factura + cupón*. El cobro espera la nota de crédito `AUTONC:` por la parte del cliente y con ella salda el resto de la factura. El cupón se asienta sin la parte que TikTok recuperó. Ejemplo, orden 587172470412707373: factura 2,639.00; NC 263.90; cobro 2,375.10; cupón 30.00 − 3.00 = 27.00; pagado 2,402.10.
+
+- **De dónde sale cada parte:** `tiktok_returns`. Lo descontado es `refund_subtotal` + `product_platform_discount` (en `discount_amount`), exacto en las 207 liquidaciones con devolución desde octubre. No se reparte en proporción a la orden, porque el cupón va por línea: en 587466136180786435 la proporción daría 37.79 y TikTok recuperó 88.72.
+- **Varias devoluciones en la orden:** se toman solo las que suman lo descontado en esa liquidación. Si dos combinaciones distintas lo explican, no se elige.
+- **`REEMBOLSO_SIN_EXPLICAR`:** la devolución aún no está cargada, no cuadra al centavo o las notas de crédito no corresponden. No se aplica y se revisa cada 72 h.
+
+**`PERIODO_CERRADO`:** se toma el más reciente de los cuatro bloqueos de Odoo (ejercicio, impuestos, ventas y definitivo), con las excepciones del usuario del flujo. El de ventas no aplica a un diario de banco, así que un mes cerrado solo para ventas también retiene los cobros. Es a propósito, igual que en Mercado Libre: retener no daña y el cobro sale solo al abrir.
 
 ## Contra el doble cobro
 
@@ -105,7 +111,8 @@ El cobro salda la factura completa o no se aplica. No hay pagos parciales.
 
 **Coppel** (reporte de pago, sin API):
 - Finanzas deja el archivo en Drive, en "Coppel - Reporte de pagos". 02 revisa la carpeta y carga cada archivo una vez, completo o nada.
-- **Archivo corregido:** hay que subirlo con el mismo nombre. Los renglones que ya no vienen se retiran, salvo los que ya se cobraron, que se avisan. Si faltan más del 10 % de los renglones (y más de 5), no se carga: parece otro reporte.
+- **Archivo corregido:** hay que subirlo con el mismo nombre. Los renglones que ya no vienen se retiran. Los ya cobrados no se tocan y se avisan. Los que pudieron cobrarse (`ERROR`, `COBRO_INCIERTO`, `PERIODO_CERRADO`, `PROCESSING`) pasan a `COBRO_REVISAR`: ni se retiran ni se aplican.
+- **Reemplazo rechazado:** no se carga si no coincide ningún renglón, o si faltan más del 10 % (y más de 5). Si es otro corte, hay que subirlo con otro nombre. Si es el mismo corte con la fecha corregida, **no basta con otro nombre**: los renglones con la fecha equivocada seguirían vivos y se cobrarían. Data tiene que retirarlos antes.
 - **Archivo ajeno en la carpeta:** se ignora con aviso. Un reporte que no se puede leer hace fallar el flujo al final, después de cargar los demás.
 - **En seco,** 02 deja lo que leyó en `MKP_COPPEL_PREVIO` y 03 y 04 lo toman en cuenta: se puede revisar un corte nuevo antes de guardarlo.
 - 4,514 de 4,515 ventas de octubre y noviembre coinciden con la orden a ±$1.

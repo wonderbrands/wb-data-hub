@@ -167,7 +167,7 @@ def fac(total=1000.0, saldo=None, **k):
 
 def dato(cupon=0.0, envio=0.0, **k):
     return dict({'sos': {'SO1'}, 'cupon': cupon, 'envio': envio, 'sin_orden': False, 'cobros': [],
-                 'reembolsos': {}, 'devuelto': 0.0}, **k)
+                 'reembolsos': {}, 'devoluciones': []}, **k)
 
 
 def fila(monto=1000.0, pid='S1:O1'):
@@ -264,8 +264,8 @@ class Fuentes(unittest.TestCase):
 
 
 class Miner(unittest.TestCase):
-    def cambio(self, estado, monto=10, nuevo='PENDING'):
-        return TK[2].decidir_cambio({'status': estado, 'amount': 10}, {'amount': monto, 'status': nuevo})
+    def cambio(self, estado, monto=10, nuevo='PENDING', nota=None):
+        return TK[2].decidir_cambio({'status': estado, 'amount': 10, 'error_log': nota}, {'amount': monto, 'status': nuevo})
 
     def test_aplicado_nunca_se_reabre(self):
         self.assertEqual(self.cambio('ODOO_PAID'), 'nada')
@@ -281,7 +281,15 @@ class Miner(unittest.TestCase):
         self.assertEqual(self.cambio('MONTO_DIFF'), 'nada')
 
     def test_doble_que_marco_el_loader_no_vuelve_a_pendiente(self):
-        self.assertEqual(self.cambio('PAGO_DOBLE'), 'nada')
+        self.assertEqual(self.cambio('PAGO_DOBLE', nota='La orden ya se cobro con S0:O1.'), 'nada')
+
+    def test_doble_que_marco_el_miner_se_reabre_si_se_retira_el_primero(self):
+        c1, c2 = date(2026, 12, 1), date(2026, 12, 8)
+        pagos = [pago('A', 10, c1), pago('A', 10, c2)]
+        doble = CP[1].clasificar(pagos, c1)[1]
+        ya = {'status': 'PAGO_DOBLE', 'amount': 10, 'error_log': doble['nota']}
+        self.assertEqual(CP[2].decidir_cambio(ya, doble), 'nada')                          # siguen los dos
+        self.assertEqual(CP[2].decidir_cambio(ya, CP[1].clasificar(pagos[1:], c1)[0]), 'actualizar')
 
 
 class Decision(unittest.TestCase):
@@ -593,9 +601,10 @@ class Retomar(unittest.TestCase):
 class ReembolsoEnLaLiquidacion(unittest.TestCase):
     """587172470412707373: factura 2,639.00, cupon 30.00; TikTok desconto 266.90
     (263.90 del cliente y 3.00 de cupon) y pago 2,402.10."""
+    DEV = (263.90, 0.0, 3.0)
 
     def dato(self, **k):
-        return dato(**dict({'cupon': 30.0, 'reembolsos': {'S1:O1': 266.90}, 'devuelto': 263.90}, **k))
+        return dato(**dict({'cupon': 30.0, 'reembolsos': {'S1:O1': 266.90}, 'devoluciones': [self.DEV]}, **k))
 
     def decidir(self, saldo=2375.10, nc=263.90, **k):
         f = fac(2639.0, saldo=saldo, nc=nc, payment_state='partial')
@@ -622,9 +631,36 @@ class ReembolsoEnLaLiquidacion(unittest.TestCase):
     def test_sin_reembolso_en_esta_liquidacion(self):
         self.rechazo('CON_ABONOS', reembolsos={'OTRO:O1': 266.90})
 
-    def test_descuento_que_no_se_explica(self):
-        self.rechazo('REEMBOLSO_SIN_EXPLICAR', devuelto=200.0)
-        self.rechazo('REEMBOLSO_SIN_EXPLICAR', devuelto=300.0)
+    def test_devolucion_que_aun_no_se_carga(self):
+        """Sin ella, los 266.90 se tomaban como cupon recuperado y se cobraba completa."""
+        self.rechazo('REEMBOLSO_SIN_EXPLICAR', devoluciones=[], saldo=2639.0, nc=0.0)
+        o = Odoo(1000.0)
+        d = dato(cupon=100.0, reembolsos={'S1:O1': 80.0})
+        self.assertEqual(Aplicacion().correr(o, 1020.0, d)[0], 'MONTO_DIFF')
+        self.assertEqual(o.escrituras, [])
+
+    def test_descuento_que_no_cuadra_al_centavo(self):
+        self.rechazo('REEMBOLSO_SIN_EXPLICAR', devoluciones=[(263.90, 0.0, 2.0)])
+        # Mas cupon que el que hubo: con una nota de 200 cuadraria con un cupon negativo.
+        self.rechazo('REEMBOLSO_SIN_EXPLICAR', devoluciones=[(200.0, 0.0, 66.90)], saldo=2439.0, nc=200.0)
+
+    def test_devolucion_posterior_en_otra_liquidacion(self):
+        for otras in ([(500.0, 0.0, 5.0)], [(500.0, 0.0, 5.0), (90.0, 10.0, 0.0)]):
+            self.assertEqual(self.decidir(devoluciones=otras + [self.DEV])['cupon'], 27.0)
+
+    def test_dos_devoluciones_en_la_misma_liquidacion(self):
+        self.assertEqual(self.decidir(devoluciones=[(200.0, 0.0, 2.0), (63.90, 0.0, 1.0)])['cupon'], 27.0)
+
+    def test_si_dos_combinaciones_lo_explican_no_se_adivina(self):
+        self.assertIsNone(TK[3].explicar_reembolso(100.0, [(100.0, 0.0, 0.0), (90.0, 0.0, 10.0)]))
+        self.assertEqual(TK[3].explicar_reembolso(100.0, [(90.0, 0.0, 10.0)] * 2), (90.0, 10.0))
+
+    def test_cupon_por_linea_no_proporcional(self):
+        """587466136180786435: la proporcion daria 37.79 de cupon; TikTok recupero 88.72."""
+        self.assertEqual(TK[3].explicar_reembolso(2158.99, [(2070.27, 0.0, 88.72)]), (2070.27, 88.72))
+
+    def test_con_la_nota_completa_y_sin_cuadrar(self):
+        self.rechazo('no cuadra', saldo=2370.10, nc=268.90)
 
     def test_se_aplica_y_se_retoma(self):
         o = Odoo(2639.0)
@@ -652,7 +688,7 @@ class Avisos(unittest.TestCase):
             def close(self): pass
         r = m.guardar(Db(), filas, {})
         self.assertEqual([('PAGO DOBLE' in a, 'x:A:2' in a) for a in r['avisos']], [(True, True)])
-        ya = {f['payment_id']: {'id': 1, 'amount': 10, 'status': f['status']} for f in filas}
+        ya = {f['payment_id']: {'id': 1, 'amount': 10, 'status': f['status'], 'error_log': f['nota']} for f in filas}
         self.assertEqual(m.guardar(Db(), filas, ya)['avisos'], [])
 
     def test_abiertos_en_slack_y_csv_aunque_no_haya_cola(self):
@@ -670,6 +706,18 @@ class Avisos(unittest.TestCase):
         for e in ('PAGO_DOBLE', 'COBRO_REVISAR', 'NO_INVOICE'):
             self.assertIn(f'1 {e}', slack[0])
             self.assertIn(f'S:{e}', texto)
+
+    def test_sin_factura_de_mas_de_7_dias_que_se_reevalua_hoy(self):
+        vieja = dict(fila(pid='S:V'), date_released=datetime(2020, 1, 1), status='NO_INVOICE', error_log='Sin factura')
+        nueva = dict(fila(pid='S:N'), mkp_order_id='O2', date_released=datetime(2099, 1, 1))
+        slack = []
+        Corrida().correr([vieja, nueva], Odoo(), sin_factura=True, abiertos=[vieja], slack=slack)
+        self.assertIn('sin factura: 1 ', slack[0])
+        self.assertIn('S:V', slack[0])
+        self.assertNotIn('S:N', slack[0])
+        slack = []
+        Corrida().correr([nueva], Odoo(), sin_factura=True, slack=slack)
+        self.assertEqual(slack, [])
 
     def test_tope_de_intentos(self):
         L = TK[3]
@@ -789,7 +837,7 @@ class CargaCoppel(unittest.TestCase):
         self.assertEqual(self.cobros(db), {'2026-12-08:A': 'RETIRADO', '2026-12-08:B': 'ODOO_PAID',
                                            '2026-12-08:C': 'PENDING'})
         self.assertTrue(any('revisarlo en Odoo' in a for a in avisos))
-        self.assertEqual(TK[2].decidir_cambio({'status': 'RETIRADO', 'amount': 10}, {'amount': 10, 'status': 'PENDING'}),
+        self.assertEqual(TK[2].decidir_cambio({'status': 'RETIRADO', 'amount': 10, 'error_log': ''}, {'amount': 10, 'status': 'PENDING'}),
                          'actualizar')
 
     def test_otro_archivo_no_retira_nada(self):
@@ -804,6 +852,27 @@ class CargaCoppel(unittest.TestCase):
         with self.assertRaises(Exception):
             C02.cargar(db, self.registros('OTRO'), 'dic.xlsx')
         self.assertEqual(self.tabla(db), antes)
+
+    def test_reemplazo_sin_ningun_renglon_en_comun_se_rechaza_aunque_sea_corto(self):
+        for n in (1, 5):
+            db, antes = Lite(), [f'V{i}' for i in range(n)]
+            C02.cargar(db, self.registros(*antes), 'dic.xlsx')
+            with self.assertRaises(Exception) as e:
+                C02.cargar(db, self.registros(*[f'N{i}' for i in range(n)]), 'dic.xlsx')
+            self.assertIn('fecha equivocada', str(e.exception))
+            self.assertEqual(self.tabla(db), antes)
+
+    def test_lo_que_pudo_pagarse_no_se_retira_ni_se_vuelve_a_cobrar(self):
+        for estado in ('ERROR', 'PERIODO_CERRADO', 'COBRO_INCIERTO', 'PROCESSING'):
+            db = Lite()
+            C02.cargar(db, self.registros('A', 'B'), 'dic.xlsx')
+            db.execute("INSERT INTO mkp_payments_prod (marketplace, payment_id, status) VALUES ('COPPEL', %s, %s)",
+                       ('2026-12-08:A', estado))
+            db.commit()
+            avisos = C02.cargar(db, self.registros('B'), 'dic.xlsx')
+            self.assertEqual(self.cobros(db), {'2026-12-08:A': 'COBRO_REVISAR'})
+            self.assertEqual(self.tabla(db), ['A', 'B'])
+            self.assertIn('CPL 2026-12-08:A', avisos[0])
 
     def test_carga_interrumpida_no_deja_nada_a_medias(self):
         db = Lite()

@@ -81,7 +81,10 @@ ST_RETIRADO = 'RETIRADO'                # Finanzas corrigio el reporte y el reng
 # 04 los vuelve a evaluar solo: no hay nada escrito en Odoo por ellos.
 ESPERA_CORTA = (ST_NO_INVOICE, ST_PERIODO)
 ESPERA_LARGA = (ST_CXC, ST_MONTO_DIFF, ST_FACTURA_REVISAR)
-SIN_ESCRITURA = (ST_PENDING, ST_ERROR) + ESPERA_CORTA + ESPERA_LARGA
+# Seguro que no hay pago en Odoo. ERROR y PERIODO_CERRADO no estan: pueden haber
+# pagado y quedarse sin el cupon.
+SIN_ESCRITURA = (ST_PENDING, ST_NO_INVOICE) + ESPERA_LARGA
+NOTA_DOBLE = 'Orden ya pagada con'      # asi empieza la nota de un PAGO_DOBLE que puso 03
 
 
 def primer_dia():
@@ -127,7 +130,7 @@ def clasificar(pagos, desde):
         elif p['order_id'] in primero:
             previo = primero[p['order_id']]
             estado = ST_PAGO_DOBLE
-            nota = (f"Orden ya pagada con {previo['payment_id']} (${previo['amount']:,.2f}, "
+            nota = (f"{NOTA_DOBLE} {previo['payment_id']} (${previo['amount']:,.2f}, "
                     f"{str(previo['fecha'])[:10]}). No se aplica: Finanzas lo reclama.")
         else:
             primero[p['order_id']] = p
