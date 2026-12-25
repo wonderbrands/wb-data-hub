@@ -1,7 +1,7 @@
 """
 09_loader_wm_payments.py
 ------------------------
-APLICACION DE COBROS DE WALMART EN ODOO (EN PRUEBAS)
+APLICACION DE COBROS DE WALMART EN ODOO
 
 Toma las filas de finance.mkp_payments_* que dejo 08 y registra un pago por
 factura en el diario WMT, con la fecha del corte de Walmart.
@@ -38,16 +38,20 @@ CONTRA EL DOBLE COBRO
   3. Una escritura sin respuesta deja la fila en COBRO_INCIERTO. No se retoma en
      la misma corrida (Odoo puede seguir guardando el pago) sino pasadas
      HORAS_INCIERTO, y siempre por el paso 2. Lo mismo una fila en PROCESSING de
-     una corrida que murio. (El loader de Amazon la deja en ERROR y la vuelve a
-     aplicar sin buscar: ese defecto no se copia.)
+     una corrida que murio.
   4. El saldo se vuelve a leer justo antes de cada pago.
   5. Solo se reintentan lecturas (OdooModelProxy).
+
+PERIODO CERRADO. Odoo no rechaza un pago con fecha bloqueada: lo registra con
+fecha de hoy. 09 no lo intenta (PERIODO_CERRADO) y despues de cada pago compara
+la fecha del asiento con la del corte.
 
 VARIABLES
   WM_COBROS_DESDE=AAAA-MM-DD   primer corte (obligatoria, la decide Finanzas)
   WM_COBROS_CORTE=AAAA-MM-DD   opcional: solo ese corte
   WM_COBROS_DRY_RUN=0          escribe en Odoo (por defecto solo dice que haria)
   WM_COBROS_MAX=20             filas por corrida
+  WM_COBROS_PEDIDOS=600...,600...   opcional: solo esos pedidos (piloto y pruebas)
 """
 
 import os
@@ -66,7 +70,8 @@ from _wm_common import (
     validar_entorno)
 from _wm_cobros_common import (
     COBROS_CORTE, DRY_RUN, ESTADOS_ESPERA, ST_ALREADY_PAID, ST_COBRO_REVISAR, ST_CXC, ST_ERROR,
-    ST_ESPERA, ST_FACTURA_REVISAR, ST_INCIERTO, ST_NO_CUADRA, ST_PAID, ST_PENDING, ST_PROCESSING,
+    ST_ESPERA, ST_FACTURA_REVISAR, ST_INCIERTO, ST_NO_CUADRA, ST_PAID, ST_PENDING,
+    ST_PERIODO, ST_PROCESSING,
     TBL_PAYMENTS, TOLERANCIA_CENTAVOS, linea_de_payment_id, primer_corte, validar_fecha)
 
 log = logging.getLogger(__name__)
@@ -78,6 +83,7 @@ ACCOUNT_VENTAS = '401.01.001'
 ACCOUNT_IVA_COBRADO = '208.01.001'
 
 MAX_COBROS = int(os.getenv('WM_COBROS_MAX', '20'))
+SOLO_PEDIDOS = [p.strip() for p in os.getenv('WM_COBROS_PEDIDOS', '').split(',') if p.strip()]
 HORAS_INCIERTO = 2       # antes de resolver un cobro del que no se sabe el resultado
 HORAS_ESPERA = 12        # antes de volver a evaluar una fila en espera
 PAGO_CANCELADO = ('canceled', 'cancel', 'rejected')
@@ -111,7 +117,8 @@ def cargar_contexto(odoo):
            'iva_cobrado': get_account_id(odoo, ACCOUNT_IVA_COBRADO),
            'exigibilidad': {}}
     diario = odoo.execute_kw('account.journal', 'search_read', [[('code', '=', JOURNAL_COBROS)]],
-                             {'fields': ['id', 'default_account_id', 'inbound_payment_method_line_ids']})
+                             {'fields': ['id', 'default_account_id', 'inbound_payment_method_line_ids',
+                                         'company_id']})
     if len(diario) != 1:
         raise Exception(f"Se esperaba un diario {JOURNAL_COBROS}; hay {len(diario)}.")
     diario = diario[0]
@@ -124,6 +131,11 @@ def cargar_contexto(odoo):
     if not metodos:
         raise Exception(f"El diario {JOURNAL_COBROS} no tiene un pago entrante con la cuenta {ACCOUNT_PUENTE}.")
     ctx['diario'], ctx['metodo'] = diario['id'], metodos[0]['id']
+    # Con una fecha bloqueada Odoo NO rechaza el pago: lo registra con fecha de
+    # hoy sin avisar (visto en pruebas el 24-dic). Se revisa antes de escribir.
+    bloqueos = odoo.execute_kw('res.company', 'read', [[diario['company_id'][0]]],
+                               {'fields': ['fiscalyear_lock_date', 'tax_lock_date', 'hard_lock_date']})[0]
+    ctx['bloqueo'] = max(str(bloqueos[c] or '') for c in ('fiscalyear_lock_date', 'tax_lock_date', 'hard_lock_date'))
     return ctx
 
 
@@ -134,19 +146,20 @@ def cargar_contexto(odoo):
 def leer_cola(db):
     """Primero lo que quedo a medias, luego lo nuevo y al final lo que espera."""
     esperas = ', '.join(['%s'] * len(ESTADOS_ESPERA))
+    pedidos = f"AND mkp_order_id IN ({', '.join(['%s'] * len(SOLO_PEDIDOS))})" if SOLO_PEDIDOS else ''
     cursor = db.cursor(dictionary=True)
     cursor.execute(f"""
         SELECT id, mkp_order_id, payment_id, amount, date_released, status
         FROM {TBL_PAYMENTS}
         WHERE marketplace = %s AND date_released >= %s
-          AND (%s = '' OR date_released = %s)
+          AND (%s = '' OR date_released = %s) {pedidos}
           AND (status = %s
                OR (status IN (%s, %s) AND processed_at < NOW() - INTERVAL %s HOUR)
                OR (status IN ({esperas})
                    AND (processed_at IS NULL OR processed_at < NOW() - INTERVAL %s HOUR)))
         ORDER BY FIELD(status, %s, %s, %s) DESC, date_released, payment_id
         LIMIT %s
-    """, (MARKETPLACE, primer_corte(), COBROS_CORTE, COBROS_CORTE or None, ST_PENDING,
+    """, (MARKETPLACE, primer_corte(), COBROS_CORTE, COBROS_CORTE or None, *SOLO_PEDIDOS, ST_PENDING,
           ST_INCIERTO, ST_PROCESSING, HORAS_INCIERTO, *ESTADOS_ESPERA, HORAS_ESPERA,
           ST_PENDING, ST_PROCESSING, ST_INCIERTO, MAX_COBROS))
     filas = cursor.fetchall()
@@ -366,7 +379,7 @@ def pagos_con_memo(odoo, prefijo):
     """Pagos vivos del corte y la linea. El 'like' solo acerca; decide startswith."""
     pagos = odoo.execute_kw('account.payment', 'search_read',
                             [[('memo', '=like', f'{prefijo}%'), ('state', 'not in', list(PAGO_CANCELADO))]],
-                            {'fields': ['id', 'name', 'memo', 'amount', 'state', 'move_id']})
+                            {'fields': ['id', 'name', 'memo', 'amount', 'state', 'date', 'move_id']})
     return [p for p in pagos if (p['memo'] or '').startswith(prefijo)]
 
 
@@ -444,8 +457,14 @@ def terminar_pago(odoo, ctx, pago_id, factura, esperado):
                            f"{esperado}. Estado {pago['state']}, sin conciliar.")
     if pago['state'] == 'draft':
         ejecutar_sin_retorno(odoo, 'account.payment', 'action_post', [pago_id])
-        if leer()['state'] == 'draft':
-            raise CobroRevisar(f"El pago {pago_id} sigue en borrador despues de publicarlo.")
+    # Odoo 18: publicar un pago creado con lineas propias NO publica su asiento
+    # (visto en pruebas el 24-dic: pago 'in_process' y asiento en borrador).
+    asiento = pago['move_id'][0]
+    estado = lambda: odoo.execute_kw('account.move', 'read', [[asiento]], {'fields': ['state']})[0]['state']
+    if estado() == 'draft':
+        ejecutar_sin_retorno(odoo, 'account.move', 'action_post', [asiento])
+    if estado() != 'posted' or leer()['state'] == 'draft':
+        raise CobroRevisar(f"El pago {pago_id} o su asiento siguen en borrador despues de publicarlos.")
     del_pago = [l['id'] for l in lineas if l['account_id'][0] == ctx['cxc'] and not l['reconciled']]
     de_factura = [l['id'] for l in lineas_cxc(odoo, factura['id']) if not l['reconciled']]
     if del_pago and de_factura:
@@ -483,6 +502,11 @@ def comprobar(odoo, ctx, factura, memo, saldo_esperado, p):
     hechos = [h for h in pagos_con_memo(odoo, memo) if h['memo'] == memo]
     if len(hechos) != 1:
         raise CobroRevisar(f"{factura['name']}: {len(hechos)} pagos con el memo '{memo}'.")
+    if str(hechos[0]['date']) != memo[4:14] or not hechos[0]['move_id']:
+        raise CobroRevisar(f"{hechos[0]['name']}: fecha {hechos[0]['date']} o sin asiento; el corte es {memo[4:14]}.")
+    asiento = odoo.execute_kw('account.move', 'read', [[hechos[0]['move_id'][0]]], {'fields': ['date']})[0]
+    if str(asiento['date']) != memo[4:14]:
+        raise CobroRevisar(f"{hechos[0]['name']}: Odoo puso el asiento con fecha {asiento['date']}, no {memo[4:14]}.")
     saldo = saldo_de(odoo, factura['id'])
     if abs(saldo - saldo_esperado) > CENTAVO:
         raise CobroRevisar(f"{factura['name']}: quedo con saldo {saldo:.2f} y se esperaba {saldo_esperado:.2f}.")
@@ -520,6 +544,9 @@ def procesar(odoo, db, ctx, fila):
 
     # Siempre lo primero: que hay ya en Odoo de este corte y esta linea.
     previos = pagos_con_memo(odoo, prefijo)
+
+    if fecha <= ctx['bloqueo'] and not previos:
+        raise NoAplicar(ST_PERIODO, f"El corte {fecha} cae en un periodo bloqueado (hasta {ctx['bloqueo']}).")
 
     facturacion = leer_facturacion(db, fila['mkp_order_id'])
     try:
@@ -631,7 +658,7 @@ def reportar(resultados):
         monto = sum(a_float(f['amount']) for f, e, _ in resultados if e == estado)
         log.info(f"  {estado:<16}{n:>6}{monto:>16,.2f}")
     avisar = [f"{f['payment_id']} {e}: {n}" for f, e, n in resultados
-              if e in (ST_CXC, ST_COBRO_REVISAR, ST_INCIERTO)]
+              if e in (ST_CXC, ST_PERIODO, ST_COBRO_REVISAR, ST_INCIERTO)]
     if avisar and not DRY_RUN:
         notify_slack(f":warning: *Cobros de Walmart por revisar: {len(avisar)}* (`{KESTRA_EXECUTION_ID}`)\n"
                      + '\n'.join(avisar[:15]))

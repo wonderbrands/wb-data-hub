@@ -1,0 +1,124 @@
+# APAGADO: el trigger va con disabled: true, dry_run en true y sin primer corte.
+# Antes de encenderlo, ver "Cobros > Para encenderlo" en README_WALMART.md.
+# Copia de trabajo en test/financial/billing_processes/walmart/kestra/: todo
+# cambio va en las dos.
+id: wm_payments_flow
+namespace: wonderbrands.financial.billing_processes.walmart
+description: |
+  Walmart 3P: aplicacion de cobros (08 -> 09).
+
+  08 lee el reporte de pagos de Walmart (wm_payments_report) y deja un cobro por
+  linea y corte en finance.mkp_payments_prod. 09 aplica cada cobro a su factura
+  en el diario WMT: Dr 102.03.008 / Cr 105.01.007, con la fecha del corte.
+
+  Arranca al terminar wm_billing_flow (10:30 CDMX), asi 09 ve las facturas y las
+  cancelaciones de dobles de esa misma corrida.
+
+# =====================================================================
+# EXCLUSION MUTUA (incidente del 26-jul-2026). 09 registra pagos.
+# FAIL: la ejecucion nueva falla y avisa; no se encola. Sin retry.
+# =====================================================================
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  # Sin valor por defecto a proposito. Los depositos de cortes anteriores estan
+  # contra 105.01.007: cobrar sus facturas abonaria esa cuenta dos veces.
+  - id: primer_corte
+    type: STRING
+    required: true
+    displayName: "Primer corte que aplica el flujo (AAAA-MM-DD, un miercoles). Lo decide Finanzas"
+  - id: dry_run
+    type: BOOL
+    defaults: true
+    displayName: "En seco: 09 lee Odoo y dice que haria, sin escribir. 08 siempre actualiza MySQL"
+  - id: solo_corte
+    type: STRING
+    required: false
+    displayName: "Solo este corte (AAAA-MM-DD). Vacio = todos desde el primero"
+  - id: pedidos
+    type: STRING
+    required: false
+    displayName: "Solo estos pedidos de Walmart en 09 (separados por coma). Vacio = todos"
+  - id: max_cobros
+    type: STRING
+    defaults: "200"
+    displayName: "Tope de cobros por corrida de 09"
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  scripts: "processes/wonderbrands/financial/billing_processes/walmart"
+
+tasks:
+  - id: working_env_wm_cobros
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      # Sin retry: un fallo se revisa a mano. La siguiente corrida busca en Odoo
+      # los pagos que hayan quedado a medias antes de escribir.
+      - id: cobros
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT3H
+        containerImage: wonderbrands-python:v2.0
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+        env:
+          WM_ENTORNO: "prod"
+          PYTHONUNBUFFERED: "1"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          KESTRA_EXECUTION_ID: "{{ execution.id }}"
+          WM_COBROS_DESDE: "{{ inputs.primer_corte }}"
+          WM_COBROS_CORTE: "{{ inputs.solo_corte ?? '' }}"
+          WM_COBROS_PEDIDOS: "{{ inputs.pedidos ?? '' }}"
+          WM_COBROS_MAX: "{{ inputs.max_cobros }}"
+          WM_COBROS_DRY_RUN: "{{ inputs.dry_run }}"
+        commands:
+          - WM_COBROS_DRY_RUN=false python {{ vars.scripts }}/08_miner_wm_payments.py
+          - python {{ vars.scripts }}/09_loader_wm_payments.py
+
+triggers:
+  # Al encenderlo: poner la fecha que decida Finanzas y dry_run en false. Con
+  # DEFINIR los scripts abortan, aunque alguien encienda el trigger por error.
+  - id: despues_de_wm_billing
+    type: io.kestra.plugin.core.trigger.Flow
+    disabled: true          # se enciende con la autorizacion de produccion
+    inputs:
+      primer_corte: "DEFINIR"
+      dry_run: true
+    states:
+      - SUCCESS
+      - WARNING
+    dependsOn:
+      - namespace: wonderbrands.financial.billing_processes.walmart
+        flowId: wm_billing_flow
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en los cobros de Walmart (08-09)* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecucion:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecucion sigue activa: NO relanzar a mano._"
+      }

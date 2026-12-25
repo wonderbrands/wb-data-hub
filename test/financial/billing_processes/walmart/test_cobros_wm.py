@@ -7,8 +7,8 @@ Pruebas de 08 y 09 con un Odoo SIMULADO en memoria. No usa red, MySQL ni Odoo.
 
 El simulador reproduce lo que el codigo supone de Odoo 18 (asistente de pago,
 pago con lineas de diferencia, conciliacion, asiento de traslado del IVA). Sirve
-para probar NUESTRAS reglas; que Odoo se comporte asi falta comprobarlo en la
-copia de pruebas (DISENO_COBROS_WALMART.md, "Que falta probar").
+para probar NUESTRAS reglas. Se ajusto con lo que hizo el Odoo de pruebas el
+24-dic-2026 (DISENO_COBROS_WALMART.md, "Pruebas en Odoo").
 """
 
 import importlib
@@ -47,6 +47,8 @@ class OdooFalso:
         self.rechazo = None    # metodo que Odoo rechaza
         self.sin_traslado = False
         self.cuenta_mala = False
+        self.bloqueo = '2026-03-31'
+        self.fecha_asiento = None      # Odoo cambia la fecha del asiento
 
     def factura(self, nombre, total, uuid=None, cuenta=CXC, impuesto=IMPUESTO_COBRO, **extra):
         self.sig += 1
@@ -59,11 +61,11 @@ class OdooFalso:
         return self.facturas[self.sig]
 
     # --- contabilidad simulada ---
-    def _pago(self, memo, monto, lineas, estado):
+    def _pago(self, memo, monto, lineas, estado, fecha):
         self.sig += 1
-        self.pagos[self.sig] = {'id': self.sig, 'name': f'PWMT/{self.sig}', 'memo': memo, 'amount': monto,
+        self.pagos[self.sig] = {'id': self.sig, 'name': f'PWMT/{self.sig}', 'memo': memo, 'amount': monto, 'date': fecha,
                                 'state': estado, 'move_id': [self.sig * 10, ''], 'lineas': lineas,
-                                'conciliado': False}
+                                'conciliado': False, 'publicado': estado != 'draft'}
         return self.pagos[self.sig]
 
     def _conciliar(self, factura, pago):
@@ -79,14 +81,14 @@ class OdooFalso:
         if v.get('payment_difference_handling') == 'reconcile':
             lineas[f['cuenta']] = -f['amount_residual']
             lineas[v['writeoff_account_id']] = round(f['amount_residual'] - v['amount'], 2)
-        self._conciliar(f, self._pago(v['communication'], v['amount'], dict(lineas), 'paid'))
+        self._conciliar(f, self._pago(v['communication'], v['amount'], dict(lineas), 'paid', v['payment_date']))
 
     def _crear_pago(self, v):
         lineas = Counter({PUENTE: v['amount']})
         for w in v['write_off_line_vals']:
             lineas[VENTAS if self.cuenta_mala else w['account_id']] += w['balance']
         lineas[v['destination_account_id']] = round(-sum(lineas.values()), 2)
-        return self._pago(v['memo'], v['amount'], dict(lineas), 'draft')['id']
+        return self._pago(v['memo'], v['amount'], dict(lineas), 'draft', v['date'])['id']
 
     # --- interfaz de OdooModelProxy ---
     def execute_kw(self, modelo, metodo, args, kwargs=None):
@@ -95,13 +97,13 @@ class OdooFalso:
         self.escrituras.append((modelo, metodo))
         if self.rechazo == metodo:
             raise xmlrpc.client.Fault(2, 'Periodo cerrado')
-        if self.fallo == (metodo, 'antes'):
+        if self.fallo in ((metodo, 'antes'), ((modelo, metodo), 'antes')):
             self.fallo = None
             raise OdooWriteUncertain('timeout')
         try:
             return self._escribir(modelo, metodo, args, kwargs)
         finally:
-            if self.fallo == (metodo, 'despues'):      # Odoo guardo y la respuesta se perdio
+            if self.fallo in ((metodo, 'despues'), ((modelo, metodo), 'despues')):      # Odoo guardo y la respuesta se perdio
                 self.fallo = None
                 raise OdooWriteUncertain('timeout')
 
@@ -116,10 +118,15 @@ class OdooFalso:
             return self._asistente(*self.asistentes[args[0][0]])
         if (modelo, metodo) == ('account.payment', 'create'):
             return self._crear_pago(args[0])
-        if metodo == 'action_post':
-            self.pagos[args[0][0]]['state'] = 'paid'
+        if (modelo, metodo) == ('account.payment', 'action_post'):
+            self.pagos[args[0][0]]['state'] = 'in_process'       # y su asiento sigue en borrador
+        elif (modelo, metodo) == ('account.move', 'action_post'):
+            pago = next(p for p in self.pagos.values() if p['move_id'][0] == args[0][0])
+            pago.update(state='paid', publicado=True)
         elif metodo == 'reconcile':
             pago = next(p for p in self.pagos.values() if p['move_id'][0] in [i // 100 for i in args[0]])
+            if not pago['publicado']:
+                raise xmlrpc.client.Fault(2, 'Solo puede conciliar los asientos publicados.')
             self._conciliar(next(f for f in self.facturas.values() if f['id'] in args[0]), pago)
         else:
             raise AssertionError(f'escritura no prevista {modelo}.{metodo}')
@@ -129,7 +136,10 @@ class OdooFalso:
         if modelo == 'account.account':
             return [CODIGOS[args[0][0][2]]]
         if modelo == 'account.journal':
-            return [{'id': 50, 'default_account_id': [PUENTE, ''], 'inbound_payment_method_line_ids': [51]}]
+            return [{'id': 50, 'default_account_id': [PUENTE, ''], 'inbound_payment_method_line_ids': [51],
+                     'company_id': [1, '']}]
+        if modelo == 'res.company':
+            return [{'fiscalyear_lock_date': self.bloqueo, 'tax_lock_date': False, 'hard_lock_date': False}]
         if modelo == 'account.payment.method.line':
             return [{'id': 51, 'payment_account_id': [PUENTE, '']}]
         if modelo == 'sale.order':
@@ -144,6 +154,10 @@ class OdooFalso:
             return [dict(p) for p in self.pagos.values()
                     if p['memo'].startswith(prefijo) and p['state'] not in loader.PAGO_CANCELADO]
         if modelo == 'account.move':
+            if metodo == 'read' and args[0][0] not in self.facturas:       # asiento de un pago
+                pago = next(p for p in self.pagos.values() if p['move_id'][0] == args[0][0])
+                return [{'state': 'posted' if pago['publicado'] else 'draft',
+                         'date': self.fecha_asiento or pago['date']}]
             if metodo == 'read':
                 return [dict(self.facturas[i]) for i in args[0]]
             if metodo == 'search_count':
@@ -347,7 +361,8 @@ class PruebasLoader(unittest.TestCase):
         self.assertEqual(len(self.odoo.pagos), 1)
 
     def test_descuento_interrumpido_en_cada_paso_se_completa(self):
-        for metodo in ('create', 'action_post', 'reconcile'):
+        for metodo in (('account.payment', 'create'), ('account.payment', 'action_post'),
+                       ('account.move', 'action_post'), ('account.move.line', 'reconcile')):
             for momento in ('antes', 'despues'):
                 with self.subTest(metodo=metodo, momento=momento):
                     self.odoo = OdooFalso()
@@ -393,6 +408,19 @@ class PruebasLoader(unittest.TestCase):
         with mock.patch.object(loader, 'saldo_de', return_value=100.0):
             self.assertEqual(self.cobrar(500.0)['status'], 'ERROR')
         self.assertEqual(self.odoo.escrituras, [])
+
+    def test_periodo_bloqueado_no_escribe(self):
+        self.odoo.factura('INV/1', 500.0)
+        self.odoo.bloqueo = '2026-12-31'
+        self.facturacion = [publico_general((LINEA, 500.0))]
+        self.assertEqual(self.cobrar(500.0)['status'], 'PERIODO_CERRADO')
+        self.assertEqual(self.odoo.escrituras, [])
+
+    def test_odoo_cambia_la_fecha_del_asiento(self):
+        self.odoo.factura('INV/1', 500.0)
+        self.odoo.fecha_asiento = '2027-01-05'
+        self.facturacion = [publico_general((LINEA, 500.0))]
+        self.assertEqual(self.cobrar(500.0)['status'], 'COBRO_REVISAR')
 
     def test_fila_tomada_por_otra_corrida(self):
         self.odoo.factura('INV/1', 500.0)

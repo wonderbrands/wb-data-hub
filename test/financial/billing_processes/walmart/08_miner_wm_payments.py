@@ -1,12 +1,12 @@
 """
 08_miner_wm_payments.py
 -----------------------
-MINER DE COBROS DE WALMART (EN PRUEBAS)
+MINER DE COBROS DE WALMART
 
 Lee somos_reyes.wm_payments_report y deja en finance.mkp_payments_* una fila por
 linea de venta liberada en cada corte semanal. No toca Odoo.
 
-Perfil del reporte (24-dic-2026, detalle en DISENO_COBROS_WALMART.md):
+Perfil del reporte (24-dic-2026, detalle en test/.../DISENO_COBROS_WALMART.md):
   - Un renglon por pieza: 4 piezas son 4 renglones de 1,599.00. Se suman por
     linea y corte. No son duplicados.
   - Una linea puede liberarse en varios cortes (76 casos legitimos desde abril).
@@ -160,20 +160,15 @@ def guardar(db, filas, existentes):
     """Inserta lo nuevo y refresca lo que sigue abierto. El UPDATE exige el
     estado que se leyo: si 09 tomo la fila mientras tanto, no se toca."""
     res = {'nuevas': 0, 'actualizadas': 0, 'sin_cambio': 0, 'avisos': []}
+    nuevas = []
     cursor = db.cursor()
     for f in filas:
         ya = existentes.get(f['payment_id'])
         accion = decidir_cambio(ya, f) if ya else 'insertar'
         if accion == 'insertar':
             res['nuevas'] += 1
-            if not DRY_RUN:
-                cursor.execute(f"""
-                    INSERT INTO {TBL_PAYMENTS}
-                        (marketplace, mkp_order_id, payment_id, amount, date_released,
-                         status, error_log)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """, (MARKETPLACE, f['pedido'], f['payment_id'], f['importe'], f['fecha'],
-                      f['estado'], f['nota']))
+            nuevas.append((MARKETPLACE, f['pedido'], f['payment_id'], f['importe'], f['fecha'],
+                           f['estado'], f['nota']))
         elif accion == 'actualizar':
             res['actualizadas'] += 1
             if not DRY_RUN:
@@ -187,6 +182,14 @@ def guardar(db, filas, existentes):
         else:
             res['sin_cambio'] += 1
     if not DRY_RUN:
+        # Por lotes: un corte trae hasta 1,700 filas y la base es remota. Todo va
+        # en una transaccion: se guarda la corrida completa o nada.
+        for grupo in lotes(nuevas, 500):
+            cursor.executemany(f"""
+                INSERT INTO {TBL_PAYMENTS}
+                    (marketplace, mkp_order_id, payment_id, amount, date_released, status, error_log)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, grupo)
         db.commit()
     cursor.close()
     return res

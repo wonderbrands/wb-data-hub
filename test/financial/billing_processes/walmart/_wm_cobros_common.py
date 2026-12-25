@@ -3,8 +3,9 @@ _wm_cobros_common.py
 --------------------
 Lo que comparten 08 (miner) y 09 (loader) de los cobros de Walmart.
 
-EN PRUEBAS. No esta en processes/ ni en ningun flujo de Kestra.
-Diseno, perfil de los datos y preguntas a Finanzas: DISENO_COBROS_WALMART.md
+Los corre wm_payments_flow, APAGADO hasta que Finanzas defina el primer corte.
+Reglas y como encenderlo: README_WALMART.md, "Cobros". Perfil de los datos y
+pruebas: test/.../walmart/DISENO_COBROS_WALMART.md
 
 UNA FILA POR LINEA Y CORTE en finance.mkp_payments_{staging|prod}:
 
@@ -54,12 +55,13 @@ ST_ESPERA = 'ESPERA_FACTURA'            # falta la factura, o esta por cambiar
 ST_CXC = 'CXC_INCORRECTA'               # la factura no esta en 105.01.007
 ST_NO_CUADRA = 'NO_CUADRA'              # diferencia sin explicacion: no se aplica nada
 ST_FACTURA_REVISAR = 'FACTURA_REVISAR'  # varias facturas, global, con NC o cancelada en el SAT
+ST_PERIODO = 'PERIODO_CERRADO'         # el corte cae en un periodo bloqueado de Odoo
 ST_ERROR = 'ERROR'                      # Odoo rechazo o fallo una lectura: no se escribio
 ST_INCIERTO = 'COBRO_INCIERTO'          # no se sabe si Odoo guardo el pago
 ST_COBRO_REVISAR = 'COBRO_REVISAR'      # se escribio y no quedo como se esperaba. No se reintenta
 
 # 09 los vuelve a evaluar; no se ha escrito nada en Odoo por ellos.
-ESTADOS_ESPERA = (ST_ERROR, ST_ESPERA, ST_CXC, ST_NO_CUADRA, ST_FACTURA_REVISAR)
+ESTADOS_ESPERA = (ST_ERROR, ST_ESPERA, ST_CXC, ST_NO_CUADRA, ST_FACTURA_REVISAR, ST_PERIODO)
 
 
 def validar_fecha(valor, nombre):
