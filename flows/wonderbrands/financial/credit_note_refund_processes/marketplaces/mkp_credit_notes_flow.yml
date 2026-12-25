@@ -1,0 +1,137 @@
+# APAGADO: el trigger va con disabled: true y dry_run en true. Antes de
+# encenderlo, revisar "Para encenderlo" en README_NC_MARKETPLACES.md.
+id: mkp_credit_notes_flow
+namespace: wonderbrands.financial.credit_note_refund_processes.marketplaces
+description: |
+  TikTok Shop y Coppel: notas de crédito de las devoluciones
+  (01 -> 02 -> 03 -> 04 -> 05, una vez por marketplace). Ver
+  processes/wonderbrands/financial/credit_note_refund_processes/marketplaces/README_NC_MARKETPLACES.md
+
+  01 mina las devoluciones y las órdenes de TikTok canceladas después de
+  facturar; 02 asigna SO y tipo (A/B/C); 03 crea la NC timbrada con relación 01 y
+  la publica SIN conciliar; 04 la concilia con su factura o con el reverso del
+  cobro; 05 reclasifica el producto que regresó (205.06.003 -> 107.06.001).
+
+  Orden del día: facturación -> cobros -> NC. El trigger apunta a
+  mkp_billing_flow; al encender los cobros (mkp_payments_flow), cambiarlo para
+  que arranque después de ellos.
+
+# =====================================================================
+# EXCLUSION MUTUA (incidente del 26-jul-2026: 549 dobles CFDI). 03 timbra.
+# FAIL: la ejecución nueva falla y avisa; no se encola. Sin retry.
+# =====================================================================
+concurrency:
+  limit: 1
+  behavior: FAIL
+
+inputs:
+  # En true hasta que Finanzas apruebe la corrida en seco de producción.
+  - id: dry_run
+    type: BOOL
+    defaults: true
+    displayName: "Corrida en seco: 03, 04 y 05 leen y reportan sin escribir. 01 y 02 siempre actualizan MySQL"
+  - id: order_ids
+    type: STRING
+    required: false
+    displayName: "Solo estas órdenes de TikTok o Coppel (separadas por coma). Vacío = todas"
+  - id: max_nc
+    type: STRING
+    required: false
+    displayName: "Tope de NC creadas POR MARKETPLACE (vacío = sin tope)"
+
+variables:
+  repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
+  branch: "main"
+  odoo_url: "https://somosreyes.odoo.com"
+  odoo_db: "wonderbrands2026-main-28990431"
+  db_user: "kestra_bot"
+  db_name: "finance"
+  db_host: "wonderbrands1.cuwd36ifbz5t.us-east-1.rds.amazonaws.com"
+  scripts: "processes/wonderbrands/financial/credit_note_refund_processes/marketplaces"
+
+tasks:
+  - id: working_env_mkp_nc
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    tasks:
+      - id: clone_repo
+        type: io.kestra.plugin.git.Clone
+        url: "{{ vars.repo_url }}"
+        branch: "{{ vars.branch }}"
+        username: "{{ secret('GIT_USER') }}"
+        password: "{{ secret('GIT_TOKEN_WB') }}"
+
+      - id: notas_credito
+        type: io.kestra.plugin.scripts.shell.Commands
+        timeout: PT4H
+        containerImage: wonderbrands-python:v1
+        taskRunner:
+          type: io.kestra.plugin.scripts.runner.docker.Docker
+          pullPolicy: NEVER
+          memory:
+            memory: "512MB"
+            memorySwap: "1024MB"
+        env:
+          MKP_ENTORNO: "prod"
+          PYTHONUNBUFFERED: "1"
+          ODOO_URL: "{{ vars.odoo_url }}"
+          ODOO_DB: "{{ vars.odoo_db }}"
+          ODOO_USER: "{{ secret('odoo_user_dataV18') }}"
+          ODOO_PASSWORD: "{{ secret('odoo_password_dataV18') }}"
+          DB_HOST: "{{ vars.db_host }}"
+          DB_USER: "{{ vars.db_user }}"
+          DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
+          DB_NAME: "{{ vars.db_name }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          KESTRA_EXECUTION_ID: "{{ execution.id }}"
+          MKP_NC_REPORTE_DIR: "."
+          MKP_NC_DRY_RUN: "{{ inputs.dry_run ? '1' : '0' }}"
+          MKP_NC_ORDER_IDS: "{{ inputs.order_ids ?? '' }}"
+          MKP_NC_MAX: "{{ inputs.max_nc ?? '' }}"
+          MKP_NC_MINAR_DESDE: "2026-04-01"
+          # Devoluciones desde esta fecha. Lo anterior se abre por etapas, con el
+          # OK de Finanzas.
+          MKP_NC_EMITIR_DESDE: "2026-12-01"
+          # Primer día de pago del flujo de cobros. TIENEN que ser los mismos valores
+          # que use mkp_payments_flow (desde_tiktok y desde_coppel). Vacío = la NC de
+          # una venta pagada espera hasta que la factura aparezca cobrada.
+          DESDE_TIKTOK: ""
+          DESDE_COPPEL: ""
+        # Primero TikTok y después Coppel. Dentro de cada uno, si un paso falla los
+        # siguientes no corren. Un fallo de TikTok no impide correr Coppel: la tarea
+        # termina las dos y falla al final, para que Slack avise.
+        commands:
+          - |
+            FALLO=0
+            for M in TIKTOK COPPEL; do
+              if [ "$M" = "TIKTOK" ]; then DESDE="$DESDE_TIKTOK"; else DESDE="$DESDE_COPPEL"; fi
+              export MKP="$M" MKP_COBROS_DESDE="$DESDE"
+              MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/01_miner_mkp_refunds.py \
+                && MKP_NC_DRY_RUN=0 python {{ vars.scripts }}/02_clasificador_mkp_refunds.py \
+                && python {{ vars.scripts }}/03_loader_mkp_credit_notes.py \
+                && python {{ vars.scripts }}/04_conciliacion_mkp_nc.py \
+                && python {{ vars.scripts }}/05_retornos_mkp.py \
+                || { echo "FALLO en $M: sus pasos siguientes no corrieron"; FALLO=1; }
+            done
+            exit $FALLO
+        outputFiles:
+          - "*.csv"
+
+triggers:
+  - id: despues_de_mkp_billing
+    type: io.kestra.plugin.core.trigger.Flow
+    disabled: true          # se enciende con la autorización de producción
+    states:
+      - SUCCESS
+      - WARNING
+    dependsOn:
+      - namespace: wonderbrands.financial.billing_processes.marketplaces
+        flowId: mkp_billing_flow
+
+errors:
+  - id: slack_alert
+    type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
+    url: "{{ secret('SLACK_WEBHOOK') }}"
+    payload: |
+      {
+        "text": "🚨 *Fallo en las notas de crédito de TikTok / Coppel (01-02-03-04-05)* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecución sigue activa: NO relanzar a mano._"
+      }
