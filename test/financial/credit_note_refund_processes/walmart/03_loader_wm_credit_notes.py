@@ -18,6 +18,11 @@ REGLAS (playbook de Finanzas y correos de Jero para Amazon)
   - CxC: la misma cuenta de la factura (105.01.007 o, en globales, 105.01.001).
   - Fecha: la de emision. Relacion 01 al UUID de la factura.
   - Receptor: el de la factura (publico general o el cliente del CFDI FI).
+  - Tipo A o B: se confirma en Odoo al emitir, por la fecha efectiva de la SO
+    (Jero, 10-dic-2026). Si 02 lo asigno con la replica atrasada, se corrige.
+  - SO: toda NC queda ligada a su linea de venta (F-101). Si la linea de la
+    factura no trae la liga, se usa la linea de la SO del mismo SKU; si no hay
+    una sola, SIN_LINEA_SO y no se emite.
   - El diario WMNC es solo para NC que timbre Walmart: aqui no se usa.
 
 QUE FACTURA
@@ -44,6 +49,9 @@ NO SE EMITE (queda en la tabla y se reevalua en cada corrida)
                                      proceso manual) y no del cliente del CFDI:
                                      la NC saldria con el RFC equivocado
               CXC_INCORRECTA, IMPUESTO_FACTURA, TOTAL_DISTINTO
+              SIN_LINEA_SO           no se puede ligar la NC a la SO
+              RETORNO_SIN_SALIDA     sin fecha efectiva y con producto que
+                                     regreso del cliente
   Las FI y las globales esperan la respuesta de Finanzas: se encienden con
   WM_NC_SOBRE_FI=1 y WM_NC_SOBRE_GLOBAL=1 (en pruebas ya van encendidas).
 
@@ -173,6 +181,19 @@ def claim(db, rid):
     return ganado
 
 
+def corregir_tipo(db, r, tipo):
+    """El tipo que dice Odoo manda sobre el que 02 asigno con la replica."""
+    log.info(f"{r['orden']}: tipo {r['tipo']} -> {tipo}, segun la fecha efectiva de {r['so']} en Odoo")
+    r['tipo'] = tipo
+    if DRY_RUN:
+        return
+    cur = db.cursor()
+    cur.execute(f"""UPDATE {TBL_REFUNDS} SET refund_type = %s, has_out_validated = %s, classification_reason = %s
+                    WHERE id = %s""", (tipo, tipo == 'B', 'tipo corregido por 03 con la fecha efectiva de Odoo', r['id']))
+    db.commit()
+    cur.close()
+
+
 def actualizar(db, rid, status, error_log=None, factura=None, nc=None, uuid=None):
     factura, nc = factura or {}, nc or {}
     cur = db.cursor()
@@ -215,7 +236,7 @@ CAMPOS_MOVE = ['id', 'name', 'ref', 'state', 'move_type', 'journal_id', 'amount_
                'invoice_origin', 'invoice_date', 'partner_id', 'l10n_mx_edi_cfdi_uuid',
                'l10n_mx_edi_payment_method_id', 'reversed_entry_id', 'narration']
 CAMPOS_LINEA = ['id', 'move_id', 'product_id', 'product_uom_id', 'name', 'quantity', 'price_unit', 'discount',
-                'price_total', 'tax_ids', 'sale_line_ids']
+                'price_total', 'price_subtotal', 'tax_ids', 'sale_line_ids']
 
 
 def cargar_catalogos(odoo):
@@ -452,6 +473,30 @@ def costo_de_linea(odoo, linea):
     return (next((l for l in cogs if l['credit'] > 0), None), next((l for l in cogs if l['debit'] > 0), None))
 
 
+def tipo_en_odoo(odoo, so):
+    """A si nada salio hacia el cliente (SO sin fecha efectiva); B si salio."""
+    if odoo.execute_kw('sale.order', 'read', [[so['id']]], {'fields': ['effective_date']})[0]['effective_date']:
+        return 'B'
+    if odoo.execute_kw('stock.picking', 'search_count', [[
+            ('sale_id', '=', so['id']), ('state', '=', 'done'), ('location_id.usage', '=', 'customer')]]):
+        raise NoEmitir('ON_HOLD', 'RETORNO_SIN_SALIDA: revisar los movimientos de la SO')
+    return 'A'
+
+
+def linea_de_venta(odoo, so, linea, sku):
+    """Id de la linea de la SO a la que se liga la NC (F-101)."""
+    if linea['sale_line_ids']:
+        propias = odoo.execute_kw('sale.order.line', 'search', [[
+            ('id', 'in', linea['sale_line_ids']), ('order_id', '=', so['id'])]])
+        return (propias or linea['sale_line_ids'])[0]
+    del_sku = [l['id'] for l in sr(odoo, 'sale.order.line', [('order_id', '=', so['id'])], ['product_id'])
+               if l['product_id'] and mismo_sku(sku_de_producto(l['product_id']), sku)]
+    if len(del_sku) != 1:
+        raise NoEmitir('ON_HOLD', f"SIN_LINEA_SO: {so['name']} tiene {len(del_sku)} lineas de {sku} y la factura "
+                                  f"no dice a cual corresponde")
+    return del_sku[0]
+
+
 def buscar_nc(odoo, ref):
     return sr(odoo, 'account.move', [('move_type', '=', 'out_refund'), ('state', '!=', 'cancel'),
                                      ('ref', '=', ref)], CAMPOS_MOVE, order='id asc')
@@ -572,18 +617,16 @@ def crear_y_publicar(odoo, r, vals, total, cxc, costo_cmds):
     return nc_id
 
 
-def completar(odoo, nc_id, factura, linea):
+def completar(odoo, nc_id, factura, linea_so):
     """Ligas que se escriben ya publicada: linea de venta (para que la SO
     muestre la NC) y factura (sin disparar la conciliacion). La factura va al
     final: una NC con factura es una NC completa."""
     nc = odoo.execute_kw('account.move', 'read', [[nc_id]], {'fields': CAMPOS_MOVE})[0]
     if nc['state'] != 'posted':
         raise NoEmitir('ERROR', f"NC_NO_PUBLICADA: la NC {nc_id} quedo en {nc['state']}")
-    if linea['sale_line_ids']:
-        for l in sr(odoo, 'account.move.line', [('move_id', '=', nc_id), ('display_type', '=', 'product'),
-                                                ('sale_line_ids', '=', False)], ['id']):
-            odoo.execute_kw('account.move.line', 'write', [[l['id']], {
-                'sale_line_ids': [(4, linea['sale_line_ids'][0])]}])
+    for l in sr(odoo, 'account.move.line', [('move_id', '=', nc_id), ('display_type', '=', 'product'),
+                                            ('sale_line_ids', '=', False)], ['id']):
+        odoo.execute_kw('account.move.line', 'write', [[l['id']], {'sale_line_ids': [(4, linea_so)]}])
     if not nc['reversed_entry_id']:
         odoo.execute_kw('account.move', 'write', [[nc_id], {'reversed_entry_id': factura['id']}])
     return nc
@@ -611,11 +654,18 @@ def procesar(odoo, db, r, cat, nc_sin_liga, fila):
                     nc_total=a_float(nc['amount_total']), costo='adoptada')
         return 'ADOPTARIA' if DRY_RUN else 'ODOO_NC_POSTED', factura, nc
 
+    if r['tipo'] != 'C':
+        tipo = tipo_en_odoo(odoo, so)
+        if tipo != r['tipo']:
+            corregir_tipo(db, r, tipo)
+            fila['tipo'] = tipo
+
     factura, linea = elegir_linea(odoo, db, r, so, cat)
     clase = clase_de_factura(factura, cat)
     fila.update(clase=clase, factura=factura['name'], factura_total=a_float(factura['amount_total']),
                 factura_uuid=normalizar_uuid(factura['l10n_mx_edi_cfdi_uuid']) or '')
     cxc = revisar_factura(odoo, r, factura, linea, cat, nc_sin_liga, clase)
+    linea_so = linea_de_venta(odoo, so, linea, r['raw'].get('sku'))
     puente, gasto = costo_de_linea(odoo, linea)
     fecha = ahora_cdmx().strftime('%Y-%m-%d')
     vals, total = armar_vals(r, so, factura, linea, cat, fecha)
@@ -624,7 +674,10 @@ def procesar(odoo, db, r, cat, nc_sin_liga, fila):
                else ACCOUNT_DEV_TRANSITO if r['tipo'] == 'B' else puente['account_id'][1].split(' ')[0])
     fila.update(nc_total=total, diferencia=round(total - r['precio'], 2), fecha=fecha,
                 cuenta_ingreso=CUENTA_INGRESO[r['tipo']], cuenta_costo=destino, costo_importe=costo_importe,
-                impuesto=linea['tax_ids'][0], relacion_cfdi=vals.get('l10n_mx_edi_cfdi_origin', ''),
+                impuesto=linea['tax_ids'][0], linea_so=linea_so,
+                iva=round((a_float(linea['price_total']) - a_float(linea['price_subtotal'])) * r['cantidad']
+                          / a_float(linea['quantity']), 2),
+                relacion_cfdi=vals.get('l10n_mx_edi_cfdi_origin', ''),
                 cxc=next(c for c, i in cat['cuenta'].items() if i == cxc))
 
     # --- REVALIDACION FAIL-CLOSED: si esta lectura falla, no se crea ---
@@ -644,7 +697,7 @@ def procesar(odoo, db, r, cat, nc_sin_liga, fila):
         return 'CREARIA', factura, None
 
     nc_id = previas[0]['id'] if previas else crear_y_publicar(odoo, r, vals, total, cxc, costo_cmds)
-    nc = completar(odoo, nc_id, factura, linea)
+    nc = completar(odoo, nc_id, factura, linea_so)
     costo = f"{costo_importe:,.2f} en {destino}"
     if r['tipo'] == 'A' and costo_cmds:
         try:
@@ -692,8 +745,8 @@ def retimbrar_pendientes(odoo, db):
 
 COLUMNAS = ['pedido', 'devolucion', 'linea', 'evento', 'motivo', 'completada', 'tipo', 'sku', 'cantidad',
             'importe_walmart', 'so', 'so_estado', 'clase', 'factura', 'factura_total', 'factura_uuid', 'cxc',
-            'nc', 'nc_total', 'diferencia', 'fecha', 'cuenta_ingreso', 'impuesto', 'cuenta_costo', 'costo_importe',
-            'relacion_cfdi', 'uuid', 'costo', 'estado', 'causa', 'liga']
+            'nc', 'nc_total', 'iva', 'diferencia', 'fecha', 'cuenta_ingreso', 'impuesto', 'cuenta_costo', 'costo_importe',
+            'linea_so', 'relacion_cfdi', 'uuid', 'costo', 'estado', 'causa', 'liga']
 
 
 def run():

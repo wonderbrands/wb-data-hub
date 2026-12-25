@@ -10,19 +10,22 @@ directo en Odoo.
 ENTRADA
   finance.mkp_refunds_*                   filas reevaluables
   somos_reyes.odoo_new_sale_order_live    SO por channel_order_reference
-  odoo18.live_psql_stock_picking(_type)   salidas y retornos
+  odoo18.live_psql_stock_picking          retornos que entraron desde el cliente
 SALIDA
   refund_type, refund_scope, has_out_validated, has_physical_return,
   classification_reason, odoo_so_name y status: CLASSIFIED, NO_SO u ON_HOLD.
 
 TIPO (playbook de Finanzas)
-  A  la SO no tiene salida de almacen hecha
-  B  con salida. Walmart devuelve siempre piezas enteras
+  A  la SO no tiene fecha efectiva: nada salio hacia el cliente. El estado de
+     la SO no cuenta (Jero, 10-dic-2026). Un pedido preparado que regreso del
+     anden al estante, con la salida cancelada, es A
+  B  con fecha efectiva. Walmart devuelve siempre piezas enteras
   C  bonificacion: el cliente se queda el producto. Walmart no lo informa de
      forma confiable (keepIt viene siempre en falso y customer_keeps_product
      marca devoluciones que si regresaron), asi que solo se asigna con la lista
      WM_NC_TIPO_C = devoluciones separadas por coma.
   Canceladas: la salida define A o B (Jero, 9-dic-2026).
+  La replica puede ir atrasada: 03 confirma el tipo en Odoo antes de emitir.
 
 Una fila que 03 dejo en NO_INVOICE u ON_HOLD vuelve a CLASSIFIED y se evalua
 de nuevo en la misma corrida.
@@ -48,7 +51,8 @@ def cargar_so(db, ordenes):
     """{pedido: [SO de Odoo 18 del equipo Walmart]}."""
     so = {}
     for s in leer_en_lotes(db, """
-            SELECT id, name, state, team_name, channel_order_reference AS orden, channel_order_id AS compra
+            SELECT id, name, state, team_name, effective_date, channel_order_reference AS orden,
+                   channel_order_id AS compra
             FROM somos_reyes.odoo_new_sale_order_live
             WHERE channel_order_reference IN ({marcas})""", ordenes):
         if int(s['id']) > OFFSET_ODOO18 and s['team_name'] == TEAM_WALMART:
@@ -57,20 +61,14 @@ def cargar_so(db, ordenes):
     return so
 
 
-def cargar_movimientos(db, ids):
-    """{id de SO: {'salida', 'retorno'}} de los movimientos hechos."""
-    mov = {}
-    for p in leer_en_lotes(db, """
-            SELECT p.sale_id, p.return_id, t.code, t.sequence_code
+def cargar_retornos(db, ids):
+    """Ids de las SO con producto que regreso desde el cliente. Un movimiento
+    interno del anden al estante no es un retorno."""
+    return {p['sale_id'] for p in leer_en_lotes(db, """
+            SELECT DISTINCT p.sale_id
             FROM odoo18.live_psql_stock_picking p
-            JOIN odoo18.live_psql_stock_picking_type t ON t.id = p.picking_type_id
-            WHERE p.state = 'done' AND p.sale_id IN ({marcas})""", ids):
-        m = mov.setdefault(p['sale_id'], {'salida': False, 'retorno': False})
-        if p['return_id'] or p['code'] == 'incoming' or p['sequence_code'] in ('DEV', 'RET'):
-            m['retorno'] = True
-        elif p['code'] == 'outgoing':
-            m['salida'] = True
-    return mov
+            JOIN odoo18.live_psql_stock_location l ON l.id = p.location_id
+            WHERE p.state = 'done' AND l.usage = 'customer' AND p.sale_id IN ({marcas})""", ids)}
 
 
 def elegir_so(candidatas, compra):
@@ -83,7 +81,7 @@ def elegir_so(candidatas, compra):
     return vivas[0], None
 
 
-def clasificar(r, so_de, mov):
+def clasificar(r, so_de, retornos):
     c = {'status': 'CLASSIFIED', 'tipo': None, 'alcance': None, 'salida': None, 'retorno': None,
          'motivo': '', 'so': None}
     candidatas = so_de.get(r['mkp_order_id'])
@@ -94,17 +92,17 @@ def clasificar(r, so_de, mov):
     if problema:
         c.update(status='ON_HOLD', motivo=problema)
         return c
-    m = mov.get(so['id_odoo'], {'salida': False, 'retorno': False})
-    c.update(so=so['name'], salida=m['salida'], retorno=m['retorno'], alcance='PARTIAL')
+    salida, retorno = bool(so['effective_date']), so['id_odoo'] in retornos
+    c.update(so=so['name'], salida=salida, retorno=retorno, alcance='PARTIAL')
     if r['devolucion'] in TIPO_C:
         c.update(tipo='C', motivo='bonificacion, por lista WM_NC_TIPO_C')
-    elif not m['salida']:
+    elif not salida:
         c.update(tipo='A', alcance='TOTAL', motivo=f"SO {so['state']} sin salida de almacen")
-        if m['retorno']:
+        if retorno:
             c.update(status='ON_HOLD', motivo='RETORNO_SIN_SALIDA: revisar los movimientos de la SO')
     else:
         c.update(tipo='B', alcance='TOTAL',
-                 motivo=f"con salida, {'con' if m['retorno'] else 'sin'} retorno registrado")
+                 motivo=f"con salida, {'con' if retorno else 'sin'} retorno registrado")
     if r['source_event'] == EVENTO_CANCELADA:
         c['motivo'] = 'cancelada por Walmart; ' + c['motivo'] if c['status'] == 'CLASSIFIED' else c['motivo']
     return c
@@ -121,11 +119,11 @@ def run():
     if not filas:
         return
     so_de = cargar_so(db, {r['mkp_order_id'] for r in filas})
-    mov = cargar_movimientos(db, {s['id_odoo'] for lista in so_de.values() for s in lista})
+    retornos = cargar_retornos(db, {s['id_odoo'] for lista in so_de.values() for s in lista})
 
     acumulado, cur = {}, db.cursor()
     for r in filas:
-        c = clasificar(r, so_de, mov)
+        c = clasificar(r, so_de, retornos)
         clave = (c['status'], c['tipo'] or '-', c['motivo'].split(':')[0] if c['status'] != 'CLASSIFIED' else '')
         acc = acumulado.setdefault(clave, [0, 0.0])
         acc[0] += 1

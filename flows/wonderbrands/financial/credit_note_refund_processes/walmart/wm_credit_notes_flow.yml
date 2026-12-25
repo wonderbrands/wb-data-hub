@@ -7,8 +7,8 @@ description: |
 
   01 mina las devoluciones completadas y las cancelaciones facturadas; 02
   asigna SO y tipo (A/B/C); 03 crea la NC timbrada con relacion 01 y la publica
-  SIN conciliar; 04 la concilia con su factura solo si Walmart no va a pagar la
-  venta; 05 reclasifica el producto que regreso (205.06.003 -> 107.06.001).
+  SIN conciliar; 04 la concilia con su factura si Walmart no va a pagar la
+  venta, o con el reverso del cobro (102.03.008) cuando arranquen los cobros; 05 reclasifica el producto que regreso (205.06.003 -> 107.06.001).
 
   Arranca al terminar wm_billing_flow (10:30 CDMX), asi 03 ve las facturas y
   las cancelaciones de dobles de esa misma corrida.
@@ -92,6 +92,9 @@ tasks:
           WM_NC_SOBRE_FI: "0"
           WM_NC_SOBRE_GLOBAL: "0"
           WM_NC_DIAS_SIN_PAGO: "60"
+          # Primer corte (AAAA-MM-DD) que aplica el flujo de cobros. Vacio = 04
+          # no hace reversos y las NC de ventas pagadas quedan abiertas.
+          WM_NC_REVERSO_DESDE: ""
         commands:
           - WM_NC_DRY_RUN=false python {{ vars.scripts }}/01_miner_wm_refunds.py
           - WM_NC_DRY_RUN=false python {{ vars.scripts }}/02_clasificador_wm_refunds.py

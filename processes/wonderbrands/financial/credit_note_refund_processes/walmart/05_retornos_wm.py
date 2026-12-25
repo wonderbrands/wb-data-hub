@@ -13,8 +13,9 @@ asientos y las tolerancias son los de 11_loader_amz_retornos.py.
 DIFERENCIA CON AMAZON
   Solo se revisan las SO que ya tienen una NC tipo B de 03. Asi un retorno cuya
   devolucion quedo retenida (NC manual previa, doble CFDI...) no deja un abono
-  suelto en la 107.06.001. Esperar a la factura ya no hace falta: si hay NC,
-  hay factura.
+  suelto en la 107.06.001. Es la regla "el AUTORET espera a la factura" (Jero,
+  9-dic-2026, F-133): si hay NC, hay factura; si no, el retorno se reintenta en
+  cada corrida y, pasado el plazo, sale como DESPACHO_SIN_FACTURAR.
 
 CENTAVOS
   Residuo de hasta $1.00 en la 205.06.003 al conciliar contra la factura:
@@ -26,6 +27,9 @@ REPORTE  retornos_wm_pendientes_<fecha>.csv
                     dos cajas de un kit, SO10428447)
   SIN_VALUACION     el retorno no genero asiento en la 205.06.003
   PERIODO_CERRADO   el retorno cae en un periodo cerrado
+  DESPACHO_SIN_FACTURAR  el producto salio y regreso, y la venta sigue sin
+                    factura mas de WM_NC_DIAS_SIN_FACTURA dias despues de la
+                    devolucion. Primero la factura, despues la NC
 
 BLINDAJES: idempotente por ref; solo se concilia lo abierto; concurrencia 1.
 """
@@ -48,6 +52,8 @@ log = logging.getLogger(__name__)
 
 RET_PREFIX, AJ_PREFIX = 'AUTORET:', 'AUTORETAJ:'
 DIARIO_MISC = 'MISC'
+# La gracia de facturacion son 7 dias desde la compra; desde la devolucion sobra.
+DIAS_SIN_FACTURA = int(os.getenv('WM_NC_DIAS_SIN_FACTURA', '7'))
 TOLERANCIA_CENTAVOS = 1.00
 REPORTE_DIR = os.getenv('WM_REPORTE_DIR', os.path.dirname(os.path.abspath(__file__)))
 COLUMNAS = ['causa', 'so', 'pedido', 'nc', 'retorno', 'fecha', 'importe', 'dias']
@@ -155,6 +161,24 @@ def ligar_con_nc(odoo, cfg, so, retornos):
     return round(sum(a_float(l['amount_residual']) for l in de_nc), 2)
 
 
+def despachos_sin_facturar(filas, hoy):
+    """Devoluciones con retorno que 03 dejo sin factura, pasado el plazo."""
+    return [{'causa': 'DESPACHO_SIN_FACTURAR', 'so': f['so'], 'pedido': f['pedido'], 'nc': '', 'retorno': '',
+             'fecha': str(f['fecha'])[:10], 'importe': a_float(f['importe']), 'dias': (hoy - f['fecha']).days}
+            for f in filas if (hoy - f['fecha']).days > DIAS_SIN_FACTURA]
+
+
+def escribir_pendientes(pendientes):
+    if not pendientes:
+        return
+    salida = os.path.join(REPORTE_DIR, f"retornos_wm_pendientes_{datetime.now():%Y%m%d_%H%M%S}.csv")
+    with open(salida, 'w', newline='', encoding='utf-8-sig') as fh:
+        w = csv.DictWriter(fh, fieldnames=COLUMNAS)
+        w.writeheader()
+        w.writerows(sorted(pendientes, key=lambda p: (p['causa'], p['fecha'])))
+    log.info(f"PENDIENTES ({len(pendientes)}): {salida}")
+
+
 def run():
     validar_entorno()
     db = get_db_connection()
@@ -163,24 +187,34 @@ def run():
         FROM {TBL_REFUNDS}
         WHERE marketplace = %s AND refund_type = 'B' AND odoo_refund_id IS NOT NULL
           AND status IN ('ODOO_NC_POSTED', 'NC_APPLIED_INVOICE', 'NC_PAYMENT_REVERSED')""", (MARKETPLACE,))
+    sin_factura = leer(db, f"""
+        SELECT mkp_order_id AS pedido, odoo_so_name AS so, refund_amount AS importe, ml_money_taken_date AS fecha
+        FROM {TBL_REFUNDS}
+        WHERE marketplace = %s AND refund_type = 'B' AND has_physical_return = 1 AND status = 'NO_INVOICE'""",
+                       (MARKETPLACE,))
     db.close()
+    hoy = ahora_cdmx()
     if ORDER_IDS:
         filas = [f for f in filas if f['pedido'] in ORDER_IDS]
-    log.info(f"{len(filas)} NC tipo B{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
+        sin_factura = [f for f in sin_factura if f['pedido'] in ORDER_IDS]
+    pendientes = despachos_sin_facturar(sin_factura, hoy)
+    log.info(f"{len(filas)} NC tipo B | {len(pendientes)} despacho(s) sin facturar"
+             f"{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
     if not filas:
+        escribir_pendientes(pendientes)
         return
     por_so = {}
     for f in filas:
         por_so.setdefault(f['so'], []).append(f)
 
-    odoo, hoy = OdooModelProxy(), ahora_cdmx()
+    odoo = OdooModelProxy()
     compania = sr(odoo, 'res.company', [], ['fiscalyear_lock_date', 'sale_lock_date'], limit=1)[0]
     cierre = max([str(d) for d in (compania['fiscalyear_lock_date'], compania['sale_lock_date']) if d] or [''])
     cfg = {'205': get_account_id(odoo, ACCOUNT_MERC_NO_ENVIADA), '107': get_account_id(odoo, ACCOUNT_DEV_TRANSITO),
            '501': get_account_id(odoo, ACCOUNT_COSTO_VENTA),
            'diario': odoo.execute_kw('account.journal', 'search', [[('code', '=', DIARIO_MISC)]], {'limit': 1})[0]}
 
-    pendientes, acumulado, errores = [], {}, []
+    acumulado, errores = {}, []
 
     def sumar(clave, importe=0.0):
         acc = acumulado.setdefault(clave, [0, 0.0])
@@ -229,13 +263,7 @@ def run():
                 log.error(f"{so['name']}: {str(e)[-500:]}")
 
     resumen_por_clave(log, 'RESULTADO', acumulado)
-    if pendientes:
-        salida = os.path.join(REPORTE_DIR, f"retornos_wm_pendientes_{datetime.now():%Y%m%d_%H%M%S}.csv")
-        with open(salida, 'w', newline='', encoding='utf-8-sig') as fh:
-            w = csv.DictWriter(fh, fieldnames=COLUMNAS)
-            w.writeheader()
-            w.writerows(sorted(pendientes, key=lambda p: (p['causa'], p['fecha'])))
-        log.info(f"PENDIENTES ({len(pendientes)}): {salida}")
+    escribir_pendientes(pendientes)
     if errores:
         log.error(f"{len(errores)} SO con error: {', '.join(errores[:20])}")
         if ENTORNO == 'prod' and not DRY_RUN:
