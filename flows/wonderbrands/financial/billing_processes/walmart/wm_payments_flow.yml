@@ -108,10 +108,16 @@ tasks:
           - WM_COBROS_DRY_RUN=false python {{ vars.scripts }}/08_miner_wm_payments.py
           - python {{ vars.scripts }}/09_loader_wm_payments.py
 
+# La lee el trigger de wm_credit_notes_flow: tras una corrida en seco no hay NC.
+outputs:
+  - id: en_seco
+    type: STRING
+    value: "{{ inputs.dry_run }}"
+
 triggers:
-  # Las NC (wm_credit_notes_flow) tambien arrancan al terminar wm_billing_flow.
-  # Con los dos encendidos, las NC deben depender de ESTE flujo, no de aquel:
-  # necesitan ver que facturas ya estan cobradas, y los dos escriben en WMT.
+  # Las NC (wm_credit_notes_flow) arrancan al terminar ESTE flujo, no wm_billing_flow:
+  # necesitan ver que facturas ya estan cobradas, y los dos escriben en WMT. Con las
+  # NC encendidas, una corrida manual de aqui con dry_run en false tambien las lanza.
   # Al encenderlo: poner la fecha que decida Finanzas y dry_run en false. Con
   # DEFINIR los scripts abortan, aunque alguien encienda el trigger por error.
   - id: despues_de_wm_billing
