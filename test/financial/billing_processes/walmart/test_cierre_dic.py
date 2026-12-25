@@ -766,6 +766,29 @@ class Dobles(Base):
         self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
         self.assertEqual(self.estados(k), ['WM_LINKED'])
 
+    def nota(self, liga, state='posted'):
+        self.odoo.nuevo('account.move', move_type='out_refund', state=state, name='RDEV/1', invoice_origin='SO1',
+                        reversed_entry_id=liga, ref='AUTONC:1:2:3')
+
+    def test_con_nota_de_credito_no_se_cancela(self):
+        for liga in ('la factura', 'sin liga'):
+            with self.subTest(liga):
+                self.setUp()
+                inv, k = self.doble(1)
+                self.nota(inv if liga == 'la factura' else False)
+                self.corre_07()
+                self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+                self.assertEqual(self.estados(k), ['DOBLE_CFDI'])
+
+    def test_nota_cancelada_o_de_otra_factura_no_estorba(self):
+        for liga, state in ((999, 'posted'), (False, 'cancel')):
+            with self.subTest(state):
+                self.setUp()
+                inv, k = self.doble(1)
+                self.nota(liga, state)
+                self.corre_07()
+                self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
+
     def test_ya_hay_una_nominativa_importada(self):
         lin, k = self.pedido_wm(piezas=2, status='DOBLE_CFDI')
         self.odoo.factura('SO1', CLIENTE, lin, 1, self.PRECIO, ref='AUTOINV:SO1:6001-1', uuid='6001-1')

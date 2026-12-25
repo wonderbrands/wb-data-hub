@@ -31,7 +31,9 @@ QUEDA ABIERTA (en el reporte, con su causa)
   CORTES_CRUZADOS       descontada antes del primer corte y pagada despues
   VENTA_POR_PAGAR       aun dentro del plazo
   SALDO_INSUFICIENTE    la factura debe menos que la NC
-  TIMBRADO_FALLIDO      sin UUID la NC no existe ante el SAT: no se concilia
+  PERIODO_CERRADO       la fecha de la NC esta bloqueada: Odoo no lo rechazaria,
+                        registraria el reverso con fecha de hoy
+  TIMBRADO_...          sin UUID la NC no existe ante el SAT: no se concilia
 
 WM_NC_DIAS_SIN_PAGO = 60: de 614 devoluciones con descuento, el 99 % llego en
 31 dias y la mas tardia en 59 (17-dic-2026).
@@ -42,7 +44,8 @@ SALIDA
 
 BLINDAJE: el saldo se lee de Odoo justo antes de conciliar y el resultado se
 confirma leyendo. Si la lectura falla, no se escribe. Antes de un reverso se
-busca por su referencia: si ya existe, no se crea otro.
+busca en WMT uno que termine en '/ REV <NC>', con cualquier fecha de corte: si ya
+existe, no se crea otro.
 """
 
 import os
@@ -53,7 +56,7 @@ import logging
 import xmlrpc.client
 from datetime import datetime, date
 
-from _wm_nc_common import (TBL_REFUNDS, EVENTO_CANCELADA, DRY_RUN, ORDER_IDS, leer, causa_corta,
+from _wm_nc_common import (TBL_REFUNDS, EVENTO_CANCELADA, DRY_RUN, ORDER_IDS, leer, causa_corta, fecha_bloqueo,
                            resumen_por_clave)
 from _wm_common import (ENTORNO, MARKETPLACE, DO_STAMPING, PAYMENT_METHOD_TRANSFERENCIA, OdooModelProxy,
                         OdooWriteUncertain, configurar_log, validar_entorno, banner, notify_slack,
@@ -110,9 +113,9 @@ def decidir(r, pagos, debe, saldo_nc, hoy):
         if descuento >= REVERSO_DESDE:
             if (not pagada or pagada >= REVERSO_DESDE) and debe > TOLERANCIA_CENTAVOS:
                 return 'ESPERA', f"COBRO_SIN_REGISTRAR: la factura aun debe {debe:,.2f}; falta su cobro en Odoo"
-            if abs(a_float(r['refund_amount']) - saldo_nc) > TOLERANCIA_CENTAVOS + 0.001:
-                return 'ESPERA', (f"DIFERENCIA_REVERSO: Walmart desconto {a_float(r['refund_amount']):,.2f} y la NC "
-                                  f"debe {saldo_nc:,.2f}")
+            descontado = a_float(pagos.get('descontado'))
+            if abs(descontado - saldo_nc) > TOLERANCIA_CENTAVOS + 0.001:
+                return 'ESPERA', f"DIFERENCIA_REVERSO: Walmart desconto {descontado:,.2f} y la NC debe {saldo_nc:,.2f}"
             return 'REVERSO', None
         if pagada and pagada >= REVERSO_DESDE:
             return 'ESPERA', (f"CORTES_CRUZADOS: la venta se pago el {pagada} y la devolucion se desconto antes, el "
@@ -137,14 +140,19 @@ def cargar_diario(odoo):
     return {'diario': d[0]['id'], 'redondeo': get_account_id(odoo, ACCOUNT_REDONDEO)}
 
 
-def reversar(odoo, r, nc, saldo_nc, descuento, ctx):
+def reversar(odoo, r, nc, saldo_nc, pagos, ctx):
     """Reverso del cobro contra la NC. Devuelve la causa si no se pudo.
-    La 102.03.008 lleva lo que Walmart descuenta; los centavos, la 704.23.001."""
-    ref = f"WMT {descuento} / {r['mkp_order_id']} / REV {nc['name']}"
-    if odoo.execute_kw('account.payment', 'search_count', [[
-            ('memo', '=', ref), ('journal_id', '=', ctx['diario']), ('state', 'not in', ['canceled', 'rejected'])]]):
-        return f"REVERSO_SIN_CONFIRMAR: ya existe el pago '{ref}' y la NC sigue abierta; revisar en Odoo"
-    importe = a_float(r['refund_amount'])
+    La 102.03.008 lleva lo que Walmart desconto; los centavos, la 704.23.001."""
+    previo = odoo.execute_kw('account.payment', 'search_read', [[
+        ('memo', '=like', f"%/ REV {nc['name']}"), ('journal_id', '=', ctx['diario']),
+        ('state', 'not in', ['canceled', 'rejected'])]], {'fields': ['memo'], 'limit': 1})
+    if previo:
+        return f"REVERSO_SIN_CONFIRMAR: ya existe el pago '{previo[0]['memo']}' y la NC sigue abierta; revisar en Odoo"
+    bloqueo = fecha_bloqueo(odoo)
+    if str(nc['invoice_date']) <= bloqueo:
+        return f"PERIODO_CERRADO: la NC es del {nc['invoice_date']} y Odoo esta bloqueado hasta {bloqueo}"
+    ref = f"WMT {fecha_de(pagos['egreso_fecha'])} / {r['mkp_order_id']} / REV {nc['name']}"
+    importe = a_float(pagos['descontado'])
     vals = {'journal_id': ctx['diario'], 'amount': importe, 'payment_date': str(nc['invoice_date']),
             'l10n_mx_edi_payment_method_id': PAYMENT_METHOD_TRANSFERENCIA, 'communication': ref}
     if abs(importe - saldo_nc) > 0.005:
@@ -176,7 +184,7 @@ def procesar(odoo, r, fila, hoy, ctx):
                 venta_pagada=pagos.get('venta_pagada') or '', egreso=pagos.get('egreso') or '',
                 egreso_fecha=pagos.get('egreso_fecha') or '')
     if DO_STAMPING and not nc[0]['l10n_mx_edi_cfdi_uuid']:
-        return None, r['error_log'] if (r['error_log'] or '').startswith('TIMBRADO_FALLIDO') \
+        return None, r['error_log'] if (r['error_log'] or '').startswith('TIMBRADO_') \
             else 'TIMBRADO_FALLIDO: la NC no tiene UUID'
     if saldo_nc <= 0.005:
         return ('NC_PAYMENT_REVERSED' if conciliada_con_pago(odoo, de_nc) else 'NC_APPLIED_INVOICE'), None
@@ -185,7 +193,7 @@ def procesar(odoo, r, fila, hoy, ctx):
         return None, causa
     if accion == 'REVERSO':
         if not DRY_RUN:
-            causa = reversar(odoo, r, nc[0], saldo_nc, fecha_de(pagos['egreso_fecha']), ctx)
+            causa = reversar(odoo, r, nc[0], saldo_nc, pagos, ctx)
             if causa:
                 return None, causa
             quedo = saldo(lineas_cxc(odoo, r['odoo_refund_id']))

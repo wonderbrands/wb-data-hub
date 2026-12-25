@@ -12,7 +12,7 @@
 | `03_loader_wm_credit_notes.py` | Crea, publica y timbra la NC, sin conciliar | Odoo y MySQL |
 | `04_conciliacion_wm_nc.py` | Concilia la NC con su factura si Walmart no pagó la venta, o con el reverso del cobro si la pagó (apagado, ver abajo) | Odoo y MySQL |
 | `05_retornos_wm.py` | Reclasifica el producto que regresó y cierra la 107.06.001. Reporta lo que salió, regresó y sigue sin factura | Odoo |
-| `test_nc_wm.py` (solo en `test/`) | 8 pruebas de las reglas, sin Odoo ni MySQL | — |
+| `test_nc_wm.py` (solo en `test/`) | 32 pruebas, con Odoo y MySQL simulados | — |
 | `flows/…/walmart/wm_credit_notes_flow.yml` | Flujo, encadenado al término de `wm_billing_flow` | — |
 | `migrations/001_…sql` (solo en `test/`) | Agrega `WM_RETURN` a `mkp_refunds_*.source_event` | Aplicada en staging (17-dic) y prod (23-dic) |
 
@@ -33,6 +33,15 @@ Los estados y las causas están en los encabezados de `_wm_nc_common.py` y `03`.
 - **El tipo A o B lo decide Odoo** al emitir, por la fecha efectiva de la SO (Jero, 10-dic). 02 lo adelanta con la réplica y 03 lo corrige si cambió.
 - **Toda NC queda ligada a la línea de su SO** (F-101). Si no hay forma de saber cuál es, no se emite (`SIN_LINEA_SO`).
 
+## Si algo se corta
+
+- **Corte de red al escribir la NC:** la fila queda en `NC_POR_COMPLETAR`. La siguiente corrida empieza por ahí, aunque se haya lanzado con otros `order_ids`: termina la NC publicada y la timbra, o borra el borrador y la vuelve a emitir.
+- **Sin timbrar:** se reintenta en cada corrida dentro de las 72 h, y antes se revisa que la factura siga vigente. Causas: `TIMBRADO_FALLIDO` (el PAC), `TIMBRADO_RETENIDO` (la factura está en cancelación o hay un doble) y `TIMBRADO_VENCIDO` (lo atiende Finanzas).
+- **Tres fallos seguidos** detienen la corrida. `max_nc` cuenta toda NC que se empezó a escribir.
+- **`NC_DUPLICADA`:** hay dos NC con la misma referencia. No se toca ninguna hasta que alguien cancele la que sobra.
+- **Costo tipo A y retornos a medio conciliar:** 03 y 05 los retoman solos.
+- **Slack, en cada corrida:** las NC a medias o sin timbrar, y un resumen por causa de lo retenido con más de 7 días (`WM_NC_DIAS_AVISO`).
+
 ## Conciliación (04)
 
 Regla de oro del playbook (4.2.1): la NC se concilia con su factura o con el reverso del reembolso.
@@ -44,12 +53,13 @@ Regla de oro del playbook (4.2.1): la NC se concilia con su factura o con el rev
 | Pagó antes de ese corte y descontó después | Reverso; la factura queda abierta frente al depósito global |
 | Pagó y descontó antes de ese corte | Con la factura, sin base de efectivo |
 
-**El reverso está apagado.** `WM_NC_REVERSO_DESDE` va vacío y debe llevar la misma fecha que `WM_COBROS_DESDE` del flujo de cobros. Mientras tanto, esas NC quedan publicadas y abiertas en `nc_wm_sin_conciliar_*.csv` (`COBRO_POR_REVERSAR`). Diferencias de hasta $0.15 van a la 704.23.001; una mayor no se reversa (`DIFERENCIA_REVERSO`).
+**El reverso está apagado.** `WM_NC_REVERSO_DESDE` va vacío y debe llevar la misma fecha que `WM_COBROS_DESDE` del flujo de cobros. Mientras tanto, esas NC quedan publicadas y abiertas en `nc_wm_sin_conciliar_*.csv` (`COBRO_POR_REVERSAR`). El reverso va por lo que Walmart descontó por esa pieza. Una diferencia de hasta $0.15 contra la NC va a la 704.23.001; una mayor no se reversa (`DIFERENCIA_REVERSO`). Con la fecha de la NC en un periodo bloqueado tampoco (`PERIODO_CERRADO`), porque Odoo lo registraría con fecha de hoy.
 
 ## Lo que hay que saber de los datos
 
 - **Importe:** cargo `ItemPrice` de `wm_return_order_line.charges`. `refund_amount` son piezas. 556 de 556 devoluciones cuadran con su egreso.
-- **Tipo C:** Walmart no lo informa bien. `keepIt` viene siempre en falso y `customer_keeps_product` marca devoluciones que sí regresaron.
+- **Línea de venta:** el número de línea que trae la devolución no es el de la venta (152 de 644 no coinciden con el reporte de pagos). 01 la busca en `wm_order_line` por pedido, orden de compra y SKU: es única en las 977 y coincide con los 644 descuentos.
+- **Tipo C:** se indica con el input `tipo_c` del flujo; sin él, una bonificación sale como tipo B. Walmart no lo informa bien. `keepIt` viene siempre en falso y `customer_keeps_product` marca devoluciones que sí regresaron.
 - **NC manuales:** la copia de Odoo del 7-dic tiene **80 NC de Walmart publicadas a mano**. Ninguna coincide por SO con una devolución completada, pero **57 ($210,099)** no dicen a qué SO, pedido ni factura corresponden. Si una se parece en producto, precio y fecha, la devolución se detiene (`POSIBLE_NC_MANUAL`).
 - **Piezas en cero:** las globales traen piezas en cantidad cero porque se devolvieron antes de facturar. No llevan NC (`PIEZA_NO_FACTURADA`).
 - **FI a nombre de "Walmart":** 17 facturas que cargó el proceso manual estaban, en la copia del 7-dic, a nombre del contacto genérico Walmart (NWM9709244W4) y su CFDI es de un cliente. El traslado del 15-dic ya las corrigió, salvo INV/2026/171580 (réplica del 23-dic). La NC saldría con el RFC equivocado, así que se detienen (`FI_RECEPTOR_DISTINTO`).
@@ -94,13 +104,14 @@ Detalle de la corrida en seco (abril a diciembre, sin las 67 ya creadas):
 
 | Devoluciones completadas en | Se emitiría | Importe | Retenidas o sin factura |
 |---|---:|---:|---:|
-| Diciembre (lo que hoy abre `WM_NC_EMITIR_DESDE`) | 125 | $318,511.66 | 13: 11 FI y 2 sin factura |
+| Diciembre (lo que hoy abre `WM_NC_EMITIR_DESDE`) | 124 | $317,352.66 | 14: 11 FI, 2 sin factura y 1 con salida pendiente |
 | Octubre y noviembre | 165 | $375,906.40 | 50 |
 | Abril a septiembre | 189 | $634,665.99 | 435, de ellas 192 en globales |
 
-- Diciembre se completó con producción: 25 de las 125 usan facturas posteriores a la copia, tomadas de `mkp_billing_prod`. Las otras 100 se revisaron en la réplica (al 12-dic): publicadas, vigentes, sin pago ni NC. Una más (SO10427450) ya cambió su factura por un CFDI de Walmart y cuenta como FI.
+- Diciembre se completó con producción: 24 de las 124 usan facturas posteriores a la copia, tomadas de `mkp_billing_prod`. Las otras 100 se revisaron en la réplica (al 12-dic): publicadas, vigentes, sin pago ni NC. Una más (SO10427450) ya cambió su factura por un CFDI de Walmart y cuenta como FI.
 - Octubre y antes **no** se cruzó con producción: son cifras de la copia.
-- De las 125, 124 son tipo B y 1 tipo A.
+- Las 124 son tipo B. Ninguna es de un pedido con `DOBLE_CFDI` (revisado el 25-dic).
+- La corrida se hizo antes de los cambios del 25-dic. De esos cambios, solo la salida pendiente movió las cifras de diciembre; los demás meses no se repitieron.
 
 **En Odoo de pruebas, sin timbrar:**
 
@@ -115,7 +126,19 @@ Detalle de la corrida en seco (abril a diciembre, sin las 67 ya creadas):
 | Venta y descuento antes del corte | NC contra su factura, sin CBMX |
 | Reversos apagados, o cobro sin registrar | Espera con su causa |
 
-**Sin probar:** el timbrado, Kestra, una NC tipo A contra una factura real y la liga por SKU cuando la factura no la trae (solo con Odoo simulado).
+**25-dic, después de la revisión del PR.** También en Odoo de pruebas, con cortes de red provocados:
+
+| Prueba | Resultado |
+|---|---|
+| Corte después de publicar, antes de ligar la NC | `NC_POR_COMPLETAR`; la segunda corrida la termina sin crear otra |
+| Corte en la respuesta de publicar | Se verifica leyendo y sigue |
+| Tipo A con salida pendiente | `SALIDA_PENDIENTE`. Cancelada la salida en la copia, sale la NC |
+| NC tipo A contra una FI real, con el costo sin conciliar | La segunda corrida cierra la 205.06.003 |
+| Corte a mitad de un `AUTORET` | La segunda corrida lo concilia; la tercera no hace nada |
+| Reverso por lo descontado | NC en cero, con la fecha de la NC |
+| `DESPACHO_SIN_FACTURAR` sobre toda la tabla | 118 casos en la copia (antes casi no reportaba) |
+
+**Sin probar:** el timbrado y su reintento contra el PAC, Kestra, el periodo bloqueado y la liga por SKU cuando la factura no la trae (los dos últimos, solo con Odoo simulado).
 
 ## Piloto propuesto
 
@@ -132,7 +155,7 @@ Total: **$4,663.44**. Se lanza con esos cuatro pedidos en `order_ids` y `max_nc 
 
 - Las cuatro quedan **abiertas**: los reversos están apagados y no se cumplen los 60 días sin pago.
 - 05 registra el retorno con su fecha real: tres de las cuatro tienen retornos del 24-nov al 3-dic. Si noviembre está cerrado, salen como `PERIODO_CERRADO`.
-- **Sin tipo A en el piloto.** El único caso de diciembre (SO10439143, $1,159.00) tiene su salida WLFL/OUT/11396 pendiente en Odoo. Si alguien la valida después de la NC, el costo queda mal. Primero hay que cancelar esa salida.
+- **Sin tipo A en el piloto.** El único caso de diciembre (SO10439143, $1,159.00) tiene su salida WLFL/OUT/11396 pendiente en Odoo. 03 la retiene como `SALIDA_PENDIENTE` hasta que alguien cancele esa salida.
 
 ## Para encenderlo
 
@@ -142,7 +165,7 @@ Total: **$4,663.44**. Se lanza con esos cuatro pedidos en `order_ids` y `max_nc 
 4. Encender el trigger del flujo (`disabled: false`) y poner `dry_run` en `false`, por PR.
 5. Encender FI y globales cuando Finanzas responda (`WM_NC_SOBRE_FI`, `WM_NC_SOBRE_GLOBAL`).
 6. Abrir octubre y noviembre, y después abril a septiembre (`WM_NC_EMITIR_DESDE`).
-7. Encender los reversos cuando arranquen los cobros (`WM_NC_REVERSO_DESDE` = `WM_COBROS_DESDE`).
+7. Encender los reversos cuando arranquen los cobros, todo en el mismo PR: `WM_NC_REVERSO_DESDE` = primer corte de los cobros, y el trigger de `wm_credit_notes_flow` pasa a depender de `wm_payments_flow` en lugar de `wm_billing_flow`. No antes: con los cobros apagados, las NC nunca arrancarían.
 
 ## Candado contra la refacturación
 
@@ -166,7 +189,7 @@ Revisadas contra el playbook v0.78 (24-dic). Contestadas: 3 y 6. Las demás sigu
 ## Límites conocidos
 
 - **El cobro de una venta devuelta:** 08 de cobros (rama `feat/walmart-cobros`) retiene como `CON_REVERSO` la venta que Walmart pagó y luego descontó. Mientras la retenga, el reverso de esa NC se queda en `COBRO_SIN_REGISTRAR`. El playbook pide registro bruto: el cobro y su reverso. Hay que ajustarlo allá antes de encender los reversos.
-- **Doble con NC:** 07 de facturación no revisa si la factura a público general ya tiene una NC `AUTONC:`. Si el cliente pide después su factura a Walmart, 07 cancelaría la nuestra y dejaría la NC sin factura. Falta esa validación en 07; el riesgo existe hasta el 31-dic-2026, cuando 07 deja de cancelar.
+- **Doble con NC:** 07 de facturación ya no pide cancelar una factura que tiene una NC; la reporta como `CON_NOTA_DE_CREDITO`. Hay que resolverla a mano.
 - Una NC tipo B deja la SO en "por facturar". 04 de facturación y el 1a1 no la refacturan, pero falta que Tech confirme que el portal y el botón "Crear factura" tampoco (mismo pendiente que en Mercado Libre).
 - El 11 de Amazon no filtra por equipo al conciliar la 107.06.001: también cerraría NC de Walmart con su retorno. El asiento es el mismo y no se duplica.
 - 21 de las 157 piezas en globales no tienen costo en la factura. Su NC saldría sin costo y el retorno dejaría un abono abierto en la 107.06.001. Hay que resolverlo antes de encender las globales.

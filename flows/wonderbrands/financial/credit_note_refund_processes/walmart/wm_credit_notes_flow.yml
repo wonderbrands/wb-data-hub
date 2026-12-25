@@ -35,6 +35,10 @@ inputs:
     type: STRING
     required: false
     displayName: "Tope de NC creadas (vacio = sin tope)"
+  - id: tipo_c
+    type: STRING
+    required: false
+    displayName: "Devoluciones que son bonificacion: el cliente se quedo el producto (separadas por coma). Sin esto salen como tipo B"
 
 variables:
   repo_url: "https://github.com/wonderbrands/wb-data-hub.git"
@@ -84,6 +88,7 @@ tasks:
           WM_NC_DRY_RUN: "{{ inputs.dry_run }}"
           WM_NC_ORDER_IDS: "{{ inputs.order_ids ?? '' }}"
           WM_NC_MAX: "{{ inputs.max_nc ?? '' }}"
+          WM_NC_TIPO_C: "{{ inputs.tipo_c ?? '' }}"
           WM_NC_MINAR_DESDE: "2026-04-01"
           # Devoluciones completadas desde esta fecha. Lo anterior se abre por
           # etapas: oct-nov, y abr-sep cuando Finanzas cierre la auditoria.
@@ -105,6 +110,9 @@ tasks:
           - "*.csv"
 
 triggers:
+  # Mientras 04 no haga reversos, las NC solo necesitan las facturas del dia. En el
+  # MISMO PR que llene WM_NC_REVERSO_DESDE, cambiar el flowId a wm_payments_flow:
+  # 04 tiene que ver que facturas ya estan cobradas y los dos escriben en WMT.
   - id: despues_de_wm_billing
     type: io.kestra.plugin.core.trigger.Flow
     disabled: true          # se enciende con la autorizacion de produccion

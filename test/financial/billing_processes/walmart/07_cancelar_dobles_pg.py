@@ -295,6 +295,18 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=True, rechazadas=N
             return ajenas, [], f"{f['name']}: SIN_CFDI ({x['l10n_mx_edi_cfdi_state']})"
     # Las que habria que pedir al SAT ahora (las ya pedidas siguen su camino).
     por_pedir = [f for f in ajenas if not f['ya_pedida']]
+    # Una factura con NC no se cancela: la NC se quedaria sin factura. Mientras la NC
+    # no se concilie, payment_state sigue en not_paid y la validacion d) no la ve.
+    # Una sin liga cuenta por su SO; la que ya es de otra factura, no.
+    if por_pedir:
+        ncs = odoo.execute_kw('account.move', 'search_read', [[
+            ('move_type', '=', 'out_refund'), ('state', '!=', 'cancel'), '|',
+            ('reversed_entry_id', 'in', [f['id'] for f in por_pedir]),
+            '&', ('reversed_entry_id', '=', False), ('invoice_origin', '=', so_name)]],
+            {'fields': ['name']})
+        if ncs:
+            return ajenas, [], (f"{', '.join(f['name'] for f in por_pedir)}: CON_NOTA_DE_CREDITO "
+                                f"({', '.join(str(n['name'] or n['id']) for n in ncs)})")
     if rechazadas is not None:
         for f in por_pedir:
             if f['name'] in rechazadas:

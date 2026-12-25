@@ -23,7 +23,8 @@ TIPO (playbook de Finanzas)
   C  bonificacion: el cliente se queda el producto. Walmart no lo informa de
      forma confiable (keepIt viene siempre en falso y customer_keeps_product
      marca devoluciones que si regresaron), asi que solo se asigna con la lista
-     WM_NC_TIPO_C = devoluciones separadas por coma.
+     WM_NC_TIPO_C = devoluciones separadas por coma. Una C ya asignada se
+     conserva aunque la siguiente corrida no traiga la lista.
   Canceladas: la salida define A o B (Jero, 9-dic-2026).
   La replica puede ir atrasada: 03 confirma el tipo en Odoo antes de emitir.
 
@@ -94,7 +95,7 @@ def clasificar(r, so_de, retornos):
         return c
     salida, retorno = bool(so['effective_date']), so['id_odoo'] in retornos
     c.update(so=so['name'], salida=salida, retorno=retorno, alcance='PARTIAL')
-    if r['devolucion'] in TIPO_C:
+    if r['devolucion'] in TIPO_C or r.get('refund_type') == 'C':
         c.update(tipo='C', motivo='bonificacion, por lista WM_NC_TIPO_C')
     elif not salida:
         c.update(tipo='A', alcance='TOTAL', motivo=f"SO {so['state']} sin salida de almacen")
@@ -111,7 +112,7 @@ def clasificar(r, so_de, retornos):
 def run():
     db = get_db_connection()
     filas = leer(db, f"""
-        SELECT id, mkp_order_id, ml_claim_id AS devolucion, source_event, refund_amount, status, error_log,
+        SELECT id, mkp_order_id, ml_claim_id AS devolucion, source_event, refund_amount, refund_type, status, error_log,
                JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.orden_compra')) AS compra
         FROM {TBL_REFUNDS}
         WHERE marketplace = %s AND status IN {REEVALUABLES}""", (MARKETPLACE,))
