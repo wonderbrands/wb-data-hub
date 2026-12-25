@@ -40,6 +40,7 @@ def nueva_bd():
                    date_released, status, error_log, processed_at)""")
     con.execute("CREATE TABLE somos_reyes.ml_financial_transactions_master (order_id, transaction_type, coupon_amount)")
     con.execute("CREATE TABLE somos_reyes.ml_order_update (order_id, pack_id)")
+    con.execute("CREATE TABLE somos_reyes.ml_order_discounts (order_id, type, amount_seller, amount_meli, amount_total, quantity)")
     con.execute("""CREATE TABLE somos_reyes.ml_order_payments (payment_id, order_id, seller_id, pay_status, pay_reason_sku, txn_amt,
                    refunded_amt, date_approved)""")
     return con
@@ -295,6 +296,7 @@ class Base(unittest.TestCase):
             m = self.cargar('02_loader_ml_billing.py')
             m.validar_impuesto(m.OdooModelProxy('u', 'd', 'u', 'p'))
             m.reset_stuck_processing_records()
+            getattr(m, 'reabrir_total_diff_cashback', lambda: None)()   # no existe en versiones anteriores (ML_DIR)
             vueltas = 0
             while m.process_batch_concurrently():
                 vueltas += 1
@@ -312,6 +314,10 @@ class Base(unittest.TestCase):
         self.odoo.so(f'O{n}', f'SO{n}', lineas or [(10, 'SKU', total / 1.16)])
         self.con.execute("INSERT INTO finance.mkp_billing_prod (id, marketplace, mkp_order_id, cfdi_uuid, xml_data, status) VALUES (?,?,?,?,?,?)",
                          (n, self.mk, f'O{n}', f'MELI-{n}', xml(cfdi or total, n, envio, **k), 'PENDING'))
+
+    def descuento(self, n, tipo, meli, vendedor=0.0, piezas=1):
+        self.con.execute("INSERT INTO somos_reyes.ml_order_discounts VALUES (?,?,?,?,?,?)",
+                         (f'O{n}', tipo, vendedor, meli, meli + vendedor, piezas))
 
     def fila(self, n, mk=None):
         c = Cursor(self.con, True)
@@ -499,6 +505,76 @@ class Facturas02(Base):
         self.con.execute("INSERT INTO somos_reyes.ml_financial_transactions_master VALUES ('O1', 'SETTLEMENT', -10)")
         self.corrida02()
         self.assertEqual((self.fila(1)['status'], self.odoo.facturas('SO1')[0]['amount_total']), ('ODOO_INVOICED', 106.0))
+
+    # ── Cashback de MeLi sumado en la SO (24-dic) ──
+    def test_cashback_sumado_en_la_so(self):
+        self.orden(1, 3244.0, cfdi=3229.0)
+        self.descuento(1, 'cashback', 15.0), self.descuento(1, 'discount', 0.0, 3570.0)
+        self.corrida02(2)
+        f = self.odoo.facturas('SO1')
+        self.assertEqual((self.fila(1)['status'], len(f), round(f[0]['amount_total'], 2)), ('ODOO_INVOICED', 1, 3229.0))
+        self.assertIn('cashback de MeLi $15.00', self.fila(1)['error_log'])
+        self.assertNotIn('(C-ENVIO)', self.fila(1)['error_log'])
+
+    def test_cashback_por_pieza(self):
+        self.orden(1, 234.24, cfdi=199.0)          # 6 piezas x 5.88 = 35.28; diferencia real 35.24
+        self.descuento(1, 'cashback', 5.88, piezas=6)
+        self.corrida02()
+        self.assertEqual((self.fila(1)['status'], round(self.odoo.facturas('SO1')[0]['amount_total'])), ('ODOO_INVOICED', 199))
+
+    def test_cashback_con_cupon_o_con_envio(self):
+        self.orden(1, 1031.0, cfdi=1000.0)         # cupón del vendedor 16 + cashback 15
+        self.con.execute("INSERT INTO somos_reyes.ml_financial_transactions_master VALUES ('O1', 'SETTLEMENT', -16)")
+        self.orden(2, 1015.0, cfdi=1058.0, envio=50.0)   # envío del CFDI 58 y cashback 15
+        for n in (1, 2):
+            self.descuento(n, 'cashback', 15.0)
+        self.corrida02()
+        self.assertEqual([(self.fila(n)['status'], round(self.odoo.facturas(f'SO{n}')[0]['amount_total'], 1)) for n in (1, 2)],
+                         [('ODOO_INVOICED', 1000.0), ('ODOO_INVOICED', 1058.0)])
+        self.assertIn('(C-ENVIO)', self.fila(2)['error_log'])
+
+    def test_cashback_en_carrito(self):
+        self.orden(1, 530.0, cfdi=500.0)           # la SO junta dos órdenes, cada una con 15 de cashback
+        for o in ('O1', 'O9'):
+            self.con.execute("INSERT INTO somos_reyes.ml_order_update VALUES (?, 'P1')", (o,))
+        self.descuento(1, 'cashback', 15.0), self.descuento(9, 'cashback', 15.0)
+        self.corrida02()
+        self.assertEqual((self.fila(1)['status'], round(self.odoo.facturas('SO1')[0]['amount_total'], 2)), ('ODOO_INVOICED', 500.0))
+
+    def test_so_ya_corregida_no_se_toca(self):
+        self.orden(1, 3229.0)                      # cuando Yuju deje de sumarlo, hay cashback pero el total ya cuadra
+        self.descuento(1, 'cashback', 15.0)
+        self.corrida02()
+        self.assertEqual((self.fila(1)['status'], round(self.odoo.facturas('SO1')[0]['amount_total'], 2)), ('ODOO_INVOICED', 3229.0))
+        self.assertNotIn('cashback', str(self.fila(1)['error_log']))
+
+    def test_cashback_que_no_explica_la_diferencia(self):
+        self.orden(1, 3300.0, cfdi=3229.0)         # sobran 71 y el cashback es 15
+        self.orden(2, 3214.0, cfdi=3229.0)         # falta dinero en la SO: el cashback no lo arregla
+        self.orden(3, 3244.0, cfdi=3229.0)         # lo paga el vendedor: no es este caso
+        self.descuento(1, 'cashback', 15.0), self.descuento(2, 'cashback', 15.0), self.descuento(3, 'cashback', 0.0, 15.0)
+        self.corrida02(2)
+        self.assertEqual([self.fila(n)['status'] for n in (1, 2, 3)], ['TOTAL_DIFF'] * 3)
+        self.assertFalse(self.odoo.t['account.move'])
+
+    def test_detenidas_antes_de_la_regla_se_retoman_una_vez(self):
+        self.orden(1, 3244.0, cfdi=3229.0), self.orden(2, 3300.0, cfdi=3229.0), self.orden(3, 200.0, cfdi=116.0)
+        self.corrida02()                           # el dato del cashback todavía no llega
+        self.assertEqual([self.fila(n)['status'] for n in (1, 2, 3)], ['TOTAL_DIFF'] * 3)
+        self.descuento(1, 'cashback', 15.0), self.descuento(2, 'cashback', 15.0)
+        self.corrida02()
+        self.assertEqual([self.fila(n)['status'] for n in (1, 2, 3)], ['ODOO_INVOICED', 'TOTAL_DIFF', 'TOTAL_DIFF'])
+        m = self.cargar('02_loader_ml_billing.py')
+        m.reabrir_total_diff_cashback()            # la 2 ya se revisó con su cashback; la 3 no tiene
+        self.assertEqual([self.fila(n)['status'] for n in (2, 3)], ['TOTAL_DIFF'] * 2)
+
+    def test_sin_la_tabla_de_descuentos_sigue_igual(self):
+        self.con.execute("DROP TABLE somos_reyes.ml_order_discounts")
+        self.orden(1), self.orden(2, 3244.0, cfdi=3229.0)
+        self.orden(3, 126.0, cfdi=116.0)
+        self.con.execute("INSERT INTO somos_reyes.ml_financial_transactions_master VALUES ('O3', 'SETTLEMENT', -10)")
+        self.corrida02(2)
+        self.assertEqual([self.fila(n)['status'] for n in (1, 2, 3)], ['ODOO_INVOICED', 'TOTAL_DIFF', 'ODOO_INVOICED'])
 
     def test_diferencia_real_sigue_en_total_diff(self):
         self.orden(1, lineas=[(10, 'SKU', 100.0), (77, 'C-ENVIO', 50.0)], cfdi=90.0)

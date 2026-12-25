@@ -2,7 +2,7 @@
 # Los flujos de MeLi corren solos; lo único que necesita a una persona son los casos que el flujo no puede resolver.
 # Este script los junta en un correo diario a Finanzas (CSV adjunto) para que nada se quede atorado sin verse.
 # Solo lee MySQL (tablas de control). Sin casos nuevos no escribe archivos y el correo no sale.
-#   Facturas : TOTAL_DIFF y ORDER_NEVER_IN_ODOO de los últimos DIAS días (la diferencia no es envío ni cupón); ERROR y
+#   Facturas : TOTAL_DIFF y ORDER_NEVER_IN_ODOO de los últimos DIAS días (la diferencia no es envío, cupón ni cashback); ERROR y
 #              PROCESSING y ERROR_BG (Odoo no respondió o rechazó el lote completo) con más de un día mientras sigan abiertos; NEVER_BILLED_BY_ML cuando cumple los 30 días sin CFDI.
 #   Cobros   : ERROR, tope al saldo (ODOO_PAID_CAPPED) e INVOICE_MISSING de los últimos DIAS días; MULTIPLE_INVOICES
 #              mientras siga abierto.
@@ -55,7 +55,7 @@ CONSULTAS = [
 
 # Qué significa cada caso y qué se necesita. Clave: (área, estado) o solo el estado.
 SIGNIFICADO = {
-    ("Factura", "TOTAL_DIFF"): "El total del CFDI de MeLi no coincide con la orden de venta y la diferencia no es envío ni cupón. Revisar el importe.",
+    ("Factura", "TOTAL_DIFF"): "El total del CFDI de MeLi no coincide con la orden de venta y la diferencia no es envío, cupón ni cashback. Revisar el importe.",
     ("Factura", "ERROR"): "Odoo no aceptó la factura de MeLi. La venta sigue sin factura en Odoo; el detalle dice el motivo.",
     "PROCESSING": "La factura se quedó a la mitad de una corrida desde hace más de un día. Avisar a Data.",
     "ERROR_BG": "Odoo no responde o rechaza todas las facturas del lote desde hace más de un día; el flujo la sigue intentando. Avisar a Data.",

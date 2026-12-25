@@ -422,6 +422,44 @@ def reset_stuck_processing_records(marketplace=MKP_MARKETPLACE):
 # -------------------------------------------------------------------------------
 
 
+def leer_cashback(cursor, order_ids):
+    """{orden: cashback} que MeLi paga al comprador, por pieza x piezas. Solo el que paga MeLi: lo que pone el
+    vendedor sí baja el precio del CFDI. cursor de diccionario."""
+    out = {}
+    ids = [str(o) for o in order_ids]
+    for i in range(0, len(ids), 500):
+        ch = ids[i:i + 500]
+        cursor.execute(f"""SELECT order_id, SUM(amount_meli * quantity) AS cashback FROM somos_reyes.ml_order_discounts
+                           WHERE type = 'cashback' AND amount_meli > 0 AND IFNULL(amount_seller, 0) = 0
+                             AND order_id IN ({','.join(['%s'] * len(ch))}) GROUP BY order_id""", tuple(ch))
+        out.update({str(r['order_id']): float(r['cashback']) for r in cursor.fetchall()})
+    return out
+
+
+def reabrir_total_diff_cashback(marketplace=MKP_MARKETPLACE):
+    """TOTAL_DIFF no se reintenta. Vuelven a PENDING, una sola vez, las que tienen cashback de MeLi y se detuvieron sin
+    tomarlo en cuenta: las anteriores a esta regla y las que llegaron antes que su dato (la tabla de descuentos se
+    carga aparte). Si aun así no cuadran, su nota nombra el cashback y ya no se abren. Se ejecuta al arrancar."""
+    try:
+        db = get_db_connection()
+        cursor = db.cursor(dictionary=True)
+        cursor.execute(f"""SELECT id, mkp_order_id FROM {BILLING_TABLE} WHERE marketplace = %s AND status = 'TOTAL_DIFF'
+                           AND IFNULL(error_log, '') NOT LIKE '%%cashback%%'""", (marketplace,))
+        rows = cursor.fetchall()
+        cashback = leer_cashback(cursor, [r['mkp_order_id'] for r in rows]) if rows else {}
+        ids = [r['id'] for r in rows if cashback.get(str(r['mkp_order_id']))]
+        for i in range(0, len(ids), 500):
+            ch = ids[i:i + 500]
+            cursor.execute(f"""UPDATE {BILLING_TABLE} SET status = 'PENDING'
+                               WHERE status = 'TOTAL_DIFF' AND id IN ({','.join(['%s'] * len(ch))})""", tuple(ch))
+        db.commit()
+        db.close()
+        if ids:
+            log.info(f"{len(ids)} orden(es) en TOTAL_DIFF con cashback de MeLi vuelven a PENDING.")
+    except Exception as e:
+        log.warning(f"No se pudieron reabrir las TOTAL_DIFF con cashback: {e}")
+
+
 def process_single_invoice(record, context):
     """
     Procesa una factura. NO loguea el detalle por registro (Kestra): devuelve un
@@ -597,6 +635,8 @@ def process_single_invoice(record, context):
             #   - CUPÓN DEL VENDEDOR (coupon_amount < 0 en la fila SETTLEMENT): MeLi factura el producto neto del
             #     cupón -> las líneas de producto se ajustan en proporción para quedar con los importes del CFDI.
             #     El cobro se aplica con tope al saldo, así que queda aplicado el neto del cupón.
+            #   - CASHBACK que MeLi le regala al comprador (24-dic): desde el 18-dic la SO llega con ese importe sumado
+            #     al precio (casi siempre $15). El CFDI y el cobro van sin él: se quita de las líneas igual que el cupón.
             ship_base, ship_total = xml_parsed.get('ship_base', 0.0), xml_parsed.get('ship_total', 0.0)
             # La SO ya trae envío si tiene el producto C-ENVIO o un producto con ENVIO en su código ([C-ENVIO] ...);
             # no por el nombre: hay productos "... Envío Gratis" (Finanzas 10-dic, combo de punzones)
@@ -611,6 +651,17 @@ def process_single_invoice(record, context):
                 c = round(float(c or 0.0), 2)
                 if c < 0 and c not in coupons:
                     coupons.append(c)
+            # (importe, nota) que se resta de la SO: cupón, cashback o los dos
+            cashbacks = []
+            for c in (context.get('cashback_map', {}).get(record['mkp_order_id'], 0.0),
+                      context.get('pack_cashback_map', {}).get(record['mkp_order_id'], 0.0)):
+                c = round(float(c or 0.0), 2)
+                if c > 0 and c not in cashbacks:
+                    cashbacks.append(c)
+            ajustes = [(c, f"cupón del vendedor ${-c:,.2f}") for c in coupons]
+            ajustes += [(-b, f"cashback de MeLi ${b:,.2f} sumado en la SO") for b in cashbacks]
+            ajustes += [(c - b, f"cupón del vendedor ${-c:,.2f}; cashback de MeLi ${b:,.2f} sumado en la SO")
+                        for c in coupons for b in cashbacks]
             can_ship = ship_base > 0 and not so_has_ship and bool(envio_pid)
             # ENVÍO ACORDADO (playbook 4.1.2, situación D): la SO trae una C-ENVIO sin facturar que el CFDI de MeLi no
             # cubre. Si sin ella el total cuadra (solo o con el cupón), se importa el producto y la C-ENVIO se queda
@@ -622,22 +673,21 @@ def process_single_invoice(record, context):
                 product_lines = [cmd for cmd in invoice_lines if cmd[2]['product_id'] not in ship_pids]
                 product_total = sum(cmd[2]['quantity'] * cmd[2]['price_unit'] for cmd in product_lines) * 1.16
                 if product_lines and len(product_lines) < len(invoice_lines) and any(
-                        abs(product_total + c - total_xml) <= 1.0 for c in [0.0] + coupons):
+                        abs(product_total + c - total_xml) <= 1.0 for c in [0.0] + [a for a, _ in ajustes]):
                     invoice_lines, total_odoo = product_lines, product_total
                     envio_note = "línea C-ENVIO de la SO sin incluir: el CFDI de MeLi no trae el envío"
             if abs(total_odoo - total_xml) > 1.0:
-                for add_ship, coupon in [(True, 0.0)] + [(s_, c_) for c_ in coupons for s_ in (False, True)]:
-                    add_coupon = coupon < 0
+                for add_ship, ajuste, nota in [(True, 0.0, '')] + [(s_, a_, n_) for a_, n_ in ajustes for s_ in (False, True)]:
                     if add_ship and not can_ship:
                         continue
-                    if abs(total_odoo + (ship_total if add_ship else 0) + (coupon if add_coupon else 0) - total_xml) <= 1.0:
+                    if abs(total_odoo + (ship_total if add_ship else 0) + ajuste - total_xml) <= 1.0:
                         notes = [envio_note] if envio_note else []
-                        if add_coupon and total_odoo > 0:
-                            factor = (total_odoo + coupon) / total_odoo
+                        if ajuste and total_odoo > 0:
+                            factor = (total_odoo + ajuste) / total_odoo
                             for cmd in invoice_lines:
                                 cmd[2]['price_unit'] = round(cmd[2]['price_unit'] * factor, 6)
-                            total_odoo += coupon
-                            notes.append(f"cupón del vendedor ${-coupon:,.2f}")
+                            total_odoo += ajuste
+                            notes.append(nota)
                         if add_ship:
                             invoice_lines.append((0, 0, {'display_type': 'product', 'product_id': context['envio_product_id'],
                                                          'quantity': 1, 'price_unit': ship_base,
@@ -655,6 +705,8 @@ def process_single_invoice(record, context):
                     f"Odoo sin envío (${total_odoo:,.2f}). "
                     f"Diferencia: ${total_odoo - total_xml:,.2f}"
                 )
+                if cashbacks:   # con esta marca no se vuelve a abrir sola (reabrir_total_diff_cashback)
+                    mensaje_log += f". No la explica el cashback de MeLi (${max(cashbacks):,.2f})"
 
                 # Actualizamos al estado TOTAL_DIFF sin tocar retry_count_loader
                 cursor.execute(f"""
@@ -933,7 +985,8 @@ def process_batch_concurrently():
     """, tuple(query_params))
     records = cursor_main.fetchall()
     # Cupón del vendedor por orden (fila SETTLEMENT de la tabla financiera, negativo): regla de TOTAL_DIFF
-    coupon_map, pack_coupon_map = {}, {}
+    # y cashback que MeLi paga al comprador (positivo), que la SO trae sumado al precio
+    coupon_map, pack_coupon_map, cashback_map, pack_cashback_map = {}, {}, {}, {}
     if records:
         try:
             ids = [r['mkp_order_id'] for r in records]
@@ -943,6 +996,7 @@ def process_batch_concurrently():
                   AND order_id IN ({','.join(['%s'] * len(ids))}) GROUP BY order_id
             """, tuple(ids))
             coupon_map = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
+            cashback_map = leer_cashback(cursor_main, ids)
             # Carritos: cupón de todas las órdenes del paquete, por orden del lote
             cursor_main.execute(f"""SELECT DISTINCT order_id, pack_id FROM somos_reyes.ml_order_update
                                     WHERE order_id IN ({','.join(['%s'] * len(ids))}) AND pack_id IS NOT NULL
@@ -961,8 +1015,10 @@ def process_batch_concurrently():
                                           AND order_id IN ({','.join(['%s'] * len(all_orders))}) GROUP BY order_id""", tuple(all_orders))
                 by_order = {str(r['order_id']): float(r['coupon']) for r in cursor_main.fetchall()}
                 pack_coupon_map = {o: sum(by_order.get(m, 0.0) for m in members.get(p, ())) for o, p in pack_of.items()}
+                by_order = leer_cashback(cursor_main, all_orders)
+                pack_cashback_map = {o: sum(by_order.get(m, 0.0) for m in members.get(p, ())) for o, p in pack_of.items()}
         except Exception as e:
-            log.warning(f"No se pudo leer el cupón del vendedor: {e}")
+            log.warning(f"No se pudo leer el cupón del vendedor o el cashback: {e}")
     # ---------------------------------------------------------------------------------------
 
     if not records:
@@ -1142,6 +1198,8 @@ def process_batch_concurrently():
         'envio_product_id': envio_product_id,
         'coupon_map': coupon_map,
         'pack_coupon_map': pack_coupon_map,
+        'cashback_map': cashback_map,
+        'pack_cashback_map': pack_cashback_map,
     }
 
     ready_to_post_list = []
@@ -1251,6 +1309,7 @@ if __name__ == "__main__":
 
     # --- Limpieza de registros trabados de una corrida anterior ---
     reset_stuck_processing_records()
+    reabrir_total_diff_cashback()
 
     try:
         empty_runs = 0
