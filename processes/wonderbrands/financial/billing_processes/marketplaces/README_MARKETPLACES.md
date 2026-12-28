@@ -77,7 +77,7 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 - **Corrida manual:** inputs `start_date`, `end_date`, `max_facturas` (tope de CFDI **por fuente**: con 3, hasta 9 en total; cuenta también los reintentos de timbrado), `barrido` y `reintentar_errores`.
 - **Reporte:** cada corrida deja en sus salidas `reporte_tiktok.csv`, `reporte_coppel.csv` y `reporte_muestras.csv`, con una fila por orden revisada: decisión, factura, fecha de venta y de factura, total, lo pagado y el motivo.
 - **Histórico (corrida única, Finanzas 15-dic):**
-  1. Correr a mano con `solo_lista` = sí y `start_date` = `2026-04-01`. Hace todas las validaciones, pero no confirma SO ni factura. Lo anterior a la ventana normal queda en `LISTA_PREVIA` y en los CSV.
+  1. Correr a mano con `solo_lista` = sí y `start_date` = `2026-04-01`. Hace todas las validaciones, pero no confirma SO ni factura. Lo anterior a la ventana normal queda en `LISTA_PREVIA` y en los CSV. Una venta solo se descarta por facturada si su factura tiene CFDI en Odoo; el registro dice cuántas saca por mes (`[DESCARTE]`, Finanzas 24-dic). Las publicadas sin CFDI quedan en `FACTURA_SIN_TIMBRE`: al cancelarlas en Odoo, la siguiente revisión las pasa a `LISTA_PREVIA`.
   2. Mandar los CSV a Finanzas. Lo que Finanzas rechace se pasa a mano a otro estado.
   3. Con el OK, correr a mano con `aprobar_lista` = sí. Las `LISTA_PREVIA` vuelven a `PENDING` y se facturan con fecha del día, con las mismas validaciones.
 
@@ -104,7 +104,7 @@ El total es igual a lo pagado y los 192 UUID son distintos. Verificado en el reg
 
 **Quedó abierto:**
 - **55 ventas de TikTok del 31-oct** ($47,803.91) en `LISTA_PREVIA`: se facturan con `aprobar_lista` cuando Finanzas dé el OK.
-- **`FACTURA_SIN_TIMBRE`:** 19 facturas de TikTok, 1 de Coppel y 378 muestras en $0 que el 1a1 publicó sin CFDI. Finanzas las cancela y el flujo las reemite.
+- **`FACTURA_SIN_TIMBRE`:** 19 facturas de TikTok, 1 de Coppel y 378 muestras en $0 que el 1a1 publicó sin CFDI. Hay que cancelarlas en Odoo y el flujo las reemite (F-150). Las de TikTok fallaron porque al producto le faltaba la categoría UNSPSC; el error de cada una está en `finance.billing_audit_log`.
 - **SO10390187** (Coppel, INV/2026/316336, $100) en `TIMBRADO_PENDIENTE`: el PAC la rechaza con CFDI40165 porque la unidad de medida del producto no tiene clave del SAT. Hay que corregirla en Odoo.
 - **SO10491747** (TikTok) en `TOTAL_DIFF`: la SO trae $254.86 más de lo pagado y no coincide con el cupón ($276.51).
 
