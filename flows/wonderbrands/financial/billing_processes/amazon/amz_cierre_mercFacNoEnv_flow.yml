@@ -68,9 +68,11 @@ tasks:
         outputFiles:
           - "{{ vars.scripts }}/reporte_kits_*.csv"
 
-      # Sin kits con diferencia no hay CSV y el correo no sale (allowFailure).
+      # Sin kits con diferencia no hay CSV y el correo no sale (allowFailure). En seco
+      # tampoco sale: dice que el ajuste ya quedo asentado, y en seco no se asienta nada.
       - id: enviar_reporte_kits
         type: io.kestra.plugin.email.MailSend
+        runIf: "{{ inputs.seco == false }}"
         allowFailure: true
         host: smtp.gmail.com
         port: 587

@@ -34,7 +34,7 @@ Las copias de trabajo y los scripts de un solo uso (saneamientos, centavos, barr
 
 `concurrency: FAIL` y sin retry: nunca dos corridas a la vez (incidente del 26-jul-2026, 549 dobles CFDI). Los horarios esquivan ML (00/06/12/18 h), el 1a1 (04:30 y 19:30) y el housekeeping (03:15). Una corrida manual larga que se traslape hace fallar la del cron.
 
-⚠️ **No usar `seco = true` en `amz_cierre_mercFacNoEnv_flow`** hasta corregirlo: no asienta nada, pero si hay kits con diferencia manda igual a Finanzas el correo que dice que el ajuste "ya quedó asentado y conciliado".
+**`amz_cierre_mercFacNoEnv_flow` con `seco = true`:** solo lista y deja el reporte de kits en las salidas. No asienta nada ni manda el correo a Finanzas.
 
 El flujo clona la rama de `vars.branch` (`main`): lo que no esté en `main` no corre en producción.
 
