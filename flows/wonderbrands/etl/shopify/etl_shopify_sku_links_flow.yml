@@ -147,7 +147,7 @@ afterExecution:
   - id: slack_alert_tienda
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
     runIf: "{{ execution.state == 'WARNING' }}"
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_ETL') }}"
     payload: |
       {
         "text": "⚠️ *Una o más tiendas fallaron en etl_shopify_sku_links_flow* ⚠️\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"

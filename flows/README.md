@@ -136,7 +136,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK_FACT_ODOO') }}"   # según la carpeta, ver "Canales de Slack"
+    url: "{{ secret('SLACK_WEBHOOK_FACT_GENERAL') }}"   # según proceso y marketplace, ver "Canales de Slack"
     payload: |
       {
         "text": "🚨 *Fallo en odoo_mi_nuevo_flow* 🚨\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
@@ -226,26 +226,30 @@ base64 (`echo -n "valor" | base64 -w 0`) y requieren recrear el contenedor (`doc
 
 ## Canales de Slack
 
-Cada carpeta usa su propio webhook, tanto en `errors` (`url`) como en `env`. En `env` la variable se
-sigue llamando `SLACK_WEBHOOK`, así los scripts no cambian:
+Un secret por **proceso y marketplace**: `SLACK_WEBHOOK_<PROCESO>_<MARKETPLACE>`. Los cobros avisan en
+el canal de facturación de su marketplace. En `env` la variable que leen los scripts se sigue llamando
+`SLACK_WEBHOOK`:
 
 ```yaml
 env:
   SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK_FACT_AMAZON') }}"
 ```
 
-| Carpeta (bajo `flows/wonderbrands/`) | Secret |
-|---|---|
-| `financial/billing_processes/amazon/` | `SLACK_WEBHOOK_FACT_AMAZON` |
-| `financial/billing_processes/mercadolibre/` | `SLACK_WEBHOOK_FACT_ML` |
-| `financial/billing_processes/walmart/` | `SLACK_WEBHOOK_FACT_WALMART` |
-| `financial/billing_processes/odoo/` | `SLACK_WEBHOOK_FACT_ODOO` |
-| `financial/credit_note_refund_processes/amazon/` | `SLACK_WEBHOOK_NC_AMAZON` |
-| `financial/credit_note_refund_processes/mercadolibre/` | `SLACK_WEBHOOK_NC_ML` |
-| `financial/credit_note_refund_processes/walmart/` | `SLACK_WEBHOOK_NC_WALMART` |
-| `shipping_labels/` | `SLACK_WEBHOOK_GUIAS` |
-| `etl/shopify/` | `SLACK_WEBHOOK_ETL` |
-| `system/` | `SLACK_WEBHOOK_SISTEMA` |
+| Marketplace | Facturación y cobros | Notas de crédito | Guías |
+|---|---|---|---|
+| Amazon | `FACT_AMAZON` | `NC_AMAZON` | `GUIAS_AMAZON` |
+| Mercado Libre y Oficiales | `FACT_ML` | `NC_ML` | `GUIAS_ML` |
+| Walmart | `FACT_WALMART` | `NC_WALMART` | |
+| TikTok | `FACT_TIKTOK` | `NC_TIKTOK` | `GUIAS_TIKTOK` |
+| Coppel | `FACT_COPPEL` | `NC_COPPEL` | `GUIAS_COPPEL` |
+| General | `FACT_GENERAL` | `NC_GENERAL` | |
 
-Si creas una carpeta que no está en la tabla, define su secret en el `.env`, recrea Kestra **antes** de
-mergear y agrega la fila aquí.
+Además: `SLACK_WEBHOOK_ETL` (`etl/`) y `SLACK_WEBHOOK_SISTEMA` (`system/`).
+
+- **General:** el 1a1, el control mensual de CFDI, las muestras y los fallos (`errors`) de un flujo que
+  cubre varios marketplaces.
+- **Flujos con varios marketplaces** (`*/marketplaces/`): `env` trae `SLACK_WEBHOOK_TIKTOK` y
+  `SLACK_WEBHOOK_COPPEL`, y cada comando asigna a `SLACK_WEBHOOK` el que le toca.
+
+Si creas un flujo que necesita un secret nuevo, defínelo en el `.env`, recrea Kestra **antes** de
+mergear y agrégalo aquí.
