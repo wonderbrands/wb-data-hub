@@ -133,9 +133,17 @@ tasks:
           # 07: regla de saneamiento de dobles de Finanzas (14-dic), vigente
           # hasta el cierre de 2026. Despues 07 solo reporta (2027: otra regla).
           WM_DOBLES_AUTO_HASTA: "2026-12-31"
+          # 03 toma primero estas SO: se quedaron sin soporte el 23-dic (factura a
+          # publico general cancelada y CFDI de Walmart en borrador). Vaciar cuando
+          # FI-3075, FI-3076, FI-3078 y FI-3281 esten publicadas.
+          WM_SO_PRIMERO: "SO10098173,SO10146639"
+          # 04: una peticion a Fenix sin atender (NUEVO) deja de detener la venta de
+          # un mes ya cerrado cuando tiene mas de estas horas.
+          WM_FENIX_NUEVO_HORAS: "24"
         outputFiles:
           - "dobles_wm.csv"
           - "email_dobles_wm.html"
+          - "control_walmart_*.csv"   # 05: el detalle al que remite el Slack de control
         commands:
           # 00 corta todo si falla. Si faltan las credenciales de Fenix o la
           # e.firma falla NO corta: avisa; 04 se niega a emitir y 02 a descargar.

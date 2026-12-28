@@ -61,12 +61,17 @@ BLINDAJE ANTI DOBLE COBRO
   3. El miner no reabre filas en ODOO_PAID aunque Amazon re-publique.
   4. Se verifica amount_residual ANTES de pagar. Si ya esta en cero, se marca
      ALREADY_PAID y no se toca.
-  5. Las escrituras no se reintentan a ciegas (OdooWriteUncertain). Un cobro
-     incierto se aparta para revision manual, nunca se repite.
+  5. Las escrituras no se reintentan a ciegas (OdooWriteUncertain). Antes de
+     aplicar CUALQUIER cobro se busca en Odoo un pago vivo con su memo
+     ("AMZ <settlement> / <orden>"). Si existe, no se repite: la fila se
+     cierra con ese pago. Si la busqueda falla, no se aplica. Sin esto, un
+     cobro incierto quedaba en ERROR, la corrida siguiente lo volvia a tomar
+     y, en una factura que se cobra en partes, se aplicaba dos veces.
   6. En Kestra: concurrency limit 1, behavior FAIL.
 """
 
 import os
+import re
 import sys
 import json
 import time as tm
@@ -164,6 +169,16 @@ PROMO_MODO = os.getenv('AMZ_PROMO_MODO', 'asentar').strip().lower()
 # Clave de idempotencia del asiento de promocion: un asiento por settlement y
 # orden. Prefijo distinto de AUTOINV: a proposito, no es una factura.
 PROMO_PREFIX = 'AUTOPROMO:'
+
+# Cobros que Finanzas asigno a una factura concreta (payment_id -> factura).
+# SO10460028: Amazon facturo una parte (AB-1440, PROH4) y nosotros el resto a
+# publico general (INV/2026/305747, PROH1); no son duplicado. Cada envio paga
+# la suya y lo que excede su factura es la promocion de Amazon (correo de Jero,
+# 24-dic-2026, pedido 2): 2,358.07 + 440.93 y 3,874.52 + 724.48.
+COBROS_DIRIGIDOS = {
+    '28164775551:702-6172070-5807446': 'INV/2026/305747',
+    '28203760341:702-6172070-5807446': 'AB-1440',
+}
 
 # =============================================================================
 # NO_INVOICE NO ES UN ESTADO FINAL
@@ -335,13 +350,32 @@ REAPLICAR_DIAS = int(os.getenv('AMZ_REAPLICAR_DIAS', '30'))
 PREFIJO_MEMO = 'AMZ '
 
 
+def campo_memo(odoo):
+    """Odoo 18 guarda el memo en 'memo'; versiones anteriores, en 'ref'."""
+    campos = odoo.execute_kw('account.payment', 'fields_get', [],
+                             {'attributes': ['type']})
+    return 'memo' if 'memo' in campos else 'ref'
+
+
+def memo_del_cobro(settlement_id, order_id):
+    return f"{PREFIJO_MEMO}{settlement_id} / {order_id}"
+
+
+def pagos_vivos_del_cobro(odoo, journal_id, memo, settlement_id, order_id):
+    """Pagos de este cobro que ya existen en Odoo. El memo se compara completo:
+    el reverso de una NC ("... / REV <NC>", de 08) no cuenta. 'Vivo' es lo
+    mismo que en reabrir_cobros_cancelados: todo lo que no esta cancelado."""
+    return odoo.execute_kw(
+        'account.payment', 'search_read',
+        [[('journal_id', '=', journal_id), ('state', 'not in', ['canceled', 'cancel']),
+          (memo, '=', memo_del_cobro(settlement_id, order_id))]],
+        {'fields': ['name', 'amount', 'reconciled_invoice_ids']})
+
+
 def reabrir_cobros_cancelados(odoo, db_conn, journal_id):
     """Regresa a PENDING los cobros cuyo pago cancelo Finanzas en Odoo.
     Devuelve la lista '<pago> -> <payment_id>' de lo reabierto."""
-    campos = odoo.execute_kw('account.payment', 'fields_get', [],
-                             {'attributes': ['type']})
-    # Odoo 18 guarda el memo en 'memo'; versiones anteriores, en 'ref'.
-    memo = 'memo' if 'memo' in campos else 'ref'
+    memo = campo_memo(odoo)
     desde = (datetime.utcnow() - timedelta(days=REAPLICAR_DIAS)).strftime('%Y-%m-%d %H:%M:%S')
     cancelados = odoo.execute_kw(
         'account.payment', 'search_read',
@@ -664,7 +698,7 @@ def aplicar_pago(odoo, journal_id, invoice, importe, fecha, settlement_id,
         'amount': round(float(importe), 2),
         'payment_date': fecha_odoo(fecha),
         'l10n_mx_edi_payment_method_id': PAYMENT_METHOD_TRANSFERENCIA,
-        'communication': f"AMZ {settlement_id} / {order_id}",
+        'communication': memo_del_cobro(settlement_id, order_id),
     }
     if writeoff_account_id:
         vals.update({
@@ -986,7 +1020,8 @@ def preparar_contexto(odoo):
                         "parcial. Definirla antes de correr.")
     ctx = {'cuenta_redondeo': get_account_id(odoo, ACCOUNT_REDONDEO),
            'cuenta_cxc': get_account_id(odoo, ACCOUNT_AMAZON_CXC),
-           'cuentas': None, 'usuario_portal': None, 'cuenta_nacionales': None}
+           'cuentas': None, 'usuario_portal': None, 'cuenta_nacionales': None,
+           'memo': campo_memo(odoo)}
     log.info(f"Ajuste de hasta ${TOLERANCIA_REDONDEO:.2f} por factura contra la cuenta "
              f"{ACCOUNT_REDONDEO}.")
     if COBRO_HIBRIDO:
@@ -1015,6 +1050,73 @@ def preparar_contexto(odoo):
     return ctx
 
 
+def asentar_promos_repartidas(odoo, db_conn, journal_id, ctx, stats):
+    """AUTOPROMO de las ordenes que Amazon libero en varios settlements.
+
+    clasificar_excedente() no la asienta al cobrar: con un solo settlement no
+    se sabe si el excedente es toda la promocion. Con TODOS los cobros de la
+    orden ya registrados si se sabe: liberado total - pagado por el cliente
+    tiene que ser la suma de los excedentes. Entonces cada cobro asienta el
+    suyo, con la misma ref y fecha que habria tenido. Sin esto la NC de esas
+    ordenes no salia nunca (702-8150856-4145016; correo de Jero, 24-dic)."""
+    cursor = db_conn.cursor(dictionary=True)
+    cursor.execute(f"""
+        SELECT p.id, p.mkp_order_id, p.payment_id, p.amount, p.date_released, p.status,
+               p.error_log, b.odoo_so_name,
+               JSON_UNQUOTE(JSON_EXTRACT(b.raw_json, '$.amazon.order_total_cliente')) AS cliente
+        FROM {TBL_PAYMENTS} p
+        JOIN {TBL_BILLING} b ON b.marketplace = p.marketplace AND b.mkp_order_id = p.mkp_order_id
+        WHERE p.marketplace = %s AND p.mkp_order_id IN (
+            SELECT mkp_order_id FROM (
+                SELECT DISTINCT mkp_order_id FROM {TBL_PAYMENTS}
+                WHERE marketplace = %s AND status = 'ODOO_PAID'
+                  AND error_log LIKE '%EXCEDENTE_SIN_CLASIFICAR%') x)
+    """, (MARKETPLACE, MARKETPLACE))
+    ordenes = {}
+    for r in cursor.fetchall():
+        r['settlement_id'] = parse_settlement_id(r['payment_id'])
+        nota = re.search(r'sin_aplicar ([\d.]+)', r['error_log'] or '')
+        r['excedente'] = float(nota.group(1)) if nota else 0.0
+        ordenes.setdefault(r['mkp_order_id'], []).append(r)
+    cursor.close()
+
+    for order_id, cobros in ordenes.items():
+        con_exc = [c for c in cobros if c['excedente'] > TOLERANCIA_REDONDEO]
+        if (not con_exc or cobros[0]['cliente'] in (None, 'null')
+                or any(c['status'] not in ('ODOO_PAID', 'ALREADY_PAID') for c in cobros)):
+            continue
+        ya = sum(float(x) for c in cobros for x in re.findall(
+            r'EXCEDENTE_PROMO_ASENTADO .*?promo ([\d.]+) asiento', c['error_log'] or ''))
+        promo = round(sum(a_float(c['amount']) for c in cobros) - a_float(cobros[0]['cliente']) - ya, 2)
+        exceso = round(sum(c['excedente'] for c in con_exc), 2)
+        if promo <= 0.005 or round(abs(promo - exceso), 2) > TOLERANCIA_REDONDEO:
+            continue
+        if not settlements_de_la_orden(db_conn, order_id) <= {str(c['settlement_id']) for c in cobros}:
+            continue
+        so_name = cobros[0]['odoo_so_name']
+        facturas = buscar_factura(odoo, so_name)
+        if not facturas or sum(a_float(f['amount_residual']) for f in facturas) > TOLERANCE:
+            continue
+        for c in con_exc:
+            try:
+                asiento = registrar_promo(odoo, journal_id, ctx['cuentas'], c, c['excedente'],
+                                          so_name, facturas)
+            except Exception as e:
+                log.error(f"{so_name}: no se asento la promocion de {c['payment_id']}: {e}")
+                break
+            nota = c['error_log']
+            aplicado = re.search(r'aplicado ([\d.]+)', nota).group(1)
+            resto = [n for n in nota.split(' | ')
+                     if not n.startswith(('EXCEDENTE_NO_APLICADO', 'EXCEDENTE_SIN_CLASIFICAR'))]
+            update_payment(db_conn, c['id'], 'ODOO_PAID', error_log=' | '.join(
+                [f"EXCEDENTE_PROMO_ASENTADO liberado {a_float(c['amount']):.2f} aplicado {aplicado} "
+                 f"promo {c['excedente']:.2f} asiento {asiento['name']}"] + resto))
+            log.info(f"{so_name}: promocion de orden repartida {c['excedente']:,.2f} -> "
+                     f"{asiento['name']}")
+            stats['promos'].append(f"{c['settlement_id']} | {order_id} | {so_name} | "
+                                   f"{c['excedente']:,.2f} | {asiento['name']}")
+
+
 def contar_pendientes(db_conn):
     cursor = db_conn.cursor()
     cursor.execute(f"SELECT COUNT(*) FROM {TBL_PAYMENTS} "
@@ -1023,6 +1125,32 @@ def contar_pendientes(db_conn):
     n = cursor.fetchone()[0]
     cursor.close()
     return n
+
+
+def cerrar_cobro_existente(odoo, db_conn, record, pagos, importe, stats):
+    """El cobro ya esta en Odoo: se cierra la fila sin crear otro pago, con las
+    mismas notas que habria dejado (ver NOTAS EN LA TABLA)."""
+    aplicado = round(sum(a_float(p['amount']) for p in pagos), 2)
+    resto = round(importe - aplicado, 2)
+    nombres = ', '.join(str(p['name']) for p in pagos)
+    notas = []
+    if resto > TOLERANCIA_REDONDEO:
+        ref = f"{PROMO_PREFIX}{record['settlement_id']}:{record['mkp_order_id']}"
+        promo = odoo.execute_kw('account.move', 'search_read',
+                                [[('ref', '=', ref), ('state', '=', 'posted')]],
+                                {'fields': ['name'], 'limit': 1})
+        if promo:
+            notas.append(f"EXCEDENTE_PROMO_ASENTADO liberado {importe:.2f} aplicado "
+                         f"{aplicado:.2f} promo {resto:.2f} asiento {promo[0]['name']}")
+        else:
+            notas += [f"EXCEDENTE_NO_APLICADO liberado {importe:.2f} aplicado "
+                      f"{aplicado:.2f} sin_aplicar {resto:.2f}",
+                      'EXCEDENTE_SIN_CLASIFICAR cobro recuperado de Odoo']
+    notas.append(f"PAGO_YA_EN_ODOO {nombres}: no se aplica de nuevo")
+    update_payment(db_conn, record['id'], 'ODOO_PAID', error_log=' | '.join(notas))
+    stats['ya_en_odoo'].append(f"{record['odoo_so_name']} / {record['settlement_id']}: {nombres}")
+    log.warning(f"{record['odoo_so_name']}: el cobro del settlement {record['settlement_id']} "
+                f"ya esta en Odoo ({nombres}, {aplicado:,.2f}). No se aplica de nuevo.")
 
 
 def procesar(odoo, db_conn, journal_id, record, stats, ctx):
@@ -1047,8 +1175,9 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     # Jero, 3-nov: PAMZ/2026/00710). Se espera como NO_INVOICE (se reintenta).
     # PENDING_B2B_LINK igual: la B2B aun no tiene su factura, y la que hubiera
     # en Odoo no es la del CFDI de Amazon.
+    # B2B_NOMINATIVA_UNICA: a la orden le falta publicar uno de sus CFDI.
     if record.get('billing_status') in ('B2B_FACTURADA_PG', 'PENDING_B2B_LINK',
-                                        'B2B_SIN_CFDI'):
+                                        'B2B_SIN_CFDI', 'B2B_NOMINATIVA_UNICA'):
         update_payment(db_conn, record['id'], 'NO_INVOICE',
                        error_log=(f'{so_name}: {record["billing_status"]}. Se aplica '
                                   f'cuando se vincule el CFDI de Amazon (antes, '
@@ -1087,7 +1216,16 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     # ('desglose_b2b'). Ese es el unico caso en que se permite repartir el
     # cobro; se distingue leyendo la tabla de facturacion, no adivinando.
     # =========================================================================
-    desglose = esperadas_por_desglose(record)
+    dirigido = COBROS_DIRIGIDOS.get(record['payment_id'])
+    if dirigido:
+        nombres = ', '.join(i['name'] for i in facturas)
+        facturas = [f for f in facturas if f['name'] == dirigido]
+        if not facturas:
+            update_payment(db_conn, record['id'], 'ERROR',
+                           error_log=f'El cobro va a {dirigido} y la SO tiene: {nombres}')
+            stats['multi_factura'].append(so_name)
+            return
+    desglose = [] if dirigido else esperadas_por_desglose(record)
     reparto_legitimo = len(desglose) > 1
 
     # La factura aparte de envio (AUTOINV:<SO>:ENVIO, de 01) complementa a la
@@ -1112,6 +1250,45 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     # --- BLINDAJE 4: saldo real al momento de cobrar ---
     abiertas = [i for i in facturas if a_float(i.get('amount_residual')) > TOLERANCE]
     saldo_total = sum(a_float(i.get('amount_residual')) for i in abiertas)
+
+    # --- BLINDAJE 5: el pago de este cobro puede existir ya ---
+    # Se pregunta por todos y no solo por los ERROR: una fila que quedo en
+    # PROCESSING y se regreso a PENDING a mano tiene el mismo riesgo.
+    # FAIL-CLOSED: si la busqueda falla, no se aplica nada.
+    try:
+        previos = pagos_vivos_del_cobro(odoo, journal_id, ctx['memo'],
+                                        settlement_id, order_id)
+    except Exception as e:
+        log.error(f"{so_name}: no se pudo revisar si el cobro ya existe; no se aplica: {e}")
+        update_payment(db_conn, record['id'], 'ERROR',
+                       error_log=f'No se pudo buscar el pago en Odoo, no se aplica: {e}')
+        return
+    if previos:
+        # El pago existe pero no esta conciliado con ninguna factura de la SO, y
+        # esta debe: ni se aplica otro ni se da por cobrada.
+        ids = {f['id'] for f in facturas}
+        sueltos = [p for p in previos if not ids & set(p.get('reconciled_invoice_ids') or [])]
+        if sueltos and saldo_total > TOLERANCE:
+            nombres = ', '.join(str(p['name']) for p in sueltos)
+            log.error(f"{so_name}: el pago {nombres} de este cobro existe y no esta conciliado "
+                      f"con la factura, que debe {saldo_total:,.2f}. No se aplica otro.")
+            update_payment(db_conn, record['id'], 'ERROR',
+                           error_log=(f"PAGO_SIN_CONCILIAR {nombres}: existe en Odoo y no esta "
+                                      f"conciliado con {', '.join(f['name'] for f in facturas)} "
+                                      f"(saldo {saldo_total:.2f}). Conciliarlo o cancelarlo; "
+                                      f"no se aplica otro pago."))
+            stats['pago_suelto'].append(f"{so_name} / {settlement_id}: {nombres}")
+            return
+        ya_aplicado = round(sum(a_float(p['amount']) for p in previos), 2)
+        if saldo_total <= TOLERANCE or ya_aplicado >= importe - TOLERANCIA_REDONDEO:
+            cerrar_cobro_existente(odoo, db_conn, record, previos, importe, stats)
+            return
+        # Orden con varias facturas que se corto a la mitad: lo que ya se pago
+        # no se repite, solo se aplica lo que falta.
+        importe = round(importe - ya_aplicado, 2)
+        log.warning(f"{so_name}: {ya_aplicado:,.2f} de este cobro ya estan en Odoo "
+                    f"({', '.join(str(p['name']) for p in previos)}). Se aplica el resto, "
+                    f"{importe:,.2f}.")
 
     if saldo_total <= TOLERANCE:
         nombres = ', '.join(i['name'] for i in facturas)
@@ -1187,7 +1364,9 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     promo = 0.0
     asiento_promo = None
     if bruto > tol and PROMO_MODO != 'off':
-        clasif = clasificar_excedente(db_conn, record, facturas, bruto, tol)
+        clasif = ({'clase': 'PROMO_AMAZON', 'promo': bruto,
+                   'motivo': 'cobro asignado por Finanzas a ' + dirigido} if dirigido
+                  else clasificar_excedente(db_conn, record, facturas, bruto, tol))
         if clasif['clase'] == 'PROMO_AMAZON' and PROMO_MODO == 'asentar':
             try:
                 asiento_promo = registrar_promo(odoo, journal_id,
@@ -1303,13 +1482,15 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
     # estas notas: no cambiar el formato sin ajustar resumir_cobros() alla.
     # =========================================================================
     notas = []
+    # Lo aplicado en la corrida que se corto tambien es de este cobro.
+    ya = ya_aplicado if previos else 0.0
     if asiento_promo:
-        notas.append(f"EXCEDENTE_PROMO_ASENTADO liberado {importe:.2f} "
-                     f"aplicado {aplicado_total:.2f} promo {promo:.2f} "
+        notas.append(f"EXCEDENTE_PROMO_ASENTADO liberado {importe + ya:.2f} "
+                     f"aplicado {aplicado_total + ya:.2f} promo {promo:.2f} "
                      f"asiento {asiento_promo['name']}")
     elif excedente:
-        notas.append(f"EXCEDENTE_NO_APLICADO liberado {importe:.2f} "
-                     f"aplicado {aplicado_total:.2f} "
+        notas.append(f"EXCEDENTE_NO_APLICADO liberado {importe + ya:.2f} "
+                     f"aplicado {aplicado_total + ya:.2f} "
                      f"sin_aplicar {excedente:.2f}")
         if clasif and clasif['clase'] == 'PROMO_AMAZON':
             notas.append(f"PROMO_AMAZON_DETECTADA {clasif['promo']:.2f} "
@@ -1323,6 +1504,9 @@ def procesar(odoo, db_conn, journal_id, record, stats, ctx):
             f"{inv['name']} {monto:.2f}" for inv, monto, _ in aplicadas))
     if nota_reparto:
         notas.append(nota_reparto)
+    if previos:
+        notas.append(f"PAGO_YA_EN_ODOO {', '.join(str(p['name']) for p in previos)} "
+                     f"{ya:.2f}: solo se aplico el resto")
     update_payment(db_conn, record['id'], 'ODOO_PAID',
                    error_log=(' | '.join(notas) or None))
 
@@ -1390,7 +1574,8 @@ def run():
              'inciertos': [], 'ajustados': [], 'parciales': [],
              'por_settlement': {}, 'sin_envio': [],
              'promos': [], 'redondeos': [],
-             'cxc_incorrecta': [], 'espera_b2b': [],
+             'cxc_incorrecta': [], 'espera_b2b': [], 'ya_en_odoo': [],
+             'pago_suelto': [],
              'reaplicados': reaplicados}
 
     for record in records:
@@ -1401,6 +1586,12 @@ def run():
         except Exception as e:
             log.error(f"{record['mkp_order_id']}: error no controlado: {e}")
             update_payment(db_conn, record['id'], 'ERROR', error_log=str(e))
+
+    if PROMO_MODO == 'asentar':
+        try:
+            asentar_promos_repartidas(odoo, db_conn, journal_id, ctx, stats)
+        except Exception as e:
+            log.error(f"Promociones de ordenes repartidas: {e}")
 
     # Con BATCH_LIMIT una corrida puede no terminar la cola. En el lote del
     # 18-sep eso dejo cobros en PENDING sin ningun aviso y parecio un fallo
@@ -1423,6 +1614,10 @@ def reportar(stats):
     log.info(f"  Sin factura publicada   : {len(stats['sin_factura'])}")
     log.info(f"  Con multiples facturas  : {len(stats['multi_factura'])}")
     log.info(f"  Cobros inciertos        : {len(stats['inciertos'])}")
+    log.info(f"  Pago sin conciliar       : {len(stats['pago_suelto'])}")
+    log.info(f"  Ya estaban en Odoo (memo): {len(stats['ya_en_odoo'])}")
+    for y in stats['ya_en_odoo'][:20]:
+        log.info(f"    {y}")
     log.info(f"  Excedentes no aplicados : {len(stats['ajustados'])}")
     log.info(f"  Promociones asentadas   : {len(stats['promos'])}")
     log.info(f"  Ajustes de centavo      : {len(stats['redondeos'])}")
@@ -1491,8 +1686,14 @@ def reportar(stats):
         notify_slack(
             f":rotating_light: *{len(stats['inciertos'])} cobro(s) de Amazon "
             f"INCIERTOS* (`{KESTRA_EXECUTION_ID}`).\nNo se reintentaron para "
-            f"no duplicar el pago. Verificar en Odoo si el pago existe antes "
-            f"de reprocesar.\n{', '.join(stats['inciertos'][:15])}")
+            f"no duplicar el pago. La siguiente corrida busca el pago en Odoo por "
+            f"su memo: si existe cierra el cobro y si no, lo aplica.\n{', '.join(stats['inciertos'][:15])}")
+
+    if stats['pago_suelto']:
+        notify_slack(
+            f":warning: *{len(stats['pago_suelto'])} cobro(s) de Amazon con el pago en Odoo "
+            f"SIN CONCILIAR* con su factura (`{KESTRA_EXECUTION_ID}`). Conciliarlo o "
+            f"cancelarlo; el flujo no aplica otro.\n" + '\n'.join(stats['pago_suelto'][:15]))
 
     if stats['cxc_incorrecta']:
         log.info('')

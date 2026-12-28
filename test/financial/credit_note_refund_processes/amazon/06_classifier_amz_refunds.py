@@ -14,6 +14,7 @@ ENTRADA
   somos_reyes.odoo_new_sale_order_live     SO de la orden (Odoo 15 y 18)
   odoo18.live_psql_sale_order / _stock_picking(_type)   salidas y retornos
   finance.mkp_billing_*                    estado de facturacion de la orden
+  finance.mkp_payments_*                   cobros de la orden y su AUTOPROMO
   somos_reyes.amz_b2b_invoices             CFDI de Amazon Business (I y E)
   somos_reyes.amz_financial_transactions_master + amz_transaction_items
                                            importe de la pieza vendida
@@ -35,7 +36,8 @@ SALIDA (por fila)
                     EN_ESPERA_MOTIVO: contracargo, reclamo A-to-Z o
                     DisbursementOnlyRefund, hasta confirmar el motivo.
                     PROMO_AMAZON_EN_ESPERA: la orden tiene promocion pagada
-                    por Amazon; la NC espera al registro de cobros.
+                    por Amazon y 03 aun no registra su AUTOPROMO (ver
+                    PROMOCION DE AMAZON).
                     FACTURA_NO_ES_DE_AMAZON: orden Business cuya factura en
                     Odoo es la nuestra a publico general (ver CANAL).
   MANUAL_REVIEW     no se emite sola. Para reintentar: regresarla a DETECTED.
@@ -54,6 +56,22 @@ REGLAS A/B/C  (flujo de devoluciones v4 de Finanzas, borrador del 11-nov-2026)
   FBA si registra salida en Odoo (FBA/OUT) pero no el retorno:
   has_physical_return queda en 0 (Finanzas revisa como se registran).
 
+PROMOCION DE AMAZON  (correos de Jero, 26-oct, 13-nov y 24-dic-2026)
+  Amazon reembolsa el precio de lista, incluida la promocion que habia pagado;
+  la factura va por lo que pago el cliente. El reembolso se parte en la
+  proporcion de la venta: la NC lleva la parte del cliente y la parte de Amazon
+  revierte el AUTOPROMO (403.01.002 + 208.01.001), que registra 08. Solo si 03
+  ya asento el AUTOPROMO y los cobros cuadran (liberado = cliente + promocion).
+  Si el reembolso es justo lo que pago el cliente, Amazon no recupero su
+  promocion: la NC es por todo y no se revierte el AUTOPROMO.
+
+FACTURA FUERA DE LA TABLA  (correo de Jero, 24-dic-2026)
+  Sin factura nuestra en la tabla de facturacion (refactura del portal o
+  factura anterior al flujo) la fila pasa a 07, que busca la factura de la SO
+  en Odoo: con factura emite la NC, sin factura la regresa a NO_INVOICE y si
+  Finanzas ya emitio la NC la cierra en NC_FINANZAS. Business y SO de Odoo 15
+  se quedan en NO_INVOICE.
+
 CANAL
   B2B solo si la venta esta en ODOO_B2B_LINKED (la factura de Odoo es el CFDI
   de Amazon): la NC replica el egreso de Amazon, cruzado por orden y total
@@ -66,6 +84,7 @@ CANAL
 """
 
 import os
+import re
 import sys
 import json
 import logging
@@ -84,7 +103,7 @@ for _p in (_dir, os.path.normpath(os.path.join(_dir, '..', '..', 'billing_proces
         break
 
 from _amz_common import (
-    ENTORNO, TBL_BILLING, MARKETPLACE,
+    ENTORNO, TBL_BILLING, TBL_PAYMENTS, MARKETPLACE,
     banner, notify_slack, get_db_connection, a_float,
 )
 
@@ -98,6 +117,11 @@ TBL_BILLING_NC = os.getenv('AMZ_REFUNDS_TBL_BILLING', TBL_BILLING).strip()
 if TBL_BILLING_NC not in ('finance.mkp_billing_staging', 'finance.mkp_billing_prod'):
     raise Exception(f"AMZ_REFUNDS_TBL_BILLING invalida: '{TBL_BILLING_NC}'")
 
+# Cobros registrados por 03 (misma variable que 08).
+TBL_PAYMENTS_NC = os.getenv('AMZ_REFUNDS_TBL_PAYMENTS', TBL_PAYMENTS).strip()
+if TBL_PAYMENTS_NC not in ('finance.mkp_payments_staging', 'finance.mkp_payments_prod'):
+    raise Exception(f"AMZ_REFUNDS_TBL_PAYMENTS invalida: '{TBL_PAYMENTS_NC}'")
+
 DRY_RUN = os.getenv('AMZ_REFUNDS_DRY_RUN', 'false').lower().strip() in ('1', 'true', 'si')
 
 REEVALUABLES = ('DETECTED', 'NO_INVOICE', 'NO_SO', 'WAITING_B2B_CFDI', 'ON_HOLD')
@@ -108,6 +132,10 @@ TIPOS_RETENIDOS = [t.strip() for t in os.getenv(
     'AMZ_NC_TIPOS_RETENIDOS',
     'ChargebackRefund,GuaranteeClaimRefund,DisbursementOnlyRefund').split(',') if t.strip()]
 FACTURADAS = ('ODOO_INVOICED', 'ODOO_B2B_LINKED', 'ALREADY_ODOO_INVOICED')
+
+# Lo que 03 deja en error_log al asentar la promocion: '... promo 86.16 asiento ...'
+PROMO_ASENTADA = re.compile(r'EXCEDENTE_PROMO_ASENTADO .*?promo ([\d.]+) asiento')
+TOLERANCIA_PROMO = 1.00
 
 # Unidades enteras con 1 % de tolerancia (Playbook de Ingresos 5.3).
 TOLERANCIA_PIEZA = 0.01
@@ -159,6 +187,22 @@ def cargar_contexto(db_conn, refunds):
                JSON_EXTRACT(raw_json, '$.amazon.order_total_cliente') AS total_cliente
         FROM {TBL_BILLING_NC}
         WHERE marketplace = '{MARKETPLACE}' AND mkp_order_id IN ({{marcas}})""", ordenes)}
+
+    # Cobros de la orden: lo liberado y la promocion que 03 asento (AUTOPROMO).
+    cobros = {}
+    for p in leer_en_lotes(db_conn, f"""
+            SELECT mkp_order_id, amount, error_log FROM {TBL_PAYMENTS_NC}
+            WHERE marketplace = '{MARKETPLACE}' AND status IN ('ODOO_PAID', 'ALREADY_PAID')
+              AND mkp_order_id IN ({{marcas}})""", ordenes):
+        acc = cobros.setdefault(p['mkp_order_id'], {'liberado': 0.0, 'promo': 0.0})
+        acc['liberado'] += a_float(p['amount'])
+        asentada = PROMO_ASENTADA.search(p['error_log'] or '')
+        acc['promo'] += float(asentada.group(1)) if asentada else 0.0
+
+    # Business sin fila en facturacion: su factura es la de Amazon, no se busca.
+    business = {o['AmazonOrderId'] for o in leer_en_lotes(db_conn, """
+        SELECT DISTINCT AmazonOrderId FROM somos_reyes.amazon_orders
+        WHERE IsBusinessOrder = 1 AND AmazonOrderId IN ({marcas})""", ordenes)}
 
     candidatas = {}
     for s in leer_en_lotes(db_conn, """
@@ -229,7 +273,7 @@ def cargar_contexto(db_conn, refunds):
         WHERE marketplace = '{MARKETPLACE}' AND ml_transaction_type <> 'DisbursementOnlyRefund'
           AND ml_claim_id IN ({{marcas}}) GROUP BY ml_claim_id""", piezas)}
 
-    return {'billing': billing, 'so': so, 'movimientos': movimientos, 'cfdis': cfdis,
+    return {'billing': billing, 'cobros': cobros, 'business': business, 'so': so, 'movimientos': movimientos, 'cfdis': cfdis,
             'egresos_usados': egresos_usados, 'venta_pieza': venta_pieza, 'devuelto': devuelto}
 
 
@@ -237,13 +281,37 @@ def cargar_contexto(db_conn, refunds):
 # CLASIFICACION
 # =============================================================================
 
+def numero(valor):
+    """JSON_EXTRACT de un null de JSON llega como el texto 'null'."""
+    return None if valor in (None, 'null') else a_float(valor)
+
+
+def promo_de_la_orden(orden, b, ctx):
+    """(hay_promo, cobros, motivo). hay_promo: Amazon liquido mas de lo que
+    pago el cliente (criterio de 01) o 03 asento el AUTOPROMO. motivo: por que
+    todavia no se puede partir el reembolso; None si ya se puede."""
+    cliente = numero(b['total_cliente'])
+    transacciones = numero(b['total_transacciones'])
+    cobro = ctx['cobros'].get(orden) or {'liberado': 0.0, 'promo': 0.0}
+    promo = (transacciones - cliente) if None not in (cliente, transacciones) else 0.0
+    if promo <= 0.01 and cobro['promo'] <= 0.01:
+        return False, cobro, None
+    if cobro['promo'] <= 0.01:
+        return True, cobro, (f"promocion de Amazon por {promo:,.2f} en la orden; la NC espera "
+                             f"a que 03 registre su AUTOPROMO")
+    if cliente is not None and abs(cobro['liberado'] - cobro['promo'] - cliente) > TOLERANCIA_PROMO:
+        return True, cobro, (f"los cobros registrados ({cobro['liberado']:,.2f}) no son lo que pago "
+                             f"el cliente ({cliente:,.2f}) mas el AUTOPROMO ({cobro['promo']:,.2f})")
+    return True, cobro, None
+
+
 def clasificar(r, ctx):
     """Devuelve la clasificacion de una devolucion. No escribe."""
     orden, total = r['mkp_order_id'], a_float(r['refund_amount'])
     c = {'status': 'CLASSIFIED', 'tipo': None, 'alcance': None, 'salida': None,
          'retorno': None, 'motivo': '', 'venta_pieza': None, 'so': None,
          'canal': 'B2C', 'egreso': None, 'uuid_factura': None, 'billing': None,
-         'solo_envio': False}
+         'solo_envio': False, 'promo': None}
 
     def salir(status, motivo):
         c['status'], c['motivo'] = status, (c['motivo'] + ' | ' + motivo).strip(' |')
@@ -258,6 +326,12 @@ def clasificar(r, ctx):
     if r['producto'] is None:
         return salir('DETECTED', 'sin desglose producto/envio: falta releerla con 04')
     producto, envio = a_float(r['producto']), a_float(r['envio'])
+    b = ctx['billing'].get(orden)
+    hay_promo, cobro, falta_promo = promo_de_la_orden(orden, b, ctx) if b else (False, None, None)
+    # Reembolso de justo lo que pago el cliente: unidades completas, aunque sea
+    # menos que el precio de lista (702-3891478-8453851, 702-9232033-2024228).
+    solo_cliente = bool(hay_promo and numero(b['total_cliente'])
+                        and abs(total - numero(b['total_cliente'])) <= 0.02)
 
     so = ctx['so'].get(orden)
     if not so:
@@ -286,6 +360,8 @@ def clasificar(r, ctx):
         unidad = venta / unidades if venta and unidades else venta
         n = round(producto / unidad) if unidad else 0
         completa = n >= 1 and abs(producto - n * unidad) <= n * unidad * TOLERANCIA_PIEZA
+        if solo_cliente:
+            n, completa = unidades or 1, True
         c['alcance'] = 'TOTAL' if completa and n >= (unidades or 1) else 'PARTIAL'
         if not c['salida']:
             c['tipo'] = 'A'
@@ -302,35 +378,47 @@ def clasificar(r, ctx):
                            f"unidades enteras de {unidad:,.2f}")
 
     # --- Factura y canal ------------------------------------------------------
-    b = ctx['billing'].get(orden)
     c['billing'] = b['status'] if b else None
+    docs = ctx['cfdis'].get(orden)
     if not b or b['status'] not in FACTURADAS:
+        es_business = orden in ctx['business'] or bool(b and b['es_business']) or bool(docs and docs['I'])
+        if es_odoo18 and not es_business:
+            c['sin_billing'] = True
+            c['motivo'] += (f" | BUSCAR_FACTURA: {c['billing'] or 'sin fila en facturacion'}; "
+                            f"07 busca la factura de la SO en Odoo")
+            return c
         return salir('NO_INVOICE', f"SIN_FACTURA: venta sin factura nuestra "
                                    f"({c['billing'] or 'sin fila en facturacion'})")
     c['uuid_factura'] = b['cfdi_uuid']
 
     # Orden Business con factura nuestra a publico general: la NC no se emite;
     # se corrige en facturacion (cancelar la nuestra, vincular la de Amazon).
-    docs = ctx['cfdis'].get(orden)
     es_business = bool(b['es_business']) or bool(docs and docs['I'])
     if es_business and b['status'] != 'ODOO_B2B_LINKED':
         return salir('ON_HOLD', 'FACTURA_NO_ES_DE_AMAZON: orden Business con factura nuestra a '
                                 'publico general (facturacion duplicada); se corrige en '
                                 'el flujo de facturacion')
 
-    # Promocion pagada por Amazon: Amazon liquido mas de lo que pago el cliente
-    # (mismo criterio que 01). El reembolso trae esa parte y la factura no.
-    promo = a_float(b['total_transacciones']) - a_float(b['total_cliente'])
-    if b['total_transacciones'] is not None and b['total_cliente'] is not None and promo > 0.01:
-        return salir('ON_HOLD', f"PROMO_AMAZON_EN_ESPERA: promocion de Amazon por {promo:,.2f} "
-                                f"en la orden; la NC espera al registro de cobros")
+    # Promocion pagada por Amazon: el reembolso trae esa parte y la factura no.
+    if hay_promo:
+        if falta_promo:
+            return salir('ON_HOLD', f"PROMO_AMAZON_EN_ESPERA: {falta_promo}")
+        de_amazon = 0.0 if solo_cliente else round(total * cobro['promo'] / cobro['liberado'], 2)
+        c['promo'] = {'cliente': round(total - de_amazon, 2), 'amazon': de_amazon}
 
     if es_business:
         c['canal'] = 'B2B'
+        # El egreso va por la parte del cliente si hubo promocion (NCAB-72:
+        # 2,957.40 de un reembolso de 2,999.00); el importe exacto es el suyo.
+        de_nc = c['promo']['cliente'] if c['promo'] else total
+        margen = TOLERANCIA_PROMO if c['promo'] else 0.01
         for e in (docs or {}).get('E', []):
-            if e['uuid'] not in ctx['egresos_usados'] and abs(a_float(e['total']) - total) <= 0.01:
+            if e['uuid'] not in ctx['egresos_usados'] and abs(a_float(e['total']) - de_nc) <= margen:
                 ctx['egresos_usados'].add(e['uuid'])
                 c['egreso'] = {'uuid': e['uuid'], 'fecha': str(e['date'])[:19]}
+                if c['promo']:
+                    c['promo'] = {'cliente': a_float(e['total']),
+                                  'amazon': round(total - a_float(e['total']), 2)}
                 break
         if not c['egreso']:
             return salir('WAITING_B2B_CFDI', 'ESPERA_NCAB: falta el CFDI de egreso de Amazon')
@@ -340,7 +428,8 @@ def clasificar(r, ctx):
 def guardar(db_conn, r, c):
     """Solo actualiza si la fila sigue en un estado reevaluable: si 07 ya la
     tomo, la clasificacion no se toca."""
-    detalle = {k: c[k] for k in ('canal', 'billing', 'venta_pieza', 'egreso', 'solo_envio')}
+    detalle = {k: c[k] for k in ('canal', 'billing', 'venta_pieza', 'egreso', 'solo_envio', 'promo')}
+    detalle['sin_billing'] = bool(c.get('sin_billing'))
     detalle.update({'reglas': 'flujo de devoluciones v4 (borrador 11-nov-2026)',
                     'clasificado_en': datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
     egreso = c['egreso'] or {}

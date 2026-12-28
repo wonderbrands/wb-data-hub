@@ -32,11 +32,26 @@ reporte de antiguedad) mientras:
                          en Amazon
   ESPERA_SETTLEMENT      el reverso necesita el settlement del reembolso y
                          Amazon aun lo retiene
+  TIMBRADO_FALLIDO       07 publico la NC pero el PAC no la timbro. Sin UUID no
+                         es una NC ante el SAT: no se concilia. El error de 07
+                         se conserva en error_log hasta que la NC tenga UUID
 
 El reverso se registra con el asistente de pago de Odoo sobre la NC
 (account.payment.register), el mismo mecanismo que 03 usa en las facturas.
 Su referencia es 'AMZ <settlement> / <orden> / REV <NC>', con el settlement
 donde Amazon descuenta el reembolso, para cruzarlo despues con el deposito.
+
+Venta anterior al corte de cobros (correo de Jero, 24-dic-2026): lo depositado
+antes del 8-oct-2026 no tiene cobro uno a uno en Odoo y nunca lo va a tener.
+Si el reembolso se deposito del 8-oct en adelante se registra igual el reverso
+y se concilia con la NC; si tambien es anterior, la NC va contra su factura.
+
+Promocion pagada por Amazon (correos de Jero, 13-nov y 24-dic-2026): Amazon
+descuenta tambien la promocion que habia pagado y la NC solo lleva la parte del
+cliente. Junto con el reverso se registra el inverso del AUTOPROMO de 03,
+  Dr 403.01.002 + Dr 208.01.001 / Cr 102.02.008
+con ref AUTOPROMOREV:<settlement>:<orden>:<reembolso> y la fecha de la NC. Con
+los dos, la 102.02.008 recibe exactamente lo que Amazon descuenta.
 
 Centavos: en el reverso la 102.02.008 lleva lo que Amazon descuenta (el
 reembolso) y la diferencia con la NC (+-0.02) va a la 704.23.001, igual que
@@ -59,7 +74,9 @@ SALIDA
     NC_PAYMENT_REVERSED    hubo reverso contra la 102.02.008
   CSV en esta carpeta: nc_sin_conciliar_<fecha>.csv, el reporte de
   antiguedad (punto 5 de Jero): una linea por NC que sigue abierta, con su
-  motivo.
+  motivo. Con AMZ_NC_CORREO_DIR deja ahi ademas nc_sin_conciliar.csv y
+  email_body_nc.html para el correo a Finanzas (amz_alerta_nc_sin_conciliar_flow
+  lo corre en seco: solo lee).
 
 BLINDAJES
   La revalidacion es el saldo de la NC leido de Odoo justo antes de escribir:
@@ -68,6 +85,7 @@ BLINDAJES
 
 VARIABLES
   AMZ_REFUNDS_DRY_RUN       true = dice que haria; no escribe nada
+  AMZ_NC_CORREO_DIR         carpeta donde dejar los archivos del correo
   AMZ_REFUNDS_TBL_PAYMENTS  tabla de cobros registrados (en pruebas se puede
                             leer finance.mkp_payments_prod)
 """
@@ -75,6 +93,7 @@ VARIABLES
 import os
 import sys
 import csv
+import html
 import json
 import logging
 import xmlrpc.client
@@ -94,22 +113,23 @@ for _p in (_dir, os.path.normpath(os.path.join(_dir, '..', '..', 'billing_proces
 
 from _amz_common import (
     ENTORNO, MARKETPLACE, ACCOUNT_AMAZON_CXC, ACCOUNT_LIBERACIONES, AMZ_JOURNAL_CODE,
-    ACCOUNT_REDONDEO, PAYMENT_METHOD_TRANSFERENCIA, TBL_PAYMENTS, parse_settlement_id,
+    ACCOUNT_REDONDEO, ACCOUNT_CUPONES_AMAZON, ACCOUNT_IVA_TRASLADADO, PAYMENT_METHOD_TRANSFERENCIA, TBL_PAYMENTS, parse_settlement_id,
     validar_entorno, banner, notify_slack, get_db_connection, a_float,
     OdooModelProxy, OdooWriteUncertain, get_account_id, find_journal_by_account,
 )
 
 TBL_REFUNDS = f'finance.mkp_refunds_{ENTORNO}'
 DRY_RUN = os.getenv('AMZ_REFUNDS_DRY_RUN', 'false').lower().strip() in ('1', 'true', 'si')
+CORREO_DIR = os.getenv('AMZ_NC_CORREO_DIR', '').strip()
 CON_NC = ('ODOO_NC_POSTED', 'ODOO_NC_B2B_LINKED')
 TOLERANCIA_CENTAVOS = 0.02
 TOLERANCIA_DIFERENCIA = 1.00
-# Settlements que Finanzas registra y concilia a mano (correo de Jero,
-# 10-dic-2026): la NC se publica abierta y el reverso lo hace Finanzas al
-# registrar el settlement. 27640987311 = deposito del 1-oct, ventas de
-# septiembre con facturas anteriores al flujo.
-SETTLEMENTS_A_MANO = {s.strip() for s in
-                      os.getenv('AMZ_SETTLEMENTS_A_MANO', '27640987311').split(',') if s.strip()}
+# Corte de los cobros uno a uno: el primer deposito que registra 03 es el del
+# 8-oct-2026 (27702107971). Se compara por fecha de deposito, no por numero de
+# settlement: los numeros no son consecutivos en el tiempo (27574293951 es del
+# 3-nov).
+CORTE_COBROS = datetime(2026, 10, 8)
+PROMO_REV_PREFIX = 'AUTOPROMOREV:'
 ACCOUNT_CXC_PORTAL = '105.01.001'
 
 # Cobros registrados por 03. En pruebas el Odoo es copia de produccion: se
@@ -127,7 +147,8 @@ REPORTE = ['nc', 'fecha_nc', 'monto_nc', 'saldo_nc', 'dias_abierta', 'orden', 's
 # Motivo de espera -> categoria del reporte de antiguedad (correo de Jero).
 CATEGORIA = {'VENTA_SIN_LIBERAR': 'venta sin liberar', 'COBRO_SIN_REGISTRAR': 'cobro sin registrar',
              'DIFERENCIA_MAYOR_A_1': 'diferencia mayor a $1',
-             'SETTLEMENT_A_MANO': 'settlement conciliado a mano por Finanzas'}
+             'TIMBRADO_FALLIDO': 'NC sin timbrar',
+             'POR_CONCILIAR': 'se concilia en la siguiente corrida'}
 
 
 # =============================================================================
@@ -160,6 +181,23 @@ def guardar(db_conn, record_id, status=None, error_log=None, cobrada=None, pago_
     """, (status, error_log, cobrada, pago_id, pago_id, record_id))
     db_conn.commit()
     cursor.close()
+
+
+def error_de_timbrado(r):
+    """El 'TIMBRADO_FALLIDO: ...' que dejo 07, o None."""
+    previo = (r.get('error_log') or '').split(' | ERROR en 08')[0]
+    return previo if previo.startswith('TIMBRADO_FALLIDO') else None
+
+
+def depositos_de(db_conn, settlements):
+    """{settlement: fecha de deposito}"""
+    depositos = {}
+    for parte in en_lotes({str(s) for s in settlements if s}):
+        for s in leer(db_conn, f"""
+                SELECT settlement_id, deposit_date FROM somos_reyes.amz_settlement_report
+                WHERE settlement_id IN ({','.join(['%s'] * len(parte))})""", parte):
+            depositos[str(s['settlement_id'])] = s['deposit_date']
+    return depositos
 
 
 def ventas_en_amazon(db_conn, ordenes):
@@ -208,13 +246,7 @@ def ventas_en_amazon(db_conn, ordenes):
     for o, e in estados.items():
         # Retenida: Amazon la publico como DEFERRED y aun no la libera.
         ventas[o]['diferida'] = e == {'DEFERRED'}
-    settlements = {s for v in ventas.values() for s in v['liberados']}
-    depositos = {}
-    for parte in en_lotes(settlements):
-        for s in leer(db_conn, f"""
-                SELECT settlement_id, deposit_date FROM somos_reyes.amz_settlement_report
-                WHERE settlement_id IN ({','.join(['%s'] * len(parte))})""", parte):
-            depositos[str(s['settlement_id'])] = s['deposit_date']
+    depositos = depositos_de(db_conn, {s for v in ventas.values() for s in v['liberados']})
     for v in ventas.values():
         v['liberados'] = {s: depositos.get(s) for s in v['liberados']}
     return ventas
@@ -266,7 +298,7 @@ def conciliar_sin_cbmx(odoo, ids):
 # UNA NC
 # =============================================================================
 
-def decidir(r, venta, debe):
+def decidir(venta, debe, deposito_reembolso=None):
     """Que hacer con una NC abierta: ('APLICAR', motivo) concilia con la factura
     lo que esta deba y el resto va al reverso; ('REVERSAR', motivo) todo al
     reverso; ('ESPERAR', motivo, detalle)."""
@@ -275,10 +307,11 @@ def decidir(r, venta, debe):
     pendientes = sorted(depositados - venta['registrados'])
     if debe <= 0.005:
         return ('REVERSAR', 'la factura ya esta cobrada')
-    if pendientes and set(pendientes) <= SETTLEMENTS_A_MANO:
-        return ('ESPERAR', 'SETTLEMENT_A_MANO',
-                f"settlement conciliado a mano por Finanzas ({', '.join(pendientes)}): "
-                f"el reverso lo hace Finanzas al registrarlo")
+    if pendientes and deposito_reembolso and all(liberados[s] < CORTE_COBROS for s in pendientes):
+        antes = f"venta depositada antes del corte del 8-oct ({', '.join(pendientes)}), sin cobro uno a uno"
+        if deposito_reembolso >= CORTE_COBROS:
+            return ('REVERSAR', antes)
+        return ('APLICAR', f"{antes}; el reembolso tambien es anterior")
     if pendientes:
         return ('ESPERAR', 'COBRO_SIN_REGISTRAR',
                 f"la venta se deposito en el settlement {', '.join(pendientes)} y el cobro "
@@ -299,7 +332,44 @@ def decidir(r, venta, debe):
             f"con los cobros registrados la factura aun debe {debe:,.2f}")
 
 
-def procesar(odoo, db_conn, r, venta, cuentas_cxc, journal_id, cuenta_redondeo):
+def revertir_promo(odoo, r, nc, settlement, importe, ctx):
+    """Inverso del AUTOPROMO de 03 por la parte del reembolso que era promocion
+    de Amazon. Idempotente por ref, como registrar_promo() de 03: si el reverso
+    del cobro falla despues, el reintento reconoce el asiento. Devuelve su
+    nombre; si Odoo no lo confirma, lanza y la NC se queda como estaba."""
+    ref = f"{PROMO_REV_PREFIX}{settlement}:{r['mkp_order_id']}:{r['mp_refund_id']}"
+
+    def buscar():
+        return odoo.execute_kw('account.move', 'search_read',
+                               [[('ref', '=', ref), ('state', '!=', 'cancel')]],
+                               {'fields': ['id', 'name', 'state'], 'limit': 1})
+    asiento = buscar()
+    if not asiento:
+        base = round(importe / 1.16, 2)
+        etiqueta = (f"Reverso de promocion pagada por Amazon {r['mkp_order_id']} | "
+                    f"settlement {settlement} | {r['odoo_so_name']} | {nc['name']}")
+        lineas = [(ctx['cupones'], base, 0.0), (ctx['iva'], round(importe - base, 2), 0.0),
+                  (ctx['liberaciones'], 0.0, importe)]
+        try:
+            odoo.execute_kw('account.move', 'create', [{
+                'move_type': 'entry', 'journal_id': ctx['journal_id'], 'date': nc['date'], 'ref': ref,
+                'line_ids': [(0, 0, {'account_id': cuenta, 'name': etiqueta, 'debit': debe,
+                                     'credit': haber}) for cuenta, debe, haber in lineas]}])
+        except OdooWriteUncertain as e:
+            log.warning(f"{r['mkp_order_id']}: asiento de promocion incierto, se busca por ref: {e}")
+        asiento = buscar()
+    if asiento and asiento[0]['state'] == 'draft':
+        try:
+            odoo.execute_kw('account.move', 'action_post', [[asiento[0]['id']]])
+        except OdooWriteUncertain as e:
+            log.warning(f"{r['mkp_order_id']}: post incierto del asiento de promocion: {e}")
+        asiento = buscar()
+    if not asiento or asiento[0]['state'] != 'posted':
+        raise Exception(f"el asiento {ref} no quedo publicado; no se registra el reverso")
+    return asiento[0]['name']
+
+
+def procesar(odoo, db_conn, r, venta, cuentas_cxc, ctx, deposito_reembolso):
     """Concilia una NC o dice por que espera. Devuelve una fila del reporte."""
     etiqueta = f"{r['mkp_order_id']} {r['odoo_refund_name']}"
     fila = {'nc': r['odoo_refund_name'], 'fecha_nc': '', 'monto_nc': '', 'saldo_nc': '',
@@ -325,7 +395,8 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, journal_id, cuenta_redondeo):
         return fila
 
     nc = odoo.execute_kw('account.move', 'read', [[r['odoo_refund_id']]],
-                         {'fields': ['name', 'state', 'date', 'amount_total']})
+                         {'fields': ['name', 'state', 'date', 'amount_total',
+                                     'l10n_mx_edi_cfdi_uuid']})
     if not nc or nc[0]['state'] != 'posted':
         return cerrar('ERROR', motivo='NC_NO_PUBLICADA',
                       detalle=f"la NC {r['odoo_refund_id']} no esta publicada en Odoo")
@@ -350,12 +421,18 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, journal_id, cuenta_redondeo):
     fila.update({'saldo_nc': saldo, 'factura_debe': debe,
                  'factura_cobrada': 'no' if debe >= a_float(factura['amount_total']) - 0.01
                  else ('si' if debe <= 0.005 else 'parcial')})
+    # Sin UUID la NC no existe ante el SAT: no se concilia (en pruebas el
+    # timbrado esta apagado). Va antes de cualquier cierre para que no se
+    # pierda el error que dejo 07.
+    if ENTORNO == 'prod' and not nc['l10n_mx_edi_cfdi_uuid']:
+        previo = (error_de_timbrado(r) or 'TIMBRADO_FALLIDO: la NC no tiene UUID').split(': ', 1)
+        return cerrar('ERROR', motivo='TIMBRADO_FALLIDO', detalle=previo[-1])
     if saldo <= 0.005:
         pago = pago_de_reverso(odoo, r['odoo_refund_id'])
         return cerrar('YA_CONCILIADA', status='NC_PAYMENT_REVERSED' if pago else 'NC_APPLIED_INVOICE',
                       pago_id=pago)
 
-    accion = decidir(r, venta, debe)
+    accion = decidir(venta, debe, deposito_reembolso)
     if accion[0] == 'ESPERAR':
         return cerrar('ESPERA', motivo=accion[1], detalle=accion[2])
 
@@ -373,24 +450,35 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, journal_id, cuenta_redondeo):
     # 2. El resto: la venta se cobro. Reverso contra la 102.02.008.
     raw = json.loads(r['raw_json']) if r['raw_json'] else {}
     settlement = (raw.get('liberacion') or {}).get('settlement_id')
+    # Lo que Amazon descuenta y, si hubo promocion suya, la parte del cliente
+    # (la de la NC). El resto revierte el AUTOPROMO.
+    descontado = a_float(r['refund_amount'])
+    promo = (raw.get('clasificacion') or {}).get('promo') or {}
+    del_cliente = a_float(promo['cliente']) if promo else descontado
     if not settlement:
         return cerrar('ESPERA', motivo='ESPERA_SETTLEMENT',
                       detalle='Amazon aun retiene el reembolso; el reverso espera su settlement')
     # Centavos: la 102.02.008 lleva lo que Amazon descuenta; la diferencia con
     # el saldo de la NC (+-0.02 a lo mas) va a la 704.23.001.
-    centavos = round(saldo - a_float(r['refund_amount']), 2)
+    centavos = round(saldo - del_cliente, 2)
     if not (0.005 < abs(centavos) <= TOLERANCIA_CENTAVOS):
         centavos = 0.0
     importe = round(saldo - centavos, 2)
     texto = (f"{importe:,.2f}" + (f" + centavos {centavos:+.2f} a {ACCOUNT_REDONDEO}" if centavos else ''))
+    de_promo = round(descontado - importe, 2) if a_float(promo.get('amazon')) > 0 else 0.0
+    if de_promo > 0.005:
+        texto += f" + AUTOPROMO en reversa {de_promo:,.2f}"
     if DRY_RUN:
         return cerrar(f"REVERSARIA {texto} con fecha {nc['date']} (settlement {settlement})",
                       status='NC_PAYMENT_REVERSED')
 
-    ctx = {'active_model': 'account.move', 'active_ids': [r['odoo_refund_id']]}
+    if de_promo > 0.005:
+        texto += f" ({revertir_promo(odoo, r, nc, settlement, de_promo, ctx)})"
+
+    ctx_wiz = {'active_model': 'account.move', 'active_ids': [r['odoo_refund_id']]}
     referencia = f"AMZ {settlement} / {r['mkp_order_id']} / REV {nc['name']}"
     vals = {
-        'journal_id': journal_id,
+        'journal_id': ctx['journal_id'],
         'amount': importe,
         'payment_date': nc['date'],
         'l10n_mx_edi_payment_method_id': PAYMENT_METHOD_TRANSFERENCIA,
@@ -398,12 +486,12 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, journal_id, cuenta_redondeo):
     }
     if centavos:
         vals.update({'payment_difference_handling': 'reconcile',
-                     'writeoff_account_id': cuenta_redondeo,
+                     'writeoff_account_id': ctx['redondeo'],
                      'writeoff_label': f"Centavos {referencia}"})
     try:
-        wiz = odoo.execute_kw('account.payment.register', 'create', [vals], {'context': ctx})
+        wiz = odoo.execute_kw('account.payment.register', 'create', [vals], {'context': ctx_wiz})
         odoo.execute_kw('account.payment.register', 'action_create_payments',
-                        [[wiz]], {'context': ctx})
+                        [[wiz]], {'context': ctx_wiz})
     except OdooWriteUncertain as e:
         log.warning(f"{etiqueta}: reverso incierto, se verifica leyendo el saldo: {e}")
     except xmlrpc.client.Fault as e:
@@ -420,6 +508,54 @@ def procesar(odoo, db_conn, r, venta, cuentas_cxc, journal_id, cuenta_redondeo):
 
 
 # =============================================================================
+# CORREO A FINANZAS (mismo patron que 22_alerta_sat_cancelado.py)
+# =============================================================================
+
+def escribir_correo(abiertas, por_categoria):
+    """nc_sin_conciliar.csv (adjunto) y email_body_nc.html en AMZ_NC_CORREO_DIR."""
+    with open(os.path.join(CORREO_DIR, 'nc_sin_conciliar.csv'), 'w', newline='',
+              encoding='utf-8-sig') as fh:
+        writer = csv.DictWriter(fh, fieldnames=REPORTE, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(abiertas)
+
+    def celda(v):
+        return html.escape(str(v if v is not None else ''))
+    resumen = ''.join(f"<tr><td>{celda(c)}</td><td align='right'>{n}</td>"
+                      f"<td align='right'>${importe:,.2f}</td></tr>"
+                      for c, (n, importe) in sorted(por_categoria.items()))
+    renglones = ''.join(
+        f"<tr><td>{celda(f.get('nc'))}</td><td>{celda(f.get('fecha_nc'))}</td>"
+        f"<td align='right'>{celda(f.get('dias_abierta'))}</td>"
+        f"<td align='right'>${a_float(f.get('saldo_nc') or 0):,.2f}</td>"
+        f"<td>{celda(f.get('so'))}</td><td>{celda(f.get('factura'))}</td>"
+        f"<td>{celda(f.get('categoria'))}</td><td>{celda(f.get('detalle'))[:200]}</td></tr>"
+        for f in abiertas[:60])
+    total = sum(importe for _, importe in por_categoria.values())
+    tabla = ('<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;'
+             'font-family:Arial;font-size:12px">')
+    cuerpo = f"""
+<p>Notas de crédito de <b>Amazon</b> publicadas en Odoo que <b>siguen sin conciliar</b>, para la
+revisión del cierre. El flujo las concilia solo cuando se cumple lo que esperan; revisar las más
+antiguas.</p>
+<p><b>{len(abiertas)} NC por ${total:,.2f}</b> (detalle completo en el adjunto).</p>
+{tabla}
+<tr style="background:#eee"><th>Motivo</th><th>NC</th><th>Saldo</th></tr>
+{resumen}
+</table>
+<br>
+{tabla}
+<tr style="background:#eee"><th>NC</th><th>Fecha</th><th>Días</th><th>Saldo</th><th>SO</th><th>Factura</th><th>Motivo</th><th>Detalle</th></tr>
+{renglones}
+</table>
+{'<p>(Se muestran las 60 más antiguas; el resto está en el adjunto.)</p>' if len(abiertas) > 60 else ''}
+<p>Saludos,<br><b>Data team</b></p>
+"""
+    with open(os.path.join(CORREO_DIR, 'email_body_nc.html'), 'w', encoding='utf-8') as fh:
+        fh.write(cuerpo)
+
+
+# =============================================================================
 # CORRIDA
 # =============================================================================
 
@@ -427,8 +563,8 @@ def run():
     validar_entorno()
     db_conn = get_db_connection()
     pendientes = leer(db_conn, f"""
-        SELECT id, mkp_order_id, odoo_so_name, odoo_invoice_id, odoo_refund_id, odoo_refund_name,
-               refund_amount, raw_json
+        SELECT id, mkp_order_id, mp_refund_id, odoo_so_name, odoo_invoice_id, odoo_refund_id, odoo_refund_name,
+               refund_amount, raw_json, error_log
         FROM {TBL_REFUNDS}
         WHERE marketplace = %s AND status IN {CON_NC}
           AND odoo_refund_id IS NOT NULL AND odoo_invoice_id IS NOT NULL
@@ -440,25 +576,34 @@ def run():
         return
 
     ventas = ventas_en_amazon(db_conn, {r['mkp_order_id'] for r in pendientes})
+    settlement_de = {r['id']: str(((json.loads(r['raw_json']) if r['raw_json'] else {})
+                                   .get('liberacion') or {}).get('settlement_id') or '')
+                     for r in pendientes}
+    depositos = depositos_de(db_conn, settlement_de.values())
     odoo = OdooModelProxy()
     cuentas_cxc = {get_account_id(odoo, ACCOUNT_AMAZON_CXC), get_account_id(odoo, ACCOUNT_CXC_PORTAL)}
-    cuenta_redondeo = get_account_id(odoo, ACCOUNT_REDONDEO)
+    ctx = {'redondeo': get_account_id(odoo, ACCOUNT_REDONDEO),
+           'liberaciones': get_account_id(odoo, ACCOUNT_LIBERACIONES),
+           'cupones': get_account_id(odoo, ACCOUNT_CUPONES_AMAZON),
+           'iva': get_account_id(odoo, ACCOUNT_IVA_TRASLADADO)}
     if AMZ_JOURNAL_CODE:
-        journal_id = odoo.execute_kw('account.journal', 'search',
-                                     [[('code', '=', AMZ_JOURNAL_CODE)]], {'limit': 1})[0]
+        ctx['journal_id'] = odoo.execute_kw('account.journal', 'search',
+                                            [[('code', '=', AMZ_JOURNAL_CODE)]], {'limit': 1})[0]
     else:
-        journal_id = find_journal_by_account(odoo, ACCOUNT_LIBERACIONES)
+        ctx['journal_id'] = find_journal_by_account(odoo, ACCOUNT_LIBERACIONES)
 
     conteo, filas = {}, []
     for r in pendientes:
         try:
-            fila = procesar(odoo, db_conn, r, ventas[r['mkp_order_id']], cuentas_cxc, journal_id,
-                            cuenta_redondeo)
+            fila = procesar(odoo, db_conn, r, ventas[r['mkp_order_id']], cuentas_cxc, ctx,
+                            depositos.get(settlement_de[r['id']]))
         except Exception as e:
             # Fail-closed: cualquier lectura que falle deja la NC como estaba.
             log.error(f"{r['mkp_order_id']} {r['odoo_refund_name']}: {e}")
             if not DRY_RUN:
-                guardar(db_conn, r['id'], error_log=f"ERROR en 08: {str(e)[:900]}")
+                previo = error_de_timbrado(r)
+                guardar(db_conn, r['id'], error_log=(f"{previo} | " if previo else '')
+                        + f"ERROR en 08: {str(e)[:900]}")
             fila = {'nc': r['odoo_refund_name'], 'orden': r['mkp_order_id'], 'so': r['odoo_so_name'],
                     'resultado': 'ERROR', 'motivo': 'ERROR', 'categoria': 'otro', 'detalle': str(e)[:300]}
         filas.append(fila)
@@ -469,6 +614,13 @@ def run():
     log.info('')
     for clave, n in sorted(conteo.items()):
         log.info(f"{clave:<26}{n:>5}")
+
+    # En seco, lo que 08 conciliaria sigue abierto en Odoo: tambien va al reporte.
+    if DRY_RUN:
+        for f in filas:
+            if f['resultado'].startswith(('REVERSARIA', 'NC_APPLIED_INVOICE')):
+                f.update({'detalle': f['resultado'], 'resultado': 'ESPERA', 'motivo': 'POR_CONCILIAR',
+                          'categoria': CATEGORIA['POR_CONCILIAR']})
 
     # Reporte de antiguedad: las NC que siguen abiertas, con su motivo.
     abiertas = sorted((f for f in filas if f['resultado'] in ('ESPERA', 'ERROR')),
@@ -488,10 +640,12 @@ def run():
         log.info(f"NC SIN CONCILIAR ({len(abiertas)}): {salida}")
         for cat_, (n, importe) in sorted(por_categoria.items()):
             log.info(f"  {cat_:<26}{n:>5}{importe:>14,.2f}")
+        if CORREO_DIR:
+            escribir_correo(abiertas, por_categoria)
 
     atender = sum(n for clave, n in conteo.items()
-                  if clave in ('CXC_INCORRECTA', 'NC_NO_PUBLICADA', 'REVERSO_RECHAZADO',
-                               'REVERSO_SIN_CONFIRMAR', 'ERROR'))
+                  if clave in ('CXC_INCORRECTA', 'NC_NO_PUBLICADA', 'TIMBRADO_FALLIDO',
+                               'REVERSO_RECHAZADO', 'REVERSO_SIN_CONFIRMAR', 'ERROR'))
     if atender and ENTORNO == 'prod' and not DRY_RUN:
         notify_slack(f":warning: Conciliacion de NC Amazon: {atender} NC con error "
                      f"(error_log en {TBL_REFUNDS}).")
