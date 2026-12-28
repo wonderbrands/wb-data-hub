@@ -333,13 +333,9 @@ def clasificar_miner(orden, sos):
     if len(vigentes) > 1:
         return 'SO_MULTIPLE', None, f"SO vigentes: {', '.join(s['name'] for s in vigentes)}"
     if vigentes:
-        # Historico (antes de la ventana normal): la SO que la replica ya da por
-        # facturada no se revisa una por una en Odoo; son miles y solo sirve para
-        # NO facturar. En la ventana normal siempre se pregunta a Odoo.
-        venta = datetime.strptime(str(orden['fecha'])[:19], '%Y-%m-%d %H:%M:%S')
-        if vigentes[0]['invoice_status'] == 'invoiced' and venta < INICIO_VENTANA_NORMAL:
-            return ('ALREADY_ODOO_INVOICED', vigentes[0]['name'],
-                    'Historico: la replica de Odoo la da por facturada (invoice_status=invoiced)')
+        # Tampoco en el historico se descarta por el invoice_status de la replica: el
+        # 1a1 publico facturas sin CFDI y su SO figura facturada (Finanzas, 24-dic,
+        # F-80 y F-150). Lo decide descartar_en_bloque(), que mira el UUID en Odoo.
         return 'PENDING', vigentes[0]['name'], None
     if sos:
         # Cancelada o en borrador: el loader decide (se factura o se confirma).
@@ -655,7 +651,7 @@ def clasificar_previas(existentes, cuentas, raw, propias):
         if len(existentes) == 1 and correcto and publicadas[0]['id'] in propias:
             return 'TIMBRADO_PENDIENTE', f"{nombres} publicada sin CFDI: solo falta timbrarla"
         return 'FACTURA_SIN_TIMBRE', f"Publicada sin CFDI: {nombres}, total {total:,.2f}. " \
-                                     f"Finanzas la cancela y el proceso la vuelve a emitir"
+                                     f"Al cancelarla en Odoo, el proceso la vuelve a emitir"
     nota = f"Ya tenia factura viva: {nombres}"
     globales = any(',' in (f.get('invoice_origin') or '') for f in existentes)
     if globales:
@@ -974,7 +970,7 @@ def descartar_en_bloque(odoo, db_conn, records, ctx, stats):
     La primera corrida trae ~13,500 ordenes que facturo el 1a1: una por una son
     horas de consultas. Se pregunta a Odoo (no a la replica) y solo sirve para NO
     facturar; lo que no quede claro (o tenga varias SO) sigue a procesar()."""
-    quedan = []
+    quedan, por_mes = [], {}
     for i in range(0, len(records), LOTE_PREVIAS):
         lote = records[i:i + LOTE_PREVIAS]
         nombres = [r['odoo_so_name'] for r in lote if r['odoo_so_name'] and r['status'] != 'TIMBRADO_PENDIENTE']
@@ -1006,6 +1002,11 @@ def descartar_en_bloque(odoo, db_conn, records, ctx, stats):
             stats['detalle'].setdefault(status, []).append(f"{r['mkp_order_id']} | {so['name']} | {nota}")
             contar_previa(stats, so['name'], nota)
             stats['filas'].append(fila_csv(r, raw, status, nota))
+            mes = str(raw.get('fecha_venta') or 'sin fecha')[:7]
+            por_mes[(mes, status)] = por_mes.get((mes, status), 0) + 1
+    # Finanzas (F-80): cuantas ventas saca el descarte, por mes.
+    for (mes, status), n in sorted(por_mes.items()):
+        log.info(f"[DESCARTE] {mes} {status}: {n}")
     return quedan
 
 

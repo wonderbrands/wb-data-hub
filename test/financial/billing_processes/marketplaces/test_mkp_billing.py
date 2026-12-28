@@ -16,6 +16,7 @@ import socket
 import sqlite3
 import logging
 import unittest
+from unittest import mock
 import importlib.util
 import xmlrpc.client
 from datetime import datetime, timedelta
@@ -887,6 +888,29 @@ class RevisionDelPR(Caso):
         self.odoo.lineas[self.odoo.so['SO2']['order_line'][0]]['price_unit'] = round(100 / 1.16, 6)
         self.correr()
         self.assertEqual((self.odoo.moves, self.estado('1'), self.estado('2')), ({}, 'LISTA_PREVIA', 'LISTA_PREVIA'))
+
+    def test_4_el_historico_no_da_por_buena_una_factura_sin_cfdi(self):
+        """F-150: el 1a1 publico facturas sin CFDI y la replica da la SO por facturada."""
+        self.historico(3)
+        sin_cfdi = self.odoo.factura('SO1', 100, uuid=False)
+        self.odoo.factura('SO2', 100)
+        for so in ('SO1', 'SO2'):
+            self.odoo.so[so]['invoice_status'] = 'invoiced'
+        with mock.patch('logging.Logger.info') as registro:
+            self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01')
+        self.assertEqual([self.estado(str(i)) for i in (1, 2, 3)],
+                         ['FACTURA_SIN_TIMBRE', 'ALREADY_ODOO_INVOICED', 'LISTA_PREVIA'])
+        texto = '\n'.join(str(c.args[0]) for c in registro.call_args_list)
+        self.assertIn('[DESCARTE] 2026-07 ALREADY_ODOO_INVOICED: 1', texto)
+        self.assertIn('[DESCARTE] 2026-07 FACTURA_SIN_TIMBRE: 1', texto)
+        # Cancelada en Odoo, vuelve a la lista: no se factura sin el OK de Finanzas.
+        self.odoo.cancelar(sin_cfdi)
+        self.odoo.so['SO1']['invoice_status'] = 'to invoice'
+        self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01')
+        self.assertEqual(self.estado('1'), 'LISTA_PREVIA')
+        self.correr(MKP_APROBAR_LISTA='1')
+        self.assertEqual(self.estado('1'), 'ODOO_INVOICED')
+        self.assertEqual(self.estado('2'), 'ALREADY_ODOO_INVOICED')
 
     def test_4_la_aprobacion_sobrevive_a_un_fallo(self):
         self.historico(1)
