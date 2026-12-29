@@ -148,7 +148,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_SISTEMA') }}"
     payload: |
       {
         "text": "⚠️ *Falló la sincronización Git ↔ Kestra* ⚠️\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"

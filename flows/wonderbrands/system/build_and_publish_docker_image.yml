@@ -59,7 +59,7 @@ tasks:
 
       - id: notify_slack
         type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-        url: "{{ secret('SLACK_WEBHOOK') }}"
+        url: "{{ secret('SLACK_WEBHOOK_SISTEMA') }}"
         payload: |
           {
             "text": "🐳 Imagen construida: {{ inputs.image_name }}:{{ inputs.semantic_tag }}"

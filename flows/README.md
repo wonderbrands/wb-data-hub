@@ -136,7 +136,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_FACT_GENERAL') }}"   # según proceso y marketplace, ver "Canales de Slack"
     payload: |
       {
         "text": "🚨 *Fallo en odoo_mi_nuevo_flow* 🚨\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}"
@@ -217,7 +217,39 @@ git diff --ignore-all-space --ignore-blank-lines origin/main origin/kestra-drift
 |---|---|
 | `GIT_USER` | Usuario de GitHub |
 | `GIT_TOKEN_WB_ORG` | Token con *Contents: Read and write* en `wb-data-hub` (respaldo + sync) |
-| `SLACK_WEBHOOK` | Alerta si la sincronización falla |
+| `SLACK_WEBHOOK_SISTEMA` | Alerta si la sincronización falla |
 
 En Kestra OSS los secrets se definen en el `.env` del servidor como `SECRET_<NOMBRE>` con el valor en
 base64 (`echo -n "valor" | base64 -w 0`) y requieren recrear el contenedor (`docker compose up -d`).
+
+---
+
+## Canales de Slack
+
+Un secret por **proceso y marketplace**: `SLACK_WEBHOOK_<PROCESO>_<MARKETPLACE>`. Los cobros avisan en
+el canal de facturación de su marketplace. En `env` la variable que leen los scripts se sigue llamando
+`SLACK_WEBHOOK`:
+
+```yaml
+env:
+  SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK_FACT_AMAZON') }}"
+```
+
+| Marketplace | Facturación y cobros | Notas de crédito | Guías |
+|---|---|---|---|
+| Amazon | `FACT_AMAZON` | `NC_AMAZON` | `GUIAS_AMAZON` |
+| Mercado Libre y Oficiales | `FACT_ML` | `NC_ML` | `GUIAS_ML` |
+| Walmart | `FACT_WALMART` | `NC_WALMART` | |
+| TikTok | `FACT_TIKTOK` | `NC_TIKTOK` | `GUIAS_TIKTOK` |
+| Coppel | `FACT_COPPEL` | `NC_COPPEL` | `GUIAS_COPPEL` |
+| General | `FACT_GENERAL` | `NC_GENERAL` | |
+
+Además: `SLACK_WEBHOOK_ETL` (`etl/`) y `SLACK_WEBHOOK_SISTEMA` (`system/`).
+
+- **General:** el 1a1, el control mensual de CFDI, las muestras y los fallos (`errors`) de un flujo que
+  cubre varios marketplaces.
+- **Flujos con varios marketplaces** (`*/marketplaces/`): `env` trae `SLACK_WEBHOOK_TIKTOK` y
+  `SLACK_WEBHOOK_COPPEL`, y cada comando asigna a `SLACK_WEBHOOK` el que le toca.
+
+Si creas un flujo que necesita un secret nuevo, defínelo en el `.env`, recrea Kestra **antes** de
+mergear y agrégalo aquí.

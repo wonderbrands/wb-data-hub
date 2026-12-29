@@ -34,7 +34,7 @@ triggers:
 errors:
   - id: slack_alert_purge_failed
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_SISTEMA') }}"
     payload: |
       {
         "text": "⚠️ Falló el housekeeping diario de Kestra. Revisar espacio en disco del servidor."
