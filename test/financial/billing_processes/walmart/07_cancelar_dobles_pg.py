@@ -18,8 +18,7 @@ Por SO con filas DOBLE_CFDI se cancela SOLO si se cumple todo (Finanzas a-e):
      (posteriores al candado de Odoo);
   d) la factura no tiene cobro;
   e) primero se confirma que cada CFDI se puede importar (las mismas
-     validaciones de 03: XML, total, UPC, SO, linea con piezas, total estimado)
-     y despues se cancela y se importa. Si Odoo acaba de rechazar un segundo
+     validaciones de 03: XML, total, UPC, SO, linea con piezas, total estimado). Si Odoo acaba de rechazar un segundo
      CFDI nominativo por pedido (03, o esta misma corrida), no se cancela una SO
      que quedaria con mas de uno: los demas CFDI no podrian entrar y la venta
      quedaria sin soporte (SO10098173 y SO10146639, 23-dic).
@@ -27,10 +26,21 @@ Ademas: la factura es a publico general, esta publicada y timbrada, y es de esa
 SO sola (una global no se toca). Una SO con un CFDI de Walmart que no esta en
 DOBLE_CFDI ni WM_LINKED (no vigente, sin ligar, sin XML) no se toca.
 
+ORDEN (Finanzas, 24-dic): PRIMERO SE PUBLICA, DESPUES SE CANCELA. Los CFDI de
+Walmart se importan con 03 (cancelar_despues = la factura a publico general) y
+solo si TODOS quedan publicados se pide la cancelacion. Si alguno no se publica,
+no se cancela nada y la venta conserva su factura. La factura pendiente de
+cancelar queda en la fila CANCELACION:<factura> (POR_CANCELAR, EN_CANCELACION o
+RECHAZADA) y las siguientes corridas la retoman aunque sus CFDI ya no esten en
+DOBLE_CFDI. Al quedar cancelada se vuelve a conciliar la 205.06.003 de las
+facturas de Walmart de la SO (la salida estaba conciliada con la nuestra).
+Una SO cuya cancelacion ya agoto sus intentos (RECHAZADA x MAX_RECHAZOS): se
+publican sus CFDI y la cancelacion queda para una persona (no se pide otra).
+
 Cancelacion: button_request_cancel -> asistente con motivo 02 -> se confirma
 leyendo -> l10n_mx_edi_cfdi_try_sat. Si el SAT ya la dio cancelada y el
 asiento sigue publicado, borrador y cancelar. Si queda en cancelacion
-(SAT/PAC lento), 03 importa los CFDI en la siguiente corrida.
+(SAT/PAC lento), la siguiente corrida la termina.
 Una cancelacion rechazada (PAC u Odoo) se reintenta en la siguiente corrida:
 varios rechazos son pasajeros (305, 708, 302; F-147). A los MAX_RECHAZOS deja de
 pedirse y avisa por Slack. La cuenta vive en la fila CANCELACION:<factura>
@@ -78,7 +88,7 @@ from _wm_common import (configurar_log, log, banner, validar_entorno, get_db_con
                         PARTNER_ID_PUBLICO_GENERAL, TOLERANCIA_TOTAL, TOLERANCIA_CUADRE_CFDI,
                         DESCUENTO_WALMART, MAX_FACTURAS, ST_DOBLE_CFDI, ST_WM_LINKED,
                         ST_NOMINATIVA_UNICA, RFC_GENERICOS, nominativas_vivas,
-                        JOURNAL_WALMART_CODE, get_journal_id, lotes)
+                        JOURNAL_WALMART_CODE, get_journal_id, lotes, conciliar_salida)
 import _sat_descarga as sat
 
 m03 = importlib.import_module('03_wm_loader_pull')
@@ -102,6 +112,7 @@ def candado(odoo):
 
 
 def filas_de_so(db, pedidos=None):
+    # Con --pedidos (a mano) tambien vuelven las que agotaron sus intentos.
     """{so: {'pedidos': set, 'filas': [filas con UUID de esos pedidos]}} para las SO
     con alguna fila DOBLE_CFDI."""
     cur = db.cursor(dictionary=True)
@@ -109,7 +120,19 @@ def filas_de_so(db, pedidos=None):
                     FROM {TBL_BILLING} WHERE marketplace = %s AND status = %s""",
                 (MARKETPLACE, ST_DOBLE_CFDI))
     por_so = defaultdict(lambda: {'pedidos': set(), 'filas': []})
-    for r in cur.fetchall():
+    filas = cur.fetchall()
+    # SO cuyos CFDI ya se publicaron y la nuestra sigue por cancelar (07 publica primero).
+    cur.execute(f"""SELECT DISTINCT odoo_so_name FROM {TBL_BILLING}
+                    WHERE marketplace = %s AND (status IN ('POR_CANCELAR', 'EN_CANCELACION')
+                                                OR (status = 'RECHAZADA' AND retry_count < %s))""",
+                (MKP_DOBLES, 10 ** 6 if pedidos else MAX_RECHAZOS))
+    pendientes = [r['odoo_so_name'] for r in cur.fetchall() if r['odoo_so_name']]
+    for so in pendientes:
+        cur.execute(f"""SELECT DISTINCT SUBSTRING_INDEX(mkp_order_id, ':', 1) pedido FROM {TBL_BILLING}
+                        WHERE marketplace = %s AND odoo_so_name = %s AND cfdi_uuid IS NOT NULL""",
+                    (MARKETPLACE, so))
+        filas += [{'odoo_so_name': so, 'pedido': r['pedido']} for r in cur.fetchall()]
+    for r in filas:
         if pedidos and r['pedido'] not in pedidos:
             continue
         por_so[r['odoo_so_name']]['pedidos'].add(r['pedido'])
@@ -165,6 +188,31 @@ def guardar_rechazo(db, so_name, factura, detalle):
     if intentos == MAX_RECHAZOS:
         notify_slack(f"Walmart 07: la cancelacion de {factura} ({so_name}) fue rechazada en {intentos} corridas y "
                      f"ya no se pide sola: revisarla a mano. Ultimo motivo: {detalle[:200]}")
+
+
+def marcar_cancelacion(db, so_name, factura, status):
+    """Estado de la cancelacion pendiente en CANCELACION:<factura>. No toca la
+    cuenta de rechazos (retry_count), que solo sube guardar_rechazo."""
+    cur = db.cursor()
+    cur.execute(f"""INSERT INTO {TBL_BILLING} (marketplace, mkp_order_id, odoo_so_name, status, error_log,
+                                              retry_count, retry_count_loader, processed_at)
+                    VALUES (%s, %s, %s, %s, NULL, 0, 0, NOW())
+                    ON DUPLICATE KEY UPDATE status = VALUES(status), processed_at = NOW()""",
+                (MKP_DOBLES, f"CANCELACION:{factura}", so_name, status))
+    db.commit()
+    cur.close()
+
+
+def cerrar_pendientes(db, so_name):
+    """La SO ya no tiene factura que cancelar (07 la cancelo o Finanzas a mano)."""
+    cur = db.cursor()
+    cur.execute(f"""UPDATE {TBL_BILLING} SET status = 'CERRADA', processed_at = NOW()
+                    WHERE marketplace = %s AND odoo_so_name = %s
+                      AND status IN ('POR_CANCELAR', 'EN_CANCELACION', 'RECHAZADA')""", (MKP_DOBLES, so_name))
+    n = cur.rowcount
+    db.commit()
+    cur.close()
+    return n
 
 
 def rechazo_en_odoo(odoo, inv_id):
@@ -307,11 +355,10 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=True, rechazadas=N
         if ncs:
             return ajenas, [], (f"{', '.join(f['name'] for f in por_pedir)}: CON_NOTA_DE_CREDITO "
                                 f"({', '.join(str(n['name'] or n['id']) for n in ncs)})")
-    if rechazadas is not None:
-        for f in por_pedir:
-            if f['name'] in rechazadas:
-                return ajenas, [], (f"{f['name']}: CANCELACION_RECHAZADA en {MAX_RECHAZOS} corridas, no se vuelve a "
-                                    f"pedir ({rechazadas[f['name']][:200]})")
+    # Cancelacion que ya agoto sus intentos: se publican los CFDI, no se pide otra.
+    agotadas = [f['name'] for f in por_pedir if rechazadas is not None and f['name'] in rechazadas]
+    for f in ajenas:
+        f['agotada'] = f['name'] in agotadas
 
     # a), c), e) por CFDI
     cfdis = {}
@@ -472,15 +519,16 @@ def cancelar(odoo, f, uuids_wm, autorizacion, pedir=True):
     return 'EN_CANCELACION', f"state={est['state']} cfdi_state={est['l10n_mx_edi_cfdi_state']}"
 
 
-def importar(odoo, db, filas, catalogos, cache, stats):
-    """03.procesar sobre las filas DOBLE_CFDI de la SO. [(uuid, factura, resultado)]"""
+def importar(odoo, db, filas, catalogos, cache, stats, cancelar_despues=()):
+    """03.procesar sobre las filas DOBLE_CFDI de la SO, con la factura a publico
+    general todavia viva (cancelar_despues). [(uuid, factura, resultado)]"""
     salida = []
     for fila in filas:
         if not claim(db, fila['id'], fila['status']):
             salida.append((normalizar_uuid(fila['cfdi_uuid']), '', 'OCUPADA'))
             continue
         try:
-            r = m03.procesar(odoo, db, fila, catalogos, cache, stats)
+            r = m03.procesar(odoo, db, fila, catalogos, cache, stats, cancelar_despues=cancelar_despues)
         except Exception as e:
             log.exception(f"{fila['mkp_order_id']}: error al importar")
             m03.update_fila(db, fila['id'], 'ERROR', f"Inesperado en 07: {str(e)[:400]}", sumar_retry=True)
@@ -494,6 +542,23 @@ def importar(odoo, db, filas, catalogos, cache, stats):
             cur.close()
         salida.append((normalizar_uuid(fila['cfdi_uuid']), nombre, r))
     return salida
+
+
+def reconciliar_205(odoo, db, so_name, catalogos):
+    """205.06.003 de las facturas de Walmart de la SO contra la salida. Solo
+    concilia; si falla, lo avisa el log (Finanzas lo ve en el cierre)."""
+    so = buscar_so(odoo, so_name)
+    if not so or not catalogos:
+        return
+    try:
+        walm = odoo.execute_kw('account.move', 'search_read', [[
+            ('invoice_origin', '=', so_name), ('move_type', '=', 'out_invoice'), ('state', '=', 'posted'),
+            ('journal_id', '=', get_journal_id(odoo, JOURNAL_WALMART_CODE))]], {'fields': ['name']})
+        for f in walm:
+            conc = conciliar_salida(odoo, so, f['id'], catalogos['cuenta_merc_no_enviada'])
+            log.info(f"{so_name} {f['name']}: 205.06.003 {conc['estado']} {conc.get('detalle') or ''}")
+    except Exception as e:
+        log.warning(f"{so_name}: no se pudo conciliar la 205.06.003 ({str(e)[:200]})")
 
 
 def escribir_reporte(filas, aplicar, para_correo):
@@ -633,8 +698,12 @@ def main():
             continue
         if not aplicar and not terminar:
             for x in info_f:
-                filas.append(dict(x, estado='A_CANCELAR' if ajenas else 'SIN_FACTURA_QUE_CANCELAR',
-                                  detalle=f"{len(por_importar)} CFDI de Walmart por importar"))
+                agotada = any(f.get('agotada') for f in ajenas)
+                filas.append(dict(x, estado=('A_PUBLICAR' if agotada else 'A_PUBLICAR_Y_CANCELAR') if ajenas
+                                  else 'SIN_FACTURA_QUE_CANCELAR',
+                                  detalle=f"{len(por_importar)} CFDI de Walmart por publicar"
+                                          + ('; la cancelacion queda a mano' if agotada else
+                                             '; despues se cancela la nuestra')))
             continue
         if limite and hechas >= limite:
             for x in info_f:
@@ -643,36 +712,66 @@ def main():
         hechas += 1
         terminadas += terminar
         uuids_wm = {normalizar_uuid(f['cfdi_uuid']) for f in d['filas']}
-        estados = []
-        for f in ajenas:
-            try:
-                estado, detalle = cancelar(odoo, f, uuids_wm, autorizacion, pedir=aplicar)
-                if estado == 'ERROR':   # el PAC no acepto la solicitud
-                    detalle = f"{rechazo_en_odoo(odoo, f['id'])} | {detalle}".strip(' |')
-                    guardar_rechazo(db, so_name, f['name'], detalle)
-            except Exception as e:
-                estado, detalle = 'ERROR', str(e)[:300]
-                if isinstance(e, xmlrpc.client.Fault):   # Odoo respondio que no; un corte de red no cuenta
-                    guardar_rechazo(db, so_name, f['name'], detalle)
-            log.info(f"{so_name} {f['name']}: {estado} {detalle}")
-            estados.append(estado)
-            filas.append(dict(base, factura=f['name'], total=a_float(f['amount_total']),
-                              fecha=f.get('invoice_date', ''), estado=estado, detalle=detalle))
-        if not ajenas:
-            filas.append(dict(base, factura='', total=0, estado='SIN_FACTURA_QUE_CANCELAR', detalle=''))
-        if any(e != 'CANCELADA' for e in estados):
-            continue   # en cancelacion o error: 03 importa cuando quede cancelada
-        for uuid, nombre, r in importar(odoo, db, por_importar, catalogos, cache, stats):
+
+        # 1) PRIMERO SE PUBLICAN los CFDI de Walmart (Finanzas, 24-dic). 03 deja la
+        #    factura en 'posted' antes de responder 'creada'; 'adoptada' ya lo esta.
+        publicados = True
+        for uuid, nombre, r in importar(odoo, db, por_importar, catalogos, cache, stats,
+                                        cancelar_despues=[f['id'] for f in ajenas]):
             total = next((a_float(x['total_amount']) for x in por_importar
                           if normalizar_uuid(x['cfdi_uuid']) == uuid), 0)
             log.info(f"{so_name} CFDI {uuid}: {r} {nombre}")
             ok = r in ('creada', 'adoptada')
+            publicados = publicados and ok
             filas.append(dict(base, factura='', estado='IMPORTACION' if ok else 'IMPORTACION_PENDIENTE',
                               detalle='' if ok else f"CFDI {uuid[:8]}: {r}; " + (
                                   'Odoo rechazo el segundo CFDI nominativo; ' if r == 'nominativa_unica' else '')
-                                  + '03 lo reintenta en la siguiente corrida',
+                                  + 'se reintenta en la siguiente corrida',
                               cfdi_walmart_uuid=uuid, cfdi_walmart_factura=nombre, cfdi_walmart_total=total,
                               importacion=r))
+        if not ajenas:
+            filas.append(dict(base, factura='', total=0, estado='SIN_FACTURA_QUE_CANCELAR', detalle=''))
+            if publicados and cerrar_pendientes(db, so_name):
+                reconciliar_205(odoo, db, so_name, catalogos)
+            continue
+        if not publicados:
+            for f in ajenas:
+                filas.append(dict(base, factura=f['name'], total=a_float(f['amount_total']),
+                                  fecha=f.get('invoice_date', ''), estado='NO_SE_CANCELA',
+                                  detalle='Primero se publica el CFDI de Walmart: no quedo publicado, la '
+                                          'factura sigue viva'))
+            continue
+        for f in ajenas:
+            if not f.get('ya_pedida') and not f.get('agotada'):
+                marcar_cancelacion(db, so_name, f['name'], 'POR_CANCELAR')
+
+        # 2) DESPUES se cancela la nuestra.
+        estados = []
+        for f in ajenas:
+            if f.get('agotada'):
+                estado, detalle = 'CANCELAR_A_MANO', (f"CFDI de Walmart publicados; la cancelacion se rechazo en "
+                                                      f"{MAX_RECHAZOS} corridas y no se vuelve a pedir "
+                                                      f"({(rechazadas or {}).get(f['name'], '')[:150]})")
+            else:
+                try:
+                    estado, detalle = cancelar(odoo, f, uuids_wm, autorizacion, pedir=aplicar)
+                    if estado == 'ERROR':   # el PAC no acepto la solicitud
+                        detalle = f"{rechazo_en_odoo(odoo, f['id'])} | {detalle}".strip(' |')
+                        guardar_rechazo(db, so_name, f['name'], detalle)
+                except Exception as e:
+                    estado, detalle = 'ERROR', str(e)[:300]
+                    if isinstance(e, xmlrpc.client.Fault):   # Odoo respondio que no; un corte de red no cuenta
+                        guardar_rechazo(db, so_name, f['name'], detalle)
+                if estado in ('CANCELADA', 'EN_CANCELACION'):
+                    marcar_cancelacion(db, so_name, f['name'], estado)
+            log.info(f"{so_name} {f['name']}: {estado} {detalle}")
+            estados.append(estado)
+            filas.append(dict(base, factura=f['name'], total=a_float(f['amount_total']),
+                              fecha=f.get('invoice_date', ''), estado=estado, detalle=detalle))
+
+        # 3) Cancelada la nuestra, la salida queda libre: se concilia con las de Walmart.
+        if estados and all(e == 'CANCELADA' for e in estados):
+            reconciliar_205(odoo, db, so_name, catalogos)
     db.close()
     sin_fila = []
     if not pedidos and autorizadas is None:

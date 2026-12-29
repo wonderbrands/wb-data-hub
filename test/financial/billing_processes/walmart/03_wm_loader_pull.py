@@ -33,6 +33,10 @@ Por cada fila:
        - cualquier otra (AUTOINV:<SO> a publico general, global, manual
          con otro UUID)                                        -> DOBLE_CFDI
      Si la consulta falla, no se crea.
+     Excepcion (07, Finanzas 24-dic): 07 pasa en cancelar_despues las facturas a
+     publico general que va a cancelar; esas no cuentan como DOBLE_CFDI y sus
+     piezas se toman como libres. Asi el CFDI de Walmart queda PUBLICADO antes
+     de pedir la cancelacion y la venta nunca se queda sin factura.
   5a. CFDI NOMINATIVO RECHAZADO: si Odoo rechaza un segundo CFDI nominativo por
      pedido (regla apagada el 24-dic, puede volver), la fila queda en
      WM_NOMINATIVA_UNICA y en esa corrida no se crean mas facturas para SO que
@@ -54,7 +58,7 @@ import os
 import sys
 import json
 import xmlrpc.client
-from collections import Counter
+from collections import Counter, defaultdict
 
 _dir = os.path.dirname(os.path.abspath(__file__))
 if _dir not in sys.path:
@@ -243,7 +247,33 @@ def revisar_adoptada(odoo, inv_id, cfdi, catalogos):
     return inv, problemas
 
 
-def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
+def lineas_liberando(odoo, so, ids_a_cancelar):
+    """Como leer_lineas_so, pero como si esas facturas ya estuvieran canceladas
+    (07 publica el CFDI de Walmart antes de cancelar la nuestra)."""
+    lineas = odoo.execute_kw('sale.order.line', 'search_read', [[('id', 'in', so['order_line'])]],
+                             {'fields': ['id', 'name', 'sequence', 'display_type', 'product_id', 'product_uom',
+                                         'product_uom_qty', 'qty_invoiced', 'qty_delivered', 'price_unit',
+                                         'discount', 'tax_id']})
+    liberadas = defaultdict(float)
+    for ln in odoo.execute_kw('account.move.line', 'search_read',
+                              [[('move_id', 'in', sorted(ids_a_cancelar)), ('display_type', '=', 'product')]],
+                              {'fields': ['quantity', 'sale_line_ids']}):
+        for sl in ln['sale_line_ids'] or []:
+            liberadas[sl] += ln['quantity'] or 0
+    salida = []
+    for l in lineas:
+        if l.get('display_type') in ('line_section', 'line_note'):
+            continue
+        l['qty_invoiced'] = (l['qty_invoiced'] or 0) - liberadas.get(l['id'], 0)
+        if l['qty_invoiced'] < l['product_uom_qty']:
+            salida.append(l)
+    return salida
+
+
+def procesar(odoo, db, fila, catalogos, cache_clientes, stats, cancelar_despues=()):
+    """cancelar_despues: ids de las facturas a publico general que 07 cancelara
+    despues de publicar este CFDI. Fuera de 07 va vacio."""
+    cancelar_despues = set(cancelar_despues or ())
     rid = fila['id']
     uuid = normalizar_uuid(fila['cfdi_uuid'])
     so_name = fila['odoo_so_name']
@@ -322,7 +352,7 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
                     f"El CFDI es del UPC {upc_cfdi} y la linea {linea_wm.get('iderp')} ({linea_wm.get('sku')}) "
                     f"es del UPC {upc_wm}: el CFDI esta ligado a otra linea")
         return 'linea_revisar'
-    lineas = leer_lineas_so(odoo, so)
+    lineas = lineas_liberando(odoo, so, cancelar_despues) if cancelar_despues else leer_lineas_so(odoo, so)
     unica_wm = len({(l.get('sku') or '').upper() for l in raw.get('lineas', [])}) == 1
     linea_so, aviso_linea = elegir_linea_so(lineas, linea_wm.get('sku'), piezas, unica_wm)
 
@@ -336,7 +366,7 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats):
     uuids_orden = uuids_walmart_de_orden(db, pedido)
     mias = [f for f in vivas if normalizar_uuid(f.get('l10n_mx_edi_cfdi_uuid')) == uuid
             or f.get('ref') == ref]
-    ajenas = [f for f in vivas if f not in mias
+    ajenas = [f for f in vivas if f not in mias and f['id'] not in cancelar_despues
               and normalizar_uuid(f.get('l10n_mx_edi_cfdi_uuid')) not in uuids_orden
               and not (f.get('ref') or '').startswith(f"{IDEMPOTENCY_PREFIX}{so['name']}:")
               and not es_factura_del_resto(f, so['name'], raw)]

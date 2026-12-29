@@ -768,7 +768,7 @@ class Dobles(Base):
 
     def nota(self, liga, state='posted'):
         self.odoo.nuevo('account.move', move_type='out_refund', state=state, name='RDEV/1', invoice_origin='SO1',
-                        reversed_entry_id=liga, ref='AUTONC:1:2:3')
+                        reversed_entry_id=liga, ref='AUTONC:1:2:3', partner_id=[PG, 'PG'])
 
     def test_con_nota_de_credito_no_se_cancela(self):
         for liga in ('la factura', 'sin liga'):
@@ -850,6 +850,81 @@ class Dobles(Base):
         self.hoy('2026-12-31 10:30:00')
         self.corre_07()
         self.assertFalse([t for t in self.slack if 'SOLO REPORTA' in t])
+
+
+class PublicarAntesDeCancelar(Base):
+    """Finanzas, 24-dic: el CFDI de Walmart se publica ANTES de pedir la
+    cancelacion de la factura a publico general (corrida del 23-dic)."""
+
+    def doble(self, piezas=1):
+        lin, k = self.pedido_wm(piezas=piezas, status='DOBLE_CFDI')
+        inv = self.odoo.factura('SO1', PG, lin, piezas, self.PRECIO * piezas, ref='AUTOINV:SO1', uuid='PG-1',
+                                nombre='INV/1')
+        return inv, k
+
+    def walm(self):
+        return [m for m in self.odoo.vivas('SO1') if m['ref'].startswith('AUTOINV:SO1:')]
+
+    def test_al_pedir_la_cancelacion_el_cfdi_ya_esta_publicado(self):
+        inv, k = self.doble(2)
+        visto = []
+        original = self.odoo.execute_kw
+
+        def execute_kw(modelo, metodo, args, kwargs=None, **x):
+            if metodo == 'button_request_cancel':
+                visto.append([m['state'] for m in self.walm()])
+            return original(modelo, metodo, args, kwargs, **x)
+        self.odoo.execute_kw = execute_kw
+        self.corre_07()
+        self.assertEqual(visto, [['posted', 'posted']])
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 2)
+        self.assertEqual(self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES')['status'], 'CANCELADA')
+
+    def test_si_no_se_publica_no_se_cancela(self):
+        inv, k = self.doble(1)
+        self.odoo.falla_post = ['Odoo no quiso publicar']
+        self.corre_07()
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.assertIsNone(self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES'))
+
+    def test_rechazo_del_pac_deja_los_dos_y_se_retoma(self):
+        """La venta nunca queda sin factura: si el PAC rechaza, quedan las dos
+        vivas y la siguiente corrida vuelve a pedir la cancelacion."""
+        inv, k = self.doble(1)
+        self.odoo.pac = 'rechaza'
+        self.corre_07()
+        self.assertEqual(self.estados(k), ['WM_LINKED'])
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.odoo.pac = 'cancela'
+        self.conciliadas.clear()
+        self.corre_07()
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
+        self.assertEqual(self.conciliadas, [self.walm()[0]['id']])   # 205.06.003 contra la salida
+        self.corre_07()
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 2)
+
+    def test_agotada_se_publica_y_no_se_vuelve_a_pedir(self):
+        """Las 10 de julio y agosto (798 en tres corridas)."""
+        inv, k = self.doble(1)
+        self.db.poner('CANCELACION:INV/1', 'RECHAZADA', mkp='WALMART_DOBLES', odoo_so_name='SO1', retry_count=3,
+                      error_log='798')
+        self.corre_07()
+        self.assertEqual(self.estados(k), ['WM_LINKED'])
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.corre_07()
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+
+    def test_cancelada_a_mano_cierra_el_pendiente(self):
+        inv, k = self.doble(1)
+        self.odoo.pac = 'rechaza'
+        self.corre_07()
+        self.odoo._cancelar(inv)          # Finanzas la cancela a mano
+        self.corre_07()
+        self.assertEqual(self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES')['status'], 'CERRADA')
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 1)
 
 
 class TimbradoFallido(Base):
@@ -1016,9 +1091,11 @@ class ReglaVencida(Base):
         self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
 
     def test_una_en_tramite_sigue_en_tramite(self):
+        """Ya pedida antes de vencer: el CFDI de Walmart se publica y la nuestra
+        sigue en tramite (primero publicar, despues cancelar)."""
         m = self.doble('cancel_requested')
         self.corre_07()
-        self.assertEqual((m['state'], self.estados(self.k)), ('posted', ['DOBLE_CFDI']))
+        self.assertEqual((m['state'], self.estados(self.k)), ('posted', ['WM_LINKED']))
         self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
 
     def test_no_pide_ninguna_nueva(self):
