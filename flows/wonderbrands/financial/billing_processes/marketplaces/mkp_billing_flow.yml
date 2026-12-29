@@ -100,7 +100,9 @@ tasks:
           DB_USER: "{{ vars.db_user }}"
           DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
           DB_NAME: "{{ vars.db_name }}"
-          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK_FACT_GENERAL') }}"
+          SLACK_WEBHOOK_TIKTOK: "{{ secret('SLACK_WEBHOOK_FACT_TIKTOK') }}"
+          SLACK_WEBHOOK_COPPEL: "{{ secret('SLACK_WEBHOOK_FACT_COPPEL') }}"
           KESTRA_EXECUTION_ID: "{{ execution.id }}"
           MKP_START_DATE: "{{ inputs.start_date ?? '' }}"
           MKP_END_DATE: "{{ inputs.end_date ?? '' }}"
@@ -147,8 +149,8 @@ tasks:
         commands:
           # Una corrida por fuente. Si una falla, las siguientes no corren y
           # Slack avisa; la siguiente corrida retoma (todo es idempotente).
-          - MKP=TIKTOK MKP_REPORTE_CSV=reporte_tiktok.csv python {{ vars.scripts }}/01_mkp_billing.py
-          - MKP=COPPEL MKP_REPORTE_CSV=reporte_coppel.csv python {{ vars.scripts }}/01_mkp_billing.py
+          - MKP=TIKTOK SLACK_WEBHOOK="$SLACK_WEBHOOK_TIKTOK" MKP_REPORTE_CSV=reporte_tiktok.csv python {{ vars.scripts }}/01_mkp_billing.py
+          - MKP=COPPEL SLACK_WEBHOOK="$SLACK_WEBHOOK_COPPEL" MKP_REPORTE_CSV=reporte_coppel.csv python {{ vars.scripts }}/01_mkp_billing.py
           - MKP=MUESTRAS MKP_REPORTE_CSV=reporte_muestras.csv python {{ vars.scripts }}/01_mkp_billing.py
 
 triggers:
@@ -174,7 +176,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_FACT_GENERAL') }}"
     payload: |
       {
         "text": "🚨 *Fallo en la facturación de TikTok / Coppel / muestras* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecución sigue activa: NO relanzar a mano._"

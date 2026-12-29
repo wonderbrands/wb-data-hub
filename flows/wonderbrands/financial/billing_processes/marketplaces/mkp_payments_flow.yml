@@ -90,7 +90,9 @@ tasks:
           DB_USER: "{{ vars.db_user }}"
           DB_PASSWORD: "{{ secret('DB_PASSWORD_KESTRA') }}"
           DB_NAME: "{{ vars.db_name }}"
-          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK') }}"
+          SLACK_WEBHOOK: "{{ secret('SLACK_WEBHOOK_FACT_GENERAL') }}"
+          SLACK_WEBHOOK_TIKTOK: "{{ secret('SLACK_WEBHOOK_FACT_TIKTOK') }}"
+          SLACK_WEBHOOK_COPPEL: "{{ secret('SLACK_WEBHOOK_FACT_COPPEL') }}"
           KESTRA_EXECUTION_ID: "{{ execution.id }}"
           # Cuenta de servicio con lectura en la carpeta "Coppel - Reporte de pagos".
           GOOGLE_CREDS_JSON: "{{ secret('GOOGLE_CREDS_TIKTOK_JSON') }}"
@@ -114,7 +116,9 @@ tasks:
               MKP="$1" MKP_COBROS_DESDE="$2" python {{ vars.scripts }}/03_mkp_miner_cobros.py || return 1
               MKP="$1" MKP_COBROS_DESDE="$2" MKP_COBROS_CSV="$3" python {{ vars.scripts }}/04_mkp_loader_cobros.py
             }
+            export SLACK_WEBHOOK="$SLACK_WEBHOOK_TIKTOK"
             cobrar TIKTOK "$DESDE_TIKTOK" cobros_tiktok.csv || fallo=1
+            export SLACK_WEBHOOK="$SLACK_WEBHOOK_COPPEL"
             python {{ vars.scripts }}/02_mkp_carga_pagos_coppel.py || fallo=1
             cobrar COPPEL "$DESDE_COPPEL" cobros_coppel.csv || fallo=1
             exit $fallo
@@ -136,7 +140,7 @@ triggers:
 errors:
   - id: slack_alert
     type: io.kestra.plugin.slack.notifications.SlackIncomingWebhook
-    url: "{{ secret('SLACK_WEBHOOK') }}"
+    url: "{{ secret('SLACK_WEBHOOK_FACT_GENERAL') }}"
     payload: |
       {
         "text": "🚨 *Fallo en los cobros de TikTok / Coppel* 🚨\n*Flujo:* {{ flow.id }}\n*ID de ejecución:* {{ execution.id }}\n*Fecha:* {{ execution.startDate }}\n_Si la causa es CONCURRENCY_LIMIT, otra ejecución sigue activa: NO relanzar a mano._"
