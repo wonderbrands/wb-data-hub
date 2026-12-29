@@ -220,6 +220,12 @@ Reglas del 24-dic-2026 (PR #100):
 - **Venta depositada antes del 8-oct-2026** (sin cobro uno a uno): si el reembolso se depositó del 8-oct en adelante, 08 registra el reverso; si es anterior, concilia la NC con su factura.
 - **Factura fuera de `mkp_billing_prod`** (refacturas del portal, facturas anteriores al flujo): 07 la busca en Odoo. Si Finanzas ya emitió la NC, la devolución cierra en `NC_FINANZAS`.
 
+Reglas del 29-dic-2026:
+
+- **Promoción de un solo SKU:** si la factura da para la pieza devuelta un importe distinto al del reparto proporcional, manda la factura (`repartir_por_factura` en 07). El resto del reembolso es promoción de Amazon, con tope en la promoción de la orden; si no la explica, queda en `MANUAL_REVIEW`.
+- **Business facturada por nosotros sin CFDI de Amazon** (`B2B_SIN_CFDI_A_PG`, anteriores al 27-nov): la NC es nuestra, como en público general. No se espera un egreso de Amazon.
+- **NC ya emitida por el barrido** (`AUTONC:BARRIDO:<factura>`): 07 la adopta en lugar de emitir otra, y 08 la concilia.
+
 ## Huecos conocidos
 
 - Una SO "a facturar" sin transacción de Amazon (pedida y no enviada al cierre) no se factura hasta que Amazon cobre. El 1a1 sí la facturaba.
