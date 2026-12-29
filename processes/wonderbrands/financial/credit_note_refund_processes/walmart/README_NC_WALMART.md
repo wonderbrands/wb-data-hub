@@ -167,7 +167,7 @@ Total: **$4,663.44**. Se lanza con esos cuatro pedidos en `order_ids` y `max_nc 
    - Una corrida manual de cobros con `dry_run = false`, aunque sea de un solo pedido, sí lanza las NC de todos los pedidos.
    - **Si los cobros fallan, ese día no hay NC ni se retimbra lo pendiente.** Con alguna NC sin timbrar, lanzar `wm_credit_notes_flow` a mano ese mismo día: el SAT da 72 h.
 5. Encender FI y globales cuando Finanzas responda (`WM_NC_SOBRE_FI`, `WM_NC_SOBRE_GLOBAL`).
-6. Abrir octubre y noviembre, y después abril a septiembre (`WM_NC_EMITIR_DESDE`).
+6. Abrir octubre y noviembre, y después abril a septiembre: input `emitir_desde` del flujo, sin PR. Por defecto es el 1-dic, y es lo que usa el trigger.
 7. Encender los reversos cuando arranquen los cobros, con `WM_NC_REVERSO_DESDE` = primer corte de los cobros.
 
 ## Candado contra la refacturación
