@@ -30,6 +30,13 @@ inputs:
     type: BOOL
     defaults: true
     displayName: "Corrida en seco: 03, 04 y 05 leen y reportan sin escribir. 01 y 02 siempre actualizan MySQL"
+  # Lo anterior a diciembre se abre a mano, por etapas y con el OK de Finanzas.
+  # El defecto se queda en diciembre: es lo que usaría el trigger.
+  - id: emitir_desde
+    type: STRING
+    defaults: "2026-12-01"
+    validator: "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    displayName: "Devoluciones desde (AAAA-MM-DD). Histórico: 2026-04-01, con OK de Finanzas"
   - id: order_ids
     type: STRING
     required: false
@@ -90,9 +97,7 @@ tasks:
           MKP_NC_ORDER_IDS: "{{ inputs.order_ids ?? '' }}"
           MKP_NC_MAX: "{{ inputs.max_nc ?? '' }}"
           MKP_NC_MINAR_DESDE: "2026-04-01"
-          # Devoluciones desde esta fecha. Lo anterior se abre por etapas, con el
-          # OK de Finanzas.
-          MKP_NC_EMITIR_DESDE: "2026-12-01"
+          MKP_NC_EMITIR_DESDE: "{{ inputs.emitir_desde }}"
           # Primer día de pago del flujo de cobros. TIENEN que ser los mismos valores
           # que use mkp_payments_flow (desde_tiktok y desde_coppel). Vacío = la NC de
           # una venta pagada espera hasta que la factura aparezca cobrada.

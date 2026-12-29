@@ -28,6 +28,13 @@ inputs:
     type: BOOL
     defaults: true
     displayName: "Corrida en seco: 03, 04 y 05 leen y reportan sin escribir. 01 y 02 siempre actualizan MySQL"
+  # Lo anterior a diciembre se abre a mano, por etapas y con el OK de Finanzas.
+  # El defecto se queda en diciembre: es lo que usaria el trigger.
+  - id: emitir_desde
+    type: STRING
+    defaults: "2026-12-01"
+    validator: "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    displayName: "Devoluciones completadas desde (AAAA-MM-DD). Historico: 2026-04-01, con OK de Finanzas"
   - id: order_ids
     type: STRING
     required: false
@@ -91,9 +98,7 @@ tasks:
           WM_NC_MAX: "{{ inputs.max_nc ?? '' }}"
           WM_NC_TIPO_C: "{{ inputs.tipo_c ?? '' }}"
           WM_NC_MINAR_DESDE: "2026-04-01"
-          # Devoluciones completadas desde esta fecha. Lo anterior se abre por
-          # etapas: oct-nov, y abr-sep cuando Finanzas cierre la auditoria.
-          WM_NC_EMITIR_DESDE: "2026-12-01"
+          WM_NC_EMITIR_DESDE: "{{ inputs.emitir_desde }}"
           # En 0 hasta que Finanzas responda (README, preguntas 1 y 2).
           WM_NC_SOBRE_FI: "0"
           WM_NC_SOBRE_GLOBAL: "0"
