@@ -64,6 +64,8 @@ PROMOCION DE AMAZON  (correos de Jero, 26-oct, 13-nov y 24-dic-2026)
   ya asento el AUTOPROMO y los cobros cuadran (liberado = cliente + promocion).
   Si el reembolso es justo lo que pago el cliente, Amazon no recupero su
   promocion: la NC es por todo y no se revierte el AUTOPROMO.
+  La proporcion es de toda la orden. Si la promocion era de otro SKU, 07 la
+  corrige con el importe de la pieza en la factura.
 
 FACTURA FUERA DE LA TABLA  (correo de Jero, 24-dic-2026)
   Sin factura nuestra en la tabla de facturacion (refactura del portal o
@@ -184,7 +186,8 @@ def cargar_contexto(db_conn, refunds):
         SELECT mkp_order_id, status, odoo_so_name, cfdi_uuid,
                JSON_EXTRACT(raw_json, '$.amazon.is_business_order') = 1 AS es_business,
                JSON_EXTRACT(raw_json, '$.importes.cfdi_total') AS total_transacciones,
-               JSON_EXTRACT(raw_json, '$.amazon.order_total_cliente') AS total_cliente
+               JSON_EXTRACT(raw_json, '$.amazon.order_total_cliente') AS total_cliente,
+               error_log LIKE 'B2B_SIN_CFDI_A_PG%' AS business_a_pg
         FROM {TBL_BILLING_NC}
         WHERE marketplace = '{MARKETPLACE}' AND mkp_order_id IN ({{marcas}})""", ordenes)}
 
@@ -404,7 +407,16 @@ def clasificar(r, ctx):
         if falta_promo:
             return salir('ON_HOLD', f"PROMO_AMAZON_EN_ESPERA: {falta_promo}")
         de_amazon = 0.0 if solo_cliente else round(total * cobro['promo'] / cobro['liberado'], 2)
-        c['promo'] = {'cliente': round(total - de_amazon, 2), 'amazon': de_amazon}
+        # 'orden': el tope de lo que 07 puede atribuir a la promocion.
+        c['promo'] = {'cliente': round(total - de_amazon, 2), 'amazon': de_amazon,
+                      'orden': round(cobro['promo'], 2)}
+
+    # Business anterior al 27-nov sin ningun CFDI de Amazon, facturada por
+    # nosotros a publico general (25_b2b_parcial_pg.py): no habra egreso de
+    # Amazon, la NC es nuestra (Jero, 10-dic-2026, punto 6).
+    if es_business and b['business_a_pg'] and not (docs and (docs['I'] or docs['E'])):
+        c['motivo'] += ' | BUSINESS_A_PG: factura nuestra sin CFDI de Amazon; la NC es nuestra'
+        return c
 
     if es_business:
         c['canal'] = 'B2B'

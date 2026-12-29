@@ -62,6 +62,10 @@ ESTADOS
 PROMOCION DE AMAZON (correos de Jero, 13-nov y 24-dic-2026)
   Si 06 partio el reembolso (raw_json.clasificacion.promo), la NC va por la
   parte del cliente. La de Amazon revierte el AUTOPROMO y la registra 08.
+  06 reparte la promocion en proporcion sobre toda la orden, pero puede ser de
+  un solo SKU (702-8739991-4399418: la pieza devuelta se facturo a precio de
+  lista). Si la factura da otro importe para la pieza, manda la factura: ver
+  repartir_por_factura().
 
 COMO SE ARMA LA NC
   A  diario DEV, ingreso 402.01.003. El costo regresa a la 205.06.003 y se
@@ -231,11 +235,12 @@ def fetch_clasificadas(db_conn):
         r['ref'] = f"{NC_PREFIX}{r['mkp_order_id']}:{r['mp_refund_id']}"
         r['sin_billing'] = bool(clasificacion.get('sin_billing'))
         # Con promocion de Amazon la NC solo lleva la parte del cliente.
-        r['reembolso'], r['promo'] = r['total'], 0.0
+        r['reembolso'], r['promo'], r['promo_orden'] = r['total'], 0.0, None
         promo = clasificacion.get('promo')
         if promo and r['total'] > 0:
             factor = a_float(promo['cliente']) / r['total']
             r['total'], r['promo'] = a_float(promo['cliente']), a_float(promo['amazon'])
+            r['promo_orden'] = a_float(promo.get('orden'))
             r['envio'] = round(r['envio'] * factor, 2)
             r['producto'] = round(r['total'] - r['envio'], 2)
     if ORDER_IDS:
@@ -438,7 +443,9 @@ def elegir_factura(r, facturas, ncs, es_b2b):
 
     con_saldo = [f for f in propias if saldo(f) >= r['total'] - TOLERANCIA_TOTAL]
     if con_saldo:
-        return (exacta(con_saldo) or con_saldo)[0], None, None
+        elegida = (exacta(con_saldo) or con_saldo)[0]
+        elegida['por_acreditar'] = round(saldo(elegida), 2)
+        return elegida, None, None
 
     detalle = ', '.join(f"{f['name']} {a_float(f['amount_total']):,.2f} "
                         f"(acreditado {acreditado[f['id']]:,.2f})" for f in propias)
@@ -469,6 +476,20 @@ def nc_de_finanzas(r, facturas, ncs, factura):
     return max(suyas, key=lambda nc: nc['id']) if suyas else None
 
 
+def nc_del_barrido(r, facturas, ncs):
+    """La NC que el barrido historico ya emitio contra una factura de esta SO
+    (ref AUTONC:BARRIDO:<factura>, 38_lote2_nc_business.py) por este importe, y
+    su factura; o (None, None). Se adopta: 08 la concilia como cualquier otra."""
+    por_id = {f['id']: f for f in facturas}
+    for nc in ncs:
+        factura = por_id.get(nc['reversed_entry_id'][0]) if nc['reversed_entry_id'] else None
+        if (factura and nc['state'] == 'posted'
+                and nc.get('ref') == f"{NC_PREFIX}BARRIDO:{factura['name']}"
+                and abs(a_float(nc['amount_total']) - r['total']) <= TOLERANCIA_TOTAL):
+            return nc, factura
+    return None, None
+
+
 def linea_servicio(cat, codigo, nombre, total, cuenta, impuesto):
     """Una linea de servicio (envio o bonificacion) por un importe con IVA."""
     base = round(total / 1.16, 2)
@@ -494,6 +515,37 @@ def impuesto_de_la_factura(odoo, lineas, factura):
         return None, (f"IMPUESTO_FACTURA: el impuesto de {factura['name']} no es un IVA 16% de "
                       f"venta; no se puede replicar")
     return ids, None
+
+
+def repartir_por_factura(r, factura, facturado):
+    """La factura dice cuanto pago el cliente por la pieza devuelta: ese es el
+    importe de la NC y el resto del reembolso es promocion de Amazon (cero si
+    la pieza se facturo a precio de lista). Ajusta r y devuelve True, o False
+    si la promocion de la orden no explica la diferencia."""
+    if r['promo_orden'] is None or r['canal'] == 'B2B' or r['envio'] > 0.01:
+        return False
+    de_amazon = round(r['reembolso'] - facturado, 2)
+    if (de_amazon < -TOLERANCIA_TOTAL or de_amazon > r['promo_orden'] + TOLERANCIA_TOTAL
+            or facturado > factura.get('por_acreditar', 0.0) + TOLERANCIA_TOTAL):
+        return False
+    if de_amazon <= TOLERANCIA_TOTAL:
+        de_amazon = 0.0
+    r['promo'] = de_amazon
+    r['total'] = r['producto'] = round(r['reembolso'] - de_amazon, 2)
+    r['reparto_factura'] = True
+    return True
+
+
+def guardar_reparto(db_conn, r):
+    """08 lee la parte de Amazon de raw_json: se guarda antes de crear la NC."""
+    cursor = db_conn.cursor()
+    cursor.execute(f"""
+        UPDATE {TBL_REFUNDS}
+        SET raw_json = JSON_SET(raw_json, '$.clasificacion.promo', CAST(%s AS JSON))
+        WHERE id = %s""", (json.dumps({'cliente': r['total'], 'amazon': r['promo'],
+                                       'orden': r['promo_orden'], 'por_factura': True}), r['id']))
+    db_conn.commit()
+    cursor.close()
 
 
 def armar_lineas(odoo, r, factura, cat):
@@ -554,7 +606,8 @@ def armar_lineas(odoo, r, factura, cat):
     if not elegidas:
         return None, (f"DIFERENCIA_SIN_EXPLICACION: la factura {factura['name']} no tiene el "
                       f"SKU devuelto ({', '.join(pedido) or 'sin SKU'})")
-    if abs(total_de(elegidas) - r['producto']) > TOLERANCIA_TOTAL:
+    if (abs(total_de(elegidas) - r['producto']) > TOLERANCIA_TOTAL
+            and not repartir_por_factura(r, factura, total_de(elegidas))):
         return None, (f"DIFERENCIA_SIN_EXPLICACION: las lineas del SKU en {factura['name']} dan "
                       f"{total_de(elegidas):,.2f} y el producto reembolsado es {r['producto']:,.2f}")
     comandos, total = [comando(l, q) for l, q in elegidas], total_de(elegidas)
@@ -870,6 +923,15 @@ def procesar(odoo, db_conn, r, cat, resultados):
     facturas, ncs = facturas_y_nc(odoo, so)
     ids = {f['id'] for f in facturas}
     ncs += [nc for nc in NC_EN_SECO if nc['reversed_entry_id'][0] in ids]
+    del_barrido, su_factura = nc_del_barrido(r, facturas, ncs)
+    if del_barrido:
+        fila.update({'factura': su_factura['name'], 'nc': del_barrido['name'],
+                     'nc_total': a_float(del_barrido['amount_total']),
+                     'diferencia': round(a_float(del_barrido['amount_total']) - r['total'], 2),
+                     'costo': 'el que registro el barrido'})
+        log.info(f"{etiqueta}: el barrido ya emitio {del_barrido['name']} contra "
+                 f"{su_factura['name']}; se adopta para que 08 la concilie.")
+        return cerrar('ODOO_NC_POSTED', factura=su_factura, nc=del_barrido)
     factura, problema, alerta = elegir_factura(r, facturas, ncs, es_b2b)
     ya = nc_de_finanzas(r, facturas, ncs, factura) if r['sin_billing'] else None
     if ya:
@@ -904,6 +966,12 @@ def procesar(odoo, db_conn, r, cat, resultados):
     comandos, estimado = armar_lineas(odoo, r, factura, cat)
     if comandos is None:
         return cerrar('MANUAL_REVIEW', estimado, factura=factura)
+    if r.get('reparto_factura'):
+        fila['promo_amazon'] = r['promo']
+        log.info(f"{etiqueta}: la factura {factura['name']} da {r['total']:,.2f} por la pieza; "
+                 f"promocion de Amazon {r['promo']:,.2f}")
+        if not DRY_RUN:
+            guardar_reparto(db_conn, r)
     fila.update(desglose(odoo, r, factura, comandos, estimado, cat))
 
     # La NC va en la misma CxC que su factura, para conciliarse con ella o con
