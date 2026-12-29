@@ -147,7 +147,7 @@ Con la NC, la factura queda `reversed` y la SO vuelve a `to invoice`. `01_mkp_bi
    **Si alguna queda en `NC_POR_COMPLETAR`, relanzar el flujo a mano antes de 72 h, con `dry_run` = no.** El trigger está apagado y nadie más la termina: puede estar publicada sin timbrar. Se ve en el aviso de Slack, en el CSV `lote_nc_*` o en `mkp_refunds_prod`.
 4. Poner `DESDE_TIKTOK` y `DESDE_COPPEL` en el flujo, con las mismas fechas que `mkp_payments_flow`, y cambiar el trigger para que arranque después de él.
 5. Con el OK de Finanzas, por PR: `disabled: false` y `dry_run` por defecto en `false`.
-6. Abrir octubre y noviembre, y después abril a septiembre (`MKP_NC_EMITIR_DESDE`).
+6. Abrir octubre y noviembre, y después abril a septiembre: input `emitir_desde` del flujo, sin PR. Por defecto es el 1-dic, y es lo que usa el trigger.
 
 ## Preguntas para Finanzas
 
