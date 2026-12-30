@@ -100,7 +100,7 @@ from datetime import datetime, timedelta
 
 from _wm_nc_common import (TBL_REFUNDS, NC_PREFIX, DRY_RUN, EMITIR_DESDE, ORDER_IDS,
                            ACCOUNT_CXC_NACIONALES, ACCOUNT_DEV_TRANSITO,
-                           REEVALUABLES, leer, causa_corta, resumen_por_clave)
+                           NC_DE_OTROS, REEVALUABLES, leer, causa_corta, resumen_por_clave)
 import _sat_descarga as sat
 from _wm_common import (
     ENTORNO, MARKETPLACE, MKP_FENIX, TBL_BILLING, DO_STAMPING, ODOO_URL, ACCOUNT_WALMART_CXC, JOURNAL_WALMART_CODE,
@@ -120,6 +120,12 @@ CUENTA_INGRESO = {'A': '402.01.003', 'B': '402.01.001', 'C': '402.01.002'}
 # Mapea 205.06.003 -> 107.06.001. Es la que ya usa Amazon en produccion.
 POSICION_FISCAL_B = os.getenv('WM_NC_FP_TIPO_B', 'AMZ NC Devolución (tipo B)').strip()
 PRODUCTO_BONIFICACION = 'BON_SRV'
+# NC manuales sin SO ni factura creadas hasta este dia: Finanzas ya las identifico
+# (57, correo del 30-dic-2026) y ninguna es de una devolucion. No detienen nada.
+NC_MANUALES_REVISADAS = '2026-12-23 23:59:59'
+# Regimenes que admiten el uso G02 (catalogo c_UsoCFDI del SAT). Con otro, como el
+# 605, el PAC rechaza la NC: va S01.
+REGIMENES_G02 = {'601', '603', '606', '612', '616', '620', '621', '622', '623', '624', '625', '626'}
 
 
 def encendido(variable):
@@ -316,7 +322,8 @@ def cargar_nc_sin_liga(odoo, team):
     """NC manuales del equipo Walmart que no dicen a que SO ni a que factura
     corresponden: [{sku, precio, fecha, nombre}]."""
     ncs = [n for n in sr(odoo, 'account.move', [('move_type', '=', 'out_refund'), ('state', '!=', 'cancel'),
-                                                ('team_id', '=', team), ('reversed_entry_id', '=', False)],
+                                                ('team_id', '=', team), ('reversed_entry_id', '=', False),
+                                                ('create_date', '>', NC_MANUALES_REVISADAS)],
                          CAMPOS_MOVE) if not es_nuestra(n)]
     lineas = sr(odoo, 'account.move.line', [('move_id', 'in', [n['id'] for n in ncs]),
                                             ('display_type', '=', 'product')], CAMPOS_LINEA) if ncs else []
@@ -328,6 +335,16 @@ def cargar_nc_sin_liga(odoo, team):
              'precio': a_float(l['price_total']) / (a_float(l['quantity']) or 1),
              'fecha': str(datos[l['move_id'][0]]['invoice_date'] or '')}
             for l in lineas if l['move_id'][0] in datos]
+
+
+def es_global(odoo, factura, so):
+    """Factura a publico general con piezas de varias SO. No basta la coma en
+    invoice_origin: INV/2026/00459 trae 98 SO y ninguna coma."""
+    if ',' in (factura['invoice_origin'] or ''):
+        return True
+    return factura['partner_id'][0] == PARTNER_ID_PUBLICO_GENERAL and bool(odoo.execute_kw(
+        'sale.order.line', 'search', [[('invoice_lines.move_id', '=', factura['id']), ('order_id', '!=', so['id'])]],
+        {'limit': 1}))
 
 
 def documentos_de_so(odoo, so):
@@ -350,7 +367,9 @@ def documentos_de_so(odoo, so):
     moves = {m['id']: m for m in sr(odoo, 'account.move', [('id', 'in', ids), ('state', '!=', 'cancel')],
                                     CAMPOS_MOVE)} if ids else {}
     facturas = {i: m for i, m in moves.items() if m['move_type'] == 'out_invoice'}
-    unicas = [i for i, f in facturas.items() if ',' not in (f['invoice_origin'] or '')]
+    for f in facturas.values():
+        f['global'] = es_global(odoo, f, so)
+    unicas = [i for i, f in facturas.items() if not f['global']]
     ncs = {i: m for i, m in moves.items() if m['move_type'] == 'out_refund'}
     for m in sr(odoo, 'account.move', [
             '&', '&', ('move_type', '=', 'out_refund'), ('state', '!=', 'cancel'),
@@ -482,7 +501,7 @@ def elegir_linea(odoo, db, r, so, cat):
 def clase_de_factura(factura, cat):
     """FI = la timbro Walmart a nombre del cliente (tambien las que el proceso
     manual dejo en INV); GLOBAL = varias SO; PG = individual a publico general."""
-    if ',' in (factura['invoice_origin'] or ''):
+    if factura.get('global') or ',' in (factura['invoice_origin'] or ''):
         return 'GLOBAL'
     if (factura['journal_id'][0] == cat['diario_fi']
             or factura['partner_id'][0] != PARTNER_ID_PUBLICO_GENERAL):
@@ -524,7 +543,9 @@ def revisar_factura(odoo, r, factura, linea, cat, nc_sin_liga, clase):
         if not cfdi:
             raise NoEmitir('ON_HOLD', f"FI_SIN_CFDI: no se encontro el CFDI de {factura['name']} ({uuid}) para "
                                       f"validar su receptor")
-        socio = odoo.execute_kw('res.partner', 'read', [[factura['partner_id'][0]]], {'fields': ['vat', 'name']})[0]
+        socio = odoo.execute_kw('res.partner', 'read', [[factura['partner_id'][0]]], {
+            'fields': ['vat', 'name', 'l10n_mx_edi_fiscal_regime']})[0]
+        factura['regimen'] = socio['l10n_mx_edi_fiscal_regime']
         if (socio['vat'] or '').strip().upper() != (cfdi['rfc'] or '').strip().upper():
             raise NoEmitir('ON_HOLD', f"FI_RECEPTOR_DISTINTO: {factura['name']} esta a nombre de {socio['name']} "
                                       f"({socio['vat']}) y el CFDI es de {cfdi['rfc']}")
@@ -624,8 +645,10 @@ def armar_vals(r, so, factura, linea, cat, fecha):
         'partner_id': factura['partner_id'][0], 'invoice_origin': so['name'],
         'invoice_date': fecha, 'date': fecha, 'team_id': cat['team'],
         'invoice_line_ids': [(0, 0, renglon)], 'l10n_mx_edi_payment_policy': 'PUE',
-        # Publico general solo admite S01; un cliente con RFC, G02 (devoluciones).
-        'l10n_mx_edi_usage': 'S01' if factura['partner_id'][0] == PARTNER_ID_PUBLICO_GENERAL else 'G02',
+        # Publico general solo admite S01; un cliente con RFC, G02 (devoluciones) si
+        # su regimen lo permite.
+        'l10n_mx_edi_usage': 'S01' if (factura['partner_id'][0] == PARTNER_ID_PUBLICO_GENERAL
+                                       or (factura.get('regimen') or '601') not in REGIMENES_G02) else 'G02',
     }
     if tipo == 'B':
         vals['fiscal_position_id'] = cat['posicion_b']
@@ -701,7 +724,7 @@ def postear_log(odoo, nc, r, so, factura, costo):
         f"Costo: {costo}", "Se publica sin conciliar; la concilia 04_conciliacion_wm_nc.py."])
     # En una factura global no se deja un mensaje por cada pieza.
     destinos = [('account.move', nc['id']), ('sale.order', so['id'])]
-    if ',' not in (factura['invoice_origin'] or ''):
+    if not factura.get('global'):
         destinos.append(('account.move', factura['id']))
     for modelo, rid in destinos:
         try:
@@ -768,6 +791,8 @@ def completar(odoo, nc_id, factura_id, linea_so):
 # =============================================================================
 
 def procesar(odoo, db, r, cat, nc_sin_liga, fila):
+    if r['so'] in NC_DE_OTROS:
+        raise NoEmitir('ON_HOLD', NC_DE_OTROS[r['so']])
     so = buscar_so(odoo, r['so'])
     if not so:
         raise NoEmitir('NO_SO', f"SIN_SO: {r['so']} no existe en Odoo")

@@ -430,11 +430,12 @@ Para los demás, el objetivo es el modelo de Amazon. Por marketplace, en su rama
 - **Fénix 403 en Kestra** = usuario válido sin el rol de API. 401 = credenciales malas. Se diagnostica con `test/.../walmart/kestra/diag_fenix_403.yml`. Los secrets van en el `.env` del EC2, en base64 y sin salto de línea.
 - **Data:** FTM y `wm_order_line` deben estar cargadas antes de las 10:30.
 - **Cobros (diario WMT, transitoria 102.03.008):** no hay flujo en `main`. Finanzas los aplica a mano.
-- **Notas de crédito: en `processes/`, apagadas (23-dic-2026).** `wm_credit_notes_flow` lleva el trigger desactivado y `dry_run` en `true`. Referencia: `processes/.../credit_note_refund_processes/walmart/README_NC_WALMART.md`.
+- **Notas de crédito: en `processes/`, apagadas, con visto bueno de Finanzas para el piloto (30-dic-2026).** `wm_credit_notes_flow` lleva el trigger desactivado y `dry_run` en `true`. Referencia: `processes/.../credit_note_refund_processes/walmart/README_NC_WALMART.md`.
   - 01 → 02 → 03 → 04 → 05, en `mkp_refunds_*` con `marketplace='WALMART'`. Una NC por pieza devuelta, `AUTONC:<pedido>:<devolución>:<línea>`, en DEV (A/B) o BON (C). WMNC es solo para NC que timbre Walmart.
-  - Las NC sobre facturas FI y globales están apagadas hasta que Finanzas confirme.
+  - Finanzas aprobó las NC sobre facturas FI y globales, y que el retorno pase a la 107.06.001 exista o no la NC.
+  - **Las devoluciones hasta noviembre las emite el cierre fiscal (Grupo 1), agrupadas.** Marcarlas con `NC_CIERRE_2026` antes de emitir diciembre completo. SO10094841 y SO10250722 no se emiten (`NC_DE_OTROS`).
   - 04 de facturación usa `facturas_existentes(..., con_devoluciones=True)` para no refacturar una venta devuelta: no quitarlo.
-  - Para encenderlas falta: revisar la corrida en seco en producción, visto bueno de Finanzas y un piloto con `max_nc` bajo (primer timbrado real).
+  - Para encenderlas falta: el piloto de 10 NC (primer timbrado real), que Finanzas lo valide y marcar el Grupo 1.
 - El 1a1 sigue excluyendo `Team_Walmart`.
 
 **Preguntas a resolver antes de empezar:**
