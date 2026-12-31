@@ -682,9 +682,17 @@ El código no acepta un primer corte anterior al 16-dic-2026 en producción (`CO
 - `CFDI:0BF69361` sustituye a `52739764` (FI-5062, SO10450608): el XML trae `TipoRelacion 04`. Quedó `LIGADO` a `600000146284421-2` (método `sustitucion_04`) y el anterior quedó `SUSTITUIDO`. Con eso, 01 y 03 importan el CFDI vigente de SO10450608, y SO10460157 deja de esperar ese CFDI y sale a público general.
 - `600000105958903:8F11220A` (SO10209935) pasa de `WM_LINEA_REVISAR` a `PENDING_WM_LINK`. 03 lo importa cuando Finanzas cancele INV/2026/123079 en Odoo.
 
-**`WM_PEDIDOS_PUNTUALES`** (flujo): pedidos fuera de la ventana que 01 revisa en una pasada aparte, con `WM_SOLO_PEDIDOS`. 04 los factura a público general con fecha del día si nadie los facturó. Hoy trae `600000099829731` (SO10177379, julio). `WM_SO_PRIMERO` quedó vacío.
+**`WM_PEDIDOS_PUNTUALES`** (flujo): pedidos fuera de la ventana que 01 revisa en una pasada aparte, con `WM_SOLO_PEDIDOS`. 04 los factura a público general con fecha del día si nadie los facturó. Está vacío: SO10177379 la facturó Finanzas (INV/2026/321453). `WM_SO_PRIMERO` también quedó vacío.
 
-**Pendiente:** FI-5361 (SO10490087). Odoo dice que ese nombre ya existe en WALM. Primero hay que ver en Odoo qué asiento lo tiene; después, bajar `retry_count_loader` de la fila.
+## Respuesta de Finanzas (30-dic-2026): 42 CFDI por importar
+
+Finanzas mandó 42 CFDI de Walmart de 23 ventas ($59,161.01) para publicar en WALM sin cancelar nada. El 31-dic los 42 seguían vigentes en el SAT y su XML coincide con la lista.
+
+- **11 ventas (23 CFDI, $25,210.00):** Finanzas canceló nuestra factura. No tenían fila de control por ser de antes de la ventana; se crearon el 31-dic con 01 y 03 las importa como cualquier otra. 04 no las toca: no tienen fila a público general. En SO10253526 se descartó a mano BE6F2668, que el crawler da por vigente y está cancelado en el SAT (lo sustituye E9FC5FBA, relación 04).
+- **12 ventas (19 CFDI, $33,951.01):** nuestra factura sigue viva porque ya tiene una NC (las 10 de julio y agosto, por el total; SO10102599 y SO10145551, en la NC agrupada RDEV/2026/03534). Van en `WM_SO_CON_NC`: 03 comprueba en Odoo que haya una NC publicada y timbrada, no cuenta esa factura como doble y toma sus piezas como libres. No cancela nada. Sin NC, la fila sigue en `DOBLE_CFDI`.
+- **07 ya reconoce las NC agrupadas** (varias SO en `invoice_origin`): antes podía pedir la cancelación de una factura compensada así.
+- **FI-5361 (SO10490087):** el nombre lo tenía una factura nuestra a Nueva Wal Mart. Finanzas publicó el CFDI como `FI-5361-W`; se bajó `retry_count_loader` de la fila para que 03 la adopte.
+- **Regla de 2027:** en la corrida del 30-dic, SO10485056 se canceló segundos antes de publicar sus CFDI (código anterior al PR #121). Publicar siempre primero.
 
 ## Pendientes vigentes (24-dic-2026)
 

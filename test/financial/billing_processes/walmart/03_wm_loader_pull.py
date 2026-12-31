@@ -57,6 +57,7 @@ fallido (suelen tener un borrador esperando en Odoo) y el resto, siempre por ant
 import os
 import sys
 import json
+import re
 import xmlrpc.client
 from collections import Counter, defaultdict
 
@@ -87,6 +88,9 @@ import _sat_descarga as sat
 
 
 SO_PRIMERO = {s.strip() for s in os.getenv('WM_SO_PRIMERO', '').split(',') if s.strip()}
+# SO cuya factura a publico general Finanzas ya compenso con una NC: el CFDI de
+# Walmart se publica y nuestra factura no se cancela (Finanzas, 30-dic).
+SO_CON_NC = {s.strip() for s in os.getenv('WM_SO_CON_NC', '').split(',') if s.strip()}
 
 
 def fetch_pendientes(db):
@@ -104,10 +108,12 @@ def fetch_pendientes(db):
         WHERE marketplace = %s
           AND ((COALESCE(retry_count_loader, 0) < %s
                 AND (status = %s OR (status IN (%s, %s) AND xml_data IS NOT NULL)))
-               OR (status = %s AND xml_data IS NOT NULL))
+               OR (status = %s AND xml_data IS NOT NULL)
+               OR (status = %s AND xml_data IS NOT NULL
+                   AND odoo_so_name IN ({','.join(['%s'] * max(len(SO_CON_NC), 1))})))
         ORDER BY id ASC
     """, (MARKETPLACE, MAX_REINTENTOS, ST_PENDING_WM_LINK, ST_DOBLE_CFDI, ST_ERROR,
-          ST_NOMINATIVA_UNICA))
+          ST_NOMINATIVA_UNICA, ST_LINEA_REVISAR, *(sorted(SO_CON_NC) or [''])))
     filas = cur.fetchall()
     cur.close()
     # Con WM_MAX_FACTURAS importa quien entra primero (sort conserva el orden por id).
@@ -247,9 +253,39 @@ def revisar_adoptada(odoo, inv_id, cfdi, catalogos):
     return inv, problemas
 
 
+def notas_credito(odoo, so_name, ids):
+    """NC no canceladas de esas facturas de la SO: las ligadas a ellas y las que no
+    tienen liga y nombran a la SO. Una NC agrupada (cierre de 2026) lleva varias SO
+    en invoice_origin."""
+    ncs = odoo.execute_kw('account.move', 'search_read', [[
+        ('move_type', '=', 'out_refund'), ('state', '!=', 'cancel'), '|',
+        ('reversed_entry_id', 'in', sorted(ids)),
+        '&', ('reversed_entry_id', '=', False), ('invoice_origin', 'like', so_name)]],
+        {'fields': ['name', 'state', 'reversed_entry_id', 'invoice_origin', 'l10n_mx_edi_cfdi_uuid']})
+    return [n for n in ncs if n['reversed_entry_id']
+            or so_name in re.split(r'[,\s]+', n['invoice_origin'] or '')]
+
+
+def facturas_con_nc(odoo, so):
+    """Facturas nuestras a publico general de la SO que ya tienen una NC publicada y
+    timbrada. Se leen aparte porque facturas_existentes descarta las revertidas."""
+    pg = [f['id'] for f in odoo.execute_kw('account.move', 'search_read', [[
+        ('move_type', '=', 'out_invoice'), ('state', '=', 'posted'),
+        ('partner_id', '=', PARTNER_ID_PUBLICO_GENERAL), ('invoice_origin', '=', so['name'])]],
+        {'fields': ['id']})]
+    if not pg:
+        return set()
+    ncs = [n for n in notas_credito(odoo, so['name'], pg)
+           if n['state'] == 'posted' and n['l10n_mx_edi_cfdi_uuid']]
+    if any(not n['reversed_entry_id'] for n in ncs):   # agrupada: no dice de cual factura
+        return set(pg)
+    return {n['reversed_entry_id'][0] for n in ncs}
+
+
 def lineas_liberando(odoo, so, ids_a_cancelar):
     """Como leer_lineas_so, pero como si esas facturas ya estuvieran canceladas
-    (07 publica el CFDI de Walmart antes de cancelar la nuestra)."""
+    (07 publica el CFDI de Walmart antes de cancelar la nuestra) o no contaran
+    (WM_SO_CON_NC)."""
     lineas = odoo.execute_kw('sale.order.line', 'search_read', [[('id', 'in', so['order_line'])]],
                              {'fields': ['id', 'name', 'sequence', 'display_type', 'product_id', 'product_uom',
                                          'product_uom_qty', 'qty_invoiced', 'qty_delivered', 'price_unit',
@@ -352,6 +388,12 @@ def procesar(odoo, db, fila, catalogos, cache_clientes, stats, cancelar_despues=
                     f"El CFDI es del UPC {upc_cfdi} y la linea {linea_wm.get('iderp')} ({linea_wm.get('sku')}) "
                     f"es del UPC {upc_wm}: el CFDI esta ligado a otra linea")
         return 'linea_revisar'
+    if so['name'] in SO_CON_NC and not cancelar_despues:
+        try:
+            cancelar_despues = facturas_con_nc(odoo, so)
+        except Exception as e:
+            update_fila(db, rid, ST_ERROR, f"No se pudieron leer las NC de la SO, no se crea: {e}", sumar_retry=True)
+            return 'error'
     lineas = lineas_liberando(odoo, so, cancelar_despues) if cancelar_despues else leer_lineas_so(odoo, so)
     unica_wm = len({(l.get('sku') or '').upper() for l in raw.get('lineas', [])}) == 1
     linea_so, aviso_linea = elegir_linea_so(lineas, linea_wm.get('sku'), piezas, unica_wm)

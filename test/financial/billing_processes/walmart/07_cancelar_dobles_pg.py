@@ -347,11 +347,7 @@ def evaluar_so(odoo, db, so_name, d, lock, varias_nominativas=True, rechazadas=N
     # no se concilie, payment_state sigue en not_paid y la validacion d) no la ve.
     # Una sin liga cuenta por su SO; la que ya es de otra factura, no.
     if por_pedir:
-        ncs = odoo.execute_kw('account.move', 'search_read', [[
-            ('move_type', '=', 'out_refund'), ('state', '!=', 'cancel'), '|',
-            ('reversed_entry_id', 'in', [f['id'] for f in por_pedir]),
-            '&', ('reversed_entry_id', '=', False), ('invoice_origin', '=', so_name)]],
-            {'fields': ['name']})
+        ncs = m03.notas_credito(odoo, so_name, [f['id'] for f in por_pedir])
         if ncs:
             return ajenas, [], (f"{', '.join(f['name'] for f in por_pedir)}: CON_NOTA_DE_CREDITO "
                                 f"({', '.join(str(n['name'] or n['id']) for n in ncs)})")
@@ -446,7 +442,8 @@ def dobles_sin_fila(odoo, excluir):
             so = f['invoice_origin']
             facturado = sum(a_float(x['amount_total']) for x in walm[so]) \
                 + sum(a_float(x['amount_total']) for x in pg if x['invoice_origin'] == so)
-            if so in total_so and facturado > total_so[so] + TOLERANCIA_TOTAL:
+            if so in total_so and facturado > total_so[so] + TOLERANCIA_TOTAL \
+                    and not (so in m03.SO_CON_NC and m03.notas_credito(odoo, so, [f['id']])):
                 salida.append({'so': so, 'pedidos': '', 'factura': f['name'], 'fecha': str(f['invoice_date'] or ''),
                                'total': a_float(f['amount_total']), 'estado': 'DOBLE_SIN_FILA',
                                'detalle': 'Viva a publico general junto a ' + ', '.join(x['name'] for x in walm[so])

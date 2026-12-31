@@ -137,11 +137,14 @@ tasks:
           # FI-3281 (SO10098173 y SO10146639) se publicaron el 24-dic.
           WM_SO_PRIMERO: ""
           # Pedidos de Walmart fuera de la ventana que 01 revisa en una pasada aparte
-          # (WM_SOLO_PEDIDOS); 04 los factura a publico general con fecha del dia si
-          # nadie los facturo. Finanzas, 24-dic: 600000099829731 = SO10177379 (jul,
-          # INV/2026/78965 cancelada por Finanzas; Walmart no emitio CFDI). Una vez
-          # facturado no se vuelve a facturar (revalidacion de 04): se puede dejar.
-          WM_PEDIDOS_PUNTUALES: "600000099829731"
+          # (WM_SOLO_PEDIDOS, separados por coma); 04 los factura a publico general con
+          # fecha del dia si nadie los facturo. Vacio: SO10177379 ya la facturo
+          # Finanzas (INV/2026/321453, 30-dic).
+          WM_PEDIDOS_PUNTUALES: ""
+          # 03 publica los CFDI de Walmart de estas SO sin cancelar nuestra factura:
+          # Finanzas ya la compenso con una NC timbrada (30-dic). Se puede dejar: 07
+          # tampoco las reporta como dobles.
+          WM_SO_CON_NC: "SO10154261,SO10184383,SO10191800,SO10208124,SO10208430,SO10213962,SO10215790,SO10247823,SO10250079,SO10250630,SO10102599,SO10145551"
           # 04: una peticion a Fenix sin atender (NUEVO) deja de detener la venta de
           # un mes ya cerrado cuando tiene mas de estas horas.
           WM_FENIX_NUEVO_HORAS: "24"
