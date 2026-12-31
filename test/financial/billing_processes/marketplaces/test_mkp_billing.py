@@ -707,7 +707,7 @@ class Revision(Caso):
         self.assertEqual([c for c in self.odoo.llamadas if c[1] in escrituras], [])
         self.correr()
         self.assertEqual((self.estado(), self.odoo.moves), ('LISTA_PREVIA', {}))
-        self.correr(MKP_APROBAR_LISTA='1')
+        self.correr(MKP_APROBAR_LISTA='1', MKP_ORDER_IDS='1')
         self.assertEqual((self.estado(), self.unica()['invoice_date']), ('ODOO_INVOICED', '2026-12-24'))
 
 
@@ -908,7 +908,7 @@ class RevisionDelPR(Caso):
         self.odoo.so['SO1']['invoice_status'] = 'to invoice'
         self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01')
         self.assertEqual(self.estado('1'), 'LISTA_PREVIA')
-        self.correr(MKP_APROBAR_LISTA='1')
+        self.correr(MKP_APROBAR_LISTA='1', MKP_ORDER_IDS='1')
         self.assertEqual(self.estado('1'), 'ODOO_INVOICED')
         self.assertEqual(self.estado('2'), 'ALREADY_ODOO_INVOICED')
 
@@ -916,7 +916,7 @@ class RevisionDelPR(Caso):
         self.historico(1)
         self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01')
         self.odoo.fallar('account.move.create', RECHAZO)
-        self.correr(MKP_APROBAR_LISTA='1')
+        self.correr(MKP_APROBAR_LISTA='1', MKP_ORDER_IDS='1')
         self.assertEqual(self.estado(), 'ERROR')
         self.correr()
         self.assertEqual(self.estado(), 'ODOO_INVOICED')
@@ -1026,6 +1026,68 @@ class RevisionDelPR(Caso):
         self.correr()
         self.assertEqual((self.estado(), self.odoo.moves), ('TOTAL_DIFF', {}))
         self.assertIn('SIN_IVA', self.db.fila('1')['error_log'])
+
+
+class CierreAnual(Caso):
+    """Cierre 2026 (31-dic): facturas por orden con ref NCCIERRE:<clave>:<orden>, sin
+    liga a la SO y sin UUID propio (el CFDI es el global)."""
+
+    def cierre(self, orden, so, state='posted', clave='FV-TIKTOK-2026-07'):
+        self.odoo.sig += 1
+        self.odoo.moves[self.odoo.sig] = {
+            'id': self.odoo.sig, 'name': f'INV/{self.odoo.sig}', 'state': state,
+            'ref': f'NCCIERRE:{clave}:{orden}', 'invoice_origin': so, 'move_type': 'out_invoice',
+            'amount_total': 100, 'amount_untaxed': 100, 'amount_tax': 0, 'payment_state': 'not_paid',
+            'invoice_date': '2026-12-31', 'write_date': '2026-12-31 10:00:00', 'l10n_mx_edi_cfdi_uuid': False,
+            'cxc': '105.01.011', 'impuestos': [14], 'vals': {}}
+        return self.odoo.sig
+
+    def lista(self, n=3):
+        for i in range(1, n + 1):
+            self.odoo.orden(f'SO{i}', [100])
+            self.venta(str(i), 100, f'SO{i}', fecha='2026-07-10 10:00:00')
+        self.correr(MKP_SOLO_LISTA='1', MKP_START_DATE='2026-04-01')
+        self.assertEqual({self.estado(str(i)) for i in range(1, n + 1)}, {'LISTA_PREVIA'})
+
+    def test_aprobar_lista_sin_ordenes_aborta_en_produccion(self):
+        with self.assertRaises(Exception) as e:
+            cargar('TIKTOK', MKP_APROBAR_LISTA='1')
+        self.assertIn('MKP_ORDER_IDS', str(e.exception))
+
+    def test_aprobar_solo_factura_las_ordenes_dadas(self):
+        self.lista()
+        self.correr(MKP_APROBAR_LISTA='1', MKP_ORDER_IDS='2')
+        self.assertEqual([self.estado(str(i)) for i in (1, 2, 3)], ['LISTA_PREVIA', 'ODOO_INVOICED', 'LISTA_PREVIA'])
+
+    def test_lo_que_facturo_el_cierre_no_se_vuelve_a_facturar(self):
+        """La lista se armo antes del cierre; al aprobarla, el cierre ya las facturo."""
+        self.lista()
+        self.cierre('1', 'SO1')
+        self.cierre('2', 'SO99')            # el cierre uso otra SO de la orden
+        self.correr(MKP_APROBAR_LISTA='1', MKP_ORDER_IDS='1,2,3')
+        self.assertEqual([self.estado(str(i)) for i in (1, 2, 3)],
+                         ['ALREADY_ODOO_INVOICED', 'ALREADY_ODOO_INVOICED', 'ODOO_INVOICED'])
+        self.assertIn('Facturada en el cierre 2026', self.db.fila('2')['error_log'])
+        self.assertEqual(len(self.con_cfdi()), 1)
+
+    def test_otra_orden_o_cancelada_no_cuentan(self):
+        self.lista(1)
+        self.cierre('11', 'SO11')           # la ref termina en :11, no en :1
+        self.cierre('1', 'SO1', state='cancel')
+        self.correr(MKP_APROBAR_LISTA='1', MKP_ORDER_IDS='1')
+        self.assertEqual(self.estado('1'), 'ODOO_INVOICED')
+
+    def test_no_se_timbra_si_el_cierre_ya_la_facturo(self):
+        self.odoo.orden('SO1', [100])
+        self.venta('1', 100, 'SO1')
+        self.odoo.fallar(SEND, RECHAZO)
+        self.correr()
+        self.assertEqual(self.estado(), 'TIMBRADO_PENDIENTE')
+        self.cierre('1', 'SO99')
+        self.correr()
+        self.assertEqual(self.estado(), 'TIMBRADO_PENDIENTE')
+        self.assertIn('NO_TIMBRAR', self.db.fila('1')['error_log'])
+        self.assertEqual(self.con_cfdi(), [])
 
 
 class Fuentes(unittest.TestCase):

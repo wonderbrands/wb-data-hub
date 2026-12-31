@@ -74,14 +74,16 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 - **Horario:** diario a las 07:30 CDMX; los días 1 a 3, también a las 13:30.
 - **Ventana:** desde el día 1 del mes anterior, más las órdenes abiertas de cualquier fecha.
 - **Exclusión mutua:** `concurrency: limit 1, behavior: FAIL`, sin retry.
-- **Corrida manual:** inputs `start_date`, `end_date`, `max_facturas` (tope de CFDI **por fuente**: con 3, hasta 9 en total; cuenta también los reintentos de timbrado), `barrido` y `reintentar_errores`.
+- **Corrida manual:** inputs `start_date`, `end_date`, `max_facturas` (tope de CFDI **por fuente**: con 3, hasta 9 en total; cuenta también los reintentos de timbrado), `barrido`, `reintentar_errores` y `order_ids` (limita la corrida a esas órdenes).
 - **Reporte:** cada corrida deja en sus salidas `reporte_tiktok.csv`, `reporte_coppel.csv` y `reporte_muestras.csv`, con una fila por orden revisada: decisión, factura, fecha de venta y de factura, total, lo pagado y el motivo.
 - **Histórico (corrida única, Finanzas 15-dic):**
   1. Correr a mano con `solo_lista` = sí y `start_date` = `2026-04-01`. Hace todas las validaciones, pero no confirma SO ni factura. Lo anterior a la ventana normal queda en `LISTA_PREVIA` y en los CSV. Una venta solo se descarta por facturada si su factura tiene CFDI en Odoo; el registro dice cuántas saca por mes (`[DESCARTE]`, Finanzas 24-dic). Las publicadas sin CFDI quedan en `FACTURA_SIN_TIMBRE`: al cancelarlas en Odoo, la siguiente revisión las pasa a `LISTA_PREVIA`.
   2. Mandar los CSV a Finanzas. Lo que Finanzas rechace se pasa a mano a otro estado.
-  3. Con el OK, correr a mano con `aprobar_lista` = sí. Las `LISTA_PREVIA` vuelven a `PENDING` y se facturan con fecha del día, con las mismas validaciones.
+  3. Con el OK, correr a mano con `aprobar_lista` = sí y en `order_ids` las órdenes aprobadas, separadas por coma (TikTok y Coppel: número de orden; muestras: la SO). Esas `LISTA_PREVIA` vuelven a `PENDING` y se facturan con fecha del día, con las mismas validaciones. El mismo `order_ids` llega a las tres fuentes; cada una toma solo las suyas.
 
-  **Nada anterior a la ventana normal se factura sin aprobación.** La marca va en `raw_json.aprobada` y sobrevive a las corridas: `VENTANA` si la orden se sembró a tiempo, `FINANZAS` si pasó por `aprobar_lista`. Si la corrida diaria encuentra una venta histórica sin marca, la valida y la deja en `LISTA_PREVIA`. `aprobar_lista` aprueba todo lo que esté en ese estado: revisar antes que la lista sea la que Finanzas autorizó.
+  **Nada anterior a la ventana normal se factura sin aprobación.** La marca va en `raw_json.aprobada` y sobrevive a las corridas: `VENTANA` si la orden se sembró a tiempo, `FINANZAS` si pasó por `aprobar_lista`. Si la corrida diaria encuentra una venta histórica sin marca, la valida y la deja en `LISTA_PREVIA`. **En producción `aprobar_lista` sin `order_ids` aborta** (31-dic-2026): sin lista aprobaría toda la `LISTA_PREVIA`, y en ese momento el cierre ya había facturado 1,228 de esas ventas.
+
+  **Facturas del cierre 2026.** Los Grupos 3 y 5 del cierre facturaron ventas de TikTok y Coppel con una factura por orden, `ref` = `NCCIERRE:<clave>:<orden>`, timbradas en un CFDI global. No están ligadas a la SO (`invoice_ids`), su `invoice_origin` puede ser otra SO de la orden y no traen UUID propio. El flujo las busca por la orden en la `ref` y las cuenta como facturadas (`ALREADY_ODOO_INVOICED`, "Facturada en el cierre 2026"), en el descarte por bloques y en la revalidación antes de crear o timbrar.
 
   El flujo diario no factura las `LISTA_PREVIA`. Las SO de Odoo 15 (1 a 16 de abril) no existen en Odoo 18 y quedan en `NO_SO_IN_ODOO`.
 - **Secrets:**

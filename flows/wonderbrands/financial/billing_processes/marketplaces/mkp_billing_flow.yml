@@ -46,10 +46,16 @@ inputs:
     type: BOOL
     defaults: false
     displayName: "Solo lista (revisión): valida todo y deja el CSV, sin facturar ni confirmar SO"
+  # aprobar_lista exige order_ids: sin lista aprobaría toda la LISTA_PREVIA, y el
+  # 31-dic-2026 el cierre ya había facturado 1,228 de esas ventas.
   - id: aprobar_lista
     type: BOOL
     defaults: false
-    displayName: "Aprobar lista: factura TODO lo que está en LISTA_PREVIA (solo con OK de Finanzas)"
+    displayName: "Aprobar lista: factura las LISTA_PREVIA de order_ids (solo con OK de Finanzas)"
+  - id: order_ids
+    type: STRING
+    required: false
+    displayName: "Órdenes separadas por coma (TikTok/Coppel: número de orden; muestras: SO). Vacío = todas"
   - id: reintentar_errores
     type: BOOL
     defaults: false
@@ -110,6 +116,7 @@ tasks:
           MKP_BARRIDO: "{{ inputs.barrido ? '1' : '0' }}"
           MKP_SOLO_LISTA: "{{ inputs.solo_lista ? '1' : '0' }}"
           MKP_APROBAR_LISTA: "{{ inputs.aprobar_lista ? '1' : '0' }}"
+          MKP_ORDER_IDS: "{{ inputs.order_ids ?? '' }}"
           MKP_REINTENTAR_ERRORES: "{{ inputs.reintentar_errores ? '1' : '0' }}"
           # Impuesto de las facturas: id 39 "IVA(16% incluido) VENTAS" (Finanzas,
           # 15-dic). El script valida sus propiedades y no factura si no cuadran.

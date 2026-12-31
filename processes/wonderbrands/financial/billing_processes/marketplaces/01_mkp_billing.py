@@ -31,7 +31,9 @@ QUE HACE
                como facturada: se timbra solo si es de este proceso (impuesto con
                precio incluido) y por el total correcto; las del 1a1 se reportan,
                FACTURA_SIN_TIMBRE. Se buscan las facturas de TODAS las SO de la
-               orden, tambien las canceladas.
+               orden, tambien las canceladas. Tambien cuentan las del cierre 2026
+               (ref NCCIERRE:<clave>:<orden>, Grupos 3 y 5): no estan ligadas a la
+               SO y su CFDI es el de la factura global.
             4. Reembolso del 100% decidido y SIN salida en Odoo -> no se
                factura (REEMBOLSADA_SIN_FACTURA, se reevalua). Con salida se
                factura y la NC sale por devoluciones.
@@ -86,6 +88,8 @@ BLINDAJES (incidente del 26-jul-2026)
      otra factura y que no se haya cancelado o reembolsado.
  11. Una venta anterior a la ventana normal solo se factura con la marca
      raw_json.aprobada: 'VENTANA' (se sembro a tiempo) o 'FINANZAS' (aprobar_lista).
+     En produccion aprobar_lista exige MKP_ORDER_IDS: sin lista aprobaria TODA la
+     LISTA_PREVIA (31-dic-2026: 1,228 de esas ventas ya las facturo el cierre).
 
 
 ===============================================================================
@@ -124,7 +128,8 @@ ESTADOS EN finance.mkp_billing_{staging|prod}
 Uso:
   MKP=TIKTOK MKP_ENTORNO=staging python 01_mkp_billing.py
   Variables: MKP_START_DATE, MKP_END_DATE (AAAA-MM-DD, fin exclusivo),
-  MKP_ORDER_IDS (alcance de pruebas), MKP_MAX_FACTURAS (staging 10 por defecto),
+  MKP_ORDER_IDS (alcance: pruebas, o las ordenes que se aprueban de la lista),
+  MKP_MAX_FACTURAS (staging 10 por defecto),
   MKP_HOY (solo staging: simula el dia de la corrida, ej. '2026-12-03 08:00').
 """
 
@@ -231,6 +236,12 @@ REABRIBLES = tuple(s for s in REFRESCABLES if s not in ('ERROR', 'LISTA_PREVIA')
 APROBAR_LISTA = os.getenv('MKP_APROBAR_LISTA', '0') == '1'
 if SOLO_LISTA and APROBAR_LISTA:
     raise Exception("MKP_SOLO_LISTA y MKP_APROBAR_LISTA no van juntas.")
+if APROBAR_LISTA and ENTORNO == 'prod' and not ORDER_IDS:
+    raise Exception("En produccion MKP_APROBAR_LISTA exige MKP_ORDER_IDS con las ordenes aprobadas: "
+                    "sin lista se aprobaria toda la LISTA_PREVIA, tambien lo que ya facturo el cierre.")
+# Facturas del cierre 2026 (Grupos 3 y 5): una por orden, ref NCCIERRE:<clave>:<orden>,
+# sin liga a la SO (invoice_ids no las ve) y timbradas en un CFDI global.
+REF_CIERRE = 'NCCIERRE:'
 # Inicio de la ventana normal (dia 1 del mes anterior). Una venta anterior solo se
 # factura si esta aprobada (ver aprobada()); si no, queda en LISTA_PREVIA, la
 # encuentre la corrida de revision o la diaria.
@@ -592,13 +603,33 @@ def facturas_existentes(odoo, so_name, so):
     return filas
 
 
-def facturas_de_la_orden(odoo, sos):
-    """Facturas vivas de todas las SO de la orden. Yuju a veces cancela la SO y crea
-    otra: el CFDI de la cancelada tambien factura esta venta."""
+def facturas_cierre(odoo, ordenes):
+    """{orden: [facturas]} del cierre 2026: ref NCCIERRE:<clave>:<orden>. Su
+    invoice_origin puede ser otra SO de la orden, por eso se buscan por la ref."""
+    ordenes = sorted({o for o in ordenes if o})
+    if not ordenes:
+        return {}
+    # El prefijo va aparte para que la base descarte rapido las demas facturas.
+    dominio = [('move_type', '=', 'out_invoice'), ('state', '!=', 'cancel'), ('ref', '=like', f'{REF_CIERRE}%')]
+    dominio += ['|'] * (len(ordenes) - 1) + [('ref', '=like', f'{REF_CIERRE}%:{o}') for o in ordenes]
+    por_orden = {}
+    for f in odoo.execute_kw('account.move', 'search_read', [dominio],
+                             {'fields': CAMPOS_FACTURA, 'order': 'id asc'}):
+        orden = (f['ref'] or '').rsplit(':', 1)[-1]
+        if orden in ordenes:
+            por_orden.setdefault(orden, []).append(f)
+    return por_orden
+
+
+def facturas_de_la_orden(odoo, sos, orden=None):
+    """Facturas vivas de todas las SO de la orden, mas las del cierre 2026. Yuju a
+    veces cancela la SO y crea otra: el CFDI de la cancelada tambien factura esta venta."""
     filas = {}
     for so in sos:
         for f in facturas_existentes(odoo, so['name'], so):
             filas[f['id']] = f
+    for f in facturas_cierre(odoo, [orden]).get(orden, []):
+        filas[f['id']] = f
     return [filas[i] for i in sorted(filas)]
 
 
@@ -638,10 +669,18 @@ def clasificar_previas(existentes, cuentas, raw, propias):
                              timbran aqui: llevan el IVA directo a cobrado y su
                              total puede no ser lo que pago el cliente
       BORRADOR_EN_ODOO       solo hay borradores
-    En staging nada se timbra: una publicada cuenta como factura."""
+    En staging nada se timbra: una publicada cuenta como factura. Una del cierre
+    2026 (NCCIERRE:) cuenta aunque no traiga UUID: su CFDI es el global."""
     nombres = ', '.join(str(f['name'] or f"borrador {f['id']}") for f in existentes)
     referencia, cxc_codigo = a_float(raw.get('referencia')), cxc_de_orden(raw)
     publicadas = [f for f in existentes if f['state'] == 'posted']
+    cierre = [f for f in publicadas if (f.get('ref') or '').startswith(REF_CIERRE)]
+    if cierre:
+        detalle = ', '.join(f"{f['name']} ({f['ref']})" for f in cierre)
+        nota = f"Facturada en el cierre 2026: {detalle}"
+        if len(existentes) > len(cierre):
+            nota += f" | MAS_DE_UNA_FACTURA: {nombres}"
+        return 'ALREADY_ODOO_INVOICED', nota
     if not publicadas:
         return 'BORRADOR_EN_ODOO', f"Tiene un borrador que no es de este proceso: {nombres}. " \
                                    f"Publicarlo o borrarlo; no se crea otra factura"
@@ -982,12 +1021,20 @@ def descartar_en_bloque(odoo, db_conn, records, ctx, stats):
             {'fields': CAMPOS_FACTURA, 'order': 'id asc'})} if ids else {}
         cuentas = cxc_de_facturas(odoo, list(moves)) if moves else {}
         propias = facturas_propias(odoo, list(moves.values()), ctx)
+        # Las del cierre 2026 no estan en invoice_ids: se buscan por la orden en la ref.
+        cierre = facturas_cierre(odoo, [r['mkp_order_id'] for r in lote if r['status'] != 'TIMBRADO_PENDIENTE'])
         for r in lote:
             so = sos.get(r['odoo_so_name'])
+            so_name = so['name'] if so else (r['odoo_so_name'] or '-')
             raw = json.loads(r['raw_json']) if r.get('raw_json') else {}
             previas = [moves[f] for f in sorted(so['invoice_ids']) if f in moves] if so else []
+            del_cierre = [f for f in cierre.get(r['mkp_order_id'], []) if f['id'] not in moves]
             status = nota = None
-            if r['status'] == 'TIMBRADO_PENDIENTE' or not so or len(raw.get('sos') or []) > 1:
+            if r['status'] == 'TIMBRADO_PENDIENTE':
+                pass
+            elif del_cierre:
+                status, nota = clasificar_previas(previas + del_cierre, cuentas, raw, propias)
+            elif not so or len(raw.get('sos') or []) > 1:
                 pass
             elif previas:
                 status, nota = clasificar_previas(previas, cuentas, raw, propias)
@@ -999,8 +1046,8 @@ def descartar_en_bloque(odoo, db_conn, records, ctx, stats):
                 continue
             update_control(db_conn, r['id'], status, error_log=nota)
             stats['estados'][status] = stats['estados'].get(status, 0) + 1
-            stats['detalle'].setdefault(status, []).append(f"{r['mkp_order_id']} | {so['name']} | {nota}")
-            contar_previa(stats, so['name'], nota)
+            stats['detalle'].setdefault(status, []).append(f"{r['mkp_order_id']} | {so_name} | {nota}")
+            contar_previa(stats, so_name, nota)
             stats['filas'].append(fila_csv(r, raw, status, nota))
             mes = str(raw.get('fecha_venta') or 'sin fecha')[:7]
             por_mes[(mes, status)] = por_mes.get((mes, status), 0) + 1
@@ -1050,7 +1097,7 @@ def reabrir_canceladas(odoo, db_conn):
         r = cerradas[nombre]
         order_id = None if MARKETPLACE == 'MUESTRAS' else r['mkp_order_id']
         sos = buscar_sos(odoo, [nombre], order_id)
-        if not sos or facturas_de_la_orden(odoo, sos):
+        if not sos or facturas_de_la_orden(odoo, sos, r['mkp_order_id']):
             continue
         canceladas = odoo.execute_kw('account.move', 'search_read', [[
             ('invoice_origin', '=', nombre), ('move_type', '=', 'out_invoice'), ('state', '=', 'cancel')]],
@@ -1104,7 +1151,7 @@ def motivo_para_no_timbrar(odoo, db_conn, record, raw, inv_id, stats):
     so, sos = sos_de_la_orden(odoo, record, raw)
     if not so:
         return f"la SO {record['odoo_so_name']} ya no existe en Odoo"
-    otras = [f for f in facturas_de_la_orden(odoo, sos) if f['id'] != inv_id]
+    otras = [f for f in facturas_de_la_orden(odoo, sos, record['mkp_order_id']) if f['id'] != inv_id]
     if otras:
         return f"la orden ya tiene otra factura ({', '.join(str(f['name'] or f['id']) for f in otras)})"
     if raw.get('precio_simbolico'):
@@ -1219,13 +1266,13 @@ def procesar(odoo, db_conn, record, ctx, stats):
 
     # --- Re-validacion FAIL-CLOSED: ya hay factura viva? ---
     try:
-        existentes = facturas_de_la_orden(odoo, sos)
+        existentes = facturas_de_la_orden(odoo, sos, oid)
         propias = facturas_propias(odoo, existentes, ctx)
         borradores = [f['id'] for f in existentes if f['state'] == 'draft' and f['id'] in propias]
         if borradores and not revision:
             for i in borradores:
                 log.warning(f"{so_name}: borrador {i} de una corrida cortada. {descartar_borrador(odoo, i)}")
-            existentes = facturas_de_la_orden(odoo, sos)
+            existentes = facturas_de_la_orden(odoo, sos, oid)
     except Exception as e:
         return cerrar('ERROR', f'No se pudo re-validar duplicidad: {e}')
     if existentes:
