@@ -12,7 +12,7 @@
 | `03_loader_wm_credit_notes.py` | Crea, publica y timbra la NC, sin conciliar | Odoo y MySQL |
 | `04_conciliacion_wm_nc.py` | Concilia la NC con su factura si Walmart no pagó la venta, o con el reverso del cobro si la pagó (apagado, ver abajo) | Odoo y MySQL |
 | `05_retornos_wm.py` | Reclasifica el producto que regresó y cierra la 107.06.001. Reporta lo que salió, regresó y sigue sin factura | Odoo |
-| `test_nc_wm.py` (solo en `test/`) | 44 pruebas, con Odoo y MySQL simulados | — |
+| `test_nc_wm.py` (solo en `test/`) | 47 pruebas, con Odoo y MySQL simulados | — |
 | `flows/…/walmart/wm_credit_notes_flow.yml` | Flujo, encadenado al término de `wm_billing_flow` | — |
 | `migrations/001_…sql` (solo en `test/`) | Agrega `WM_RETURN` a `mkp_refunds_*.source_event` | Aplicada en staging (17-dic) y prod (23-dic) |
 
@@ -152,6 +152,7 @@ Detalle de la corrida en seco (abril a diciembre, sin las 67 ya creadas):
 | 57 NC manuales sin SO | Identificadas; ninguna es de una devolución | `NC_MANUALES_REVISADAS`: solo detienen las creadas después del 23-dic |
 | SO10094841 | Walmart ya timbró FE-1 a FE-5 | `NC_DE_OTROS`: no se emite. Falta importarlas en WMNC |
 | SO10250722 | La emite Finanzas | `NC_DE_OTROS` |
+| SO10437090 | `RDEV/2026/03697` corrige `INV/2026/333123` y no es la devolución | `NC_CORRECCION`: ni esa NC ni esa factura cuentan; la NC de la devolución va contra FI-4916 o FI-4917 |
 | Pedido 600000142740216 (SO10405061 y SO10405370) | La devolución es de SO10405370 | `SO_DE_PEDIDO` |
 
 **Quién emite cada NC.** El cierre fiscal (Grupo 1) emite, agrupadas, las devoluciones hasta noviembre de su base; incluye 59 que Walmart completó en diciembre. El flujo emite las otras de diciembre y 11 anteriores que faltaron en el Grupo 1. **Antes de emitir diciembre completo hay que marcar las 59 con `NC_CIERRE_2026`** en `mkp_refunds_prod`; si no, el flujo las emitiría otra vez.

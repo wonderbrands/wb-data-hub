@@ -480,6 +480,28 @@ class Retornos(unittest.TestCase):
         self.assertEqual(self.sin_nc([{'state': 'draft'}]), ([], [('ESPERA_FACTURA', 'WH/DEV/1')]))
 
 
+class Correccion(unittest.TestCase):
+    """SO10437090: RDEV/2026/03697 corrige INV/2026/333123; la devolucion va contra una FI."""
+    def quitar(self, nombre, relacion='01|FG', con_corregida=True):
+        facturas = {1: {'id': 1, 'name': 'FI-4916', 'amount_total': 1899.0, 'l10n_mx_edi_cfdi_uuid': 'F1'},
+                    2: {'id': 2, 'name': 'FI-4917', 'amount_total': 1899.0, 'l10n_mx_edi_cfdi_uuid': 'F2'}}
+        if con_corregida:
+            facturas[3] = {'id': 3, 'name': 'INV/2026/333123', 'amount_total': 1899.0, 'l10n_mx_edi_cfdi_uuid': 'FG'}
+        nc = {'name': nombre, 'ref': 'NCCIERRE:X', 'reversed_entry_id': False, 'amount_total': 1899.0,
+              'l10n_mx_edi_cfdi_origin': relacion}
+        return len(m03.quitar_revertidas(facturas, [nc])), sorted(facturas)
+
+    def test_la_correccion_y_su_factura_no_cuentan(self):
+        self.assertEqual(self.quitar('RDEV/2026/03697'), (0, [1, 2]))
+        self.assertEqual(self.quitar('RDEV/2026/03697', con_corregida=False), (0, [1, 2]))
+
+    def test_si_la_nc_va_contra_otra_factura_detiene(self):
+        self.assertEqual(self.quitar('RDEV/2026/03697', relacion='01|F1'), (1, [1, 2, 3]))
+
+    def test_cualquier_otra_nc_sigue_deteniendo(self):
+        self.assertEqual(self.quitar('RDEV/2026/09999'), (1, [1, 2, 3]))
+
+
 class RespuestaDeFinanzas(unittest.TestCase):
     """Correo de Jero del 30-dic-2026."""
     def test_nc_de_otros_no_se_emite(self):

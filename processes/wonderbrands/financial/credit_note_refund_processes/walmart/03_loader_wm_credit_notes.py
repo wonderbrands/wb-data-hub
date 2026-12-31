@@ -100,7 +100,7 @@ from datetime import datetime, timedelta
 
 from _wm_nc_common import (TBL_REFUNDS, NC_PREFIX, DRY_RUN, EMITIR_DESDE, ORDER_IDS,
                            ACCOUNT_CXC_NACIONALES, ACCOUNT_DEV_TRANSITO,
-                           NC_DE_OTROS, REEVALUABLES, leer, causa_corta, resumen_por_clave)
+                           NC_CORRECCION, NC_DE_OTROS, REEVALUABLES, leer, causa_corta, resumen_por_clave)
 import _sat_descarga as sat
 from _wm_common import (
     ENTORNO, MARKETPLACE, MKP_FENIX, TBL_BILLING, DO_STAMPING, ODOO_URL, ACCOUNT_WALMART_CXC, JOURNAL_WALMART_CODE,
@@ -388,6 +388,11 @@ def quitar_revertidas(facturas, ncs):
     for nc in ncs:
         if es_nuestra(nc):
             continue
+        if nc['name'] in NC_CORRECCION:
+            corregida = next((f for f in facturas.values() if f['name'] == NC_CORRECCION[nc['name']]), None)
+            if not corregida or es_contra(nc, corregida):
+                revertidas |= {corregida['id']} if corregida else set()
+                continue
         origen = nc['reversed_entry_id'][0] if nc['reversed_entry_id'] else None
         f = facturas.get(origen)
         if f and a_float(nc['amount_total']) >= a_float(f['amount_total']) - TOLERANCIA_TOTAL:

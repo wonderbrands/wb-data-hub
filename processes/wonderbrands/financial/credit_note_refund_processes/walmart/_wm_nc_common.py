@@ -68,6 +68,10 @@ NC_DE_OTROS = {
     'SO10094841': 'NC_DE_WALMART: Walmart ya timbro FE-1 a FE-5 (20-jul); se importan en WMNC, no se emiten otras',
     'SO10250722': 'NC_DE_FINANZAS: Finanzas corrige la factura (FI-3679) y emite su NC',
 }
+# NC que corrige una factura de mas y no una devolucion: {NC: factura que corrige}.
+# Ni la NC ni esa factura cuentan para la devolucion de la SO.
+# SO10437090: el cierre fiscal facturo una pieza que la SO no tiene.
+NC_CORRECCION = {'RDEV/2026/03697': 'INV/2026/333123'}
 # Pedido partido en dos SO que la orden de compra no distingue: la SO de la devolucion.
 SO_DE_PEDIDO = {'600000142740216': 'SO10405370'}
 
