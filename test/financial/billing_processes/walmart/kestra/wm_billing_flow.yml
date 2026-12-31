@@ -133,10 +133,18 @@ tasks:
           # 07: regla de saneamiento de dobles de Finanzas (14-dic), vigente
           # hasta el cierre de 2026. Despues 07 solo reporta (2027: otra regla).
           WM_DOBLES_AUTO_HASTA: "2026-12-31"
-          # 03 toma primero estas SO: se quedaron sin soporte el 23-dic (factura a
-          # publico general cancelada y CFDI de Walmart en borrador). Vaciar cuando
-          # FI-3075, FI-3076, FI-3078 y FI-3281 esten publicadas.
-          WM_SO_PRIMERO: "SO10098173,SO10146639"
+          # 03 toma primero estas SO (coma). Vacio: FI-3075, FI-3076, FI-3078 y
+          # FI-3281 (SO10098173 y SO10146639) se publicaron el 24-dic.
+          WM_SO_PRIMERO: ""
+          # Pedidos de Walmart fuera de la ventana que 01 revisa en una pasada aparte
+          # (WM_SOLO_PEDIDOS, separados por coma); 04 los factura a publico general con
+          # fecha del dia si nadie los facturo. Vacio: SO10177379 ya la facturo
+          # Finanzas (INV/2026/321453, 30-dic).
+          WM_PEDIDOS_PUNTUALES: ""
+          # 03 publica los CFDI de Walmart de estas SO sin cancelar nuestra factura:
+          # Finanzas ya la compenso con una NC timbrada (30-dic). Se puede dejar: 07
+          # tampoco las reporta como dobles.
+          WM_SO_CON_NC: "SO10154261,SO10184383,SO10191800,SO10208124,SO10208430,SO10213962,SO10215790,SO10247823,SO10250079,SO10250630,SO10102599,SO10145551"
           # 04: una peticion a Fenix sin atender (NUEVO) deja de detener la venta de
           # un mes ya cerrado cuando tiene mas de estas horas.
           WM_FENIX_NUEVO_HORAS: "24"
@@ -157,10 +165,15 @@ tasks:
           # Segunda pasada: convierte en filas <orden>:<UUID> lo que 02 acaba
           # de ligar, para que 03 lo replique en esta misma corrida.
           - python {{ vars.scripts }}/01_wm_miner.py
+          - |
+            if [ -n "$WM_PEDIDOS_PUNTUALES" ]; then
+              WM_SOLO_PEDIDOS="$WM_PEDIDOS_PUNTUALES" python {{ vars.scripts }}/01_wm_miner.py
+            fi
           - python {{ vars.scripts }}/03_wm_loader_pull.py
-          # 07: dobles a publico general que cumplen a) a e) -> cancelar con
-          # motivo 02 e importar el CFDI de Walmart en la misma corrida. Escribe
-          # el correo solo si cancelo o importo algo. Un fallo no corta 04.
+          # 07: dobles a publico general que cumplen a) a e) -> PRIMERO publica el
+          # CFDI de Walmart y solo si quedo publicado pide la cancelacion con
+          # motivo 02 (Finanzas, 24-dic). Escribe el correo solo si cancelo o
+          # importo algo. Un fallo no corta 04.
           - python {{ vars.scripts }}/07_cancelar_dobles_pg.py --aplicar || echo "07 fallo; sigue 04"
           - |
             if [ "{{ inputs.emitir_wb }}" = "true" ]; then

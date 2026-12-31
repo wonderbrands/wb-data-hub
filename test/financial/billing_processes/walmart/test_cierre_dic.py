@@ -252,6 +252,8 @@ class Odoo:
             v = r.get(campo)
             if isinstance(v, list) and v and op != 'in' and isinstance(val, (int, str)):
                 v = v[0]
+            if op == 'in' and isinstance(v, list) and len(v) == 2 and isinstance(v[1], str):
+                v = v[0]          # many2one: Odoo compara el id
             if op == '=':
                 return v == val
             if op == '!=':
@@ -768,7 +770,7 @@ class Dobles(Base):
 
     def nota(self, liga, state='posted'):
         self.odoo.nuevo('account.move', move_type='out_refund', state=state, name='RDEV/1', invoice_origin='SO1',
-                        reversed_entry_id=liga, ref='AUTONC:1:2:3')
+                        reversed_entry_id=liga, ref='AUTONC:1:2:3', partner_id=[PG, 'PG'])
 
     def test_con_nota_de_credito_no_se_cancela(self):
         for liga in ('la factura', 'sin liga'):
@@ -850,6 +852,167 @@ class Dobles(Base):
         self.hoy('2026-12-31 10:30:00')
         self.corre_07()
         self.assertFalse([t for t in self.slack if 'SOLO REPORTA' in t])
+
+
+class PublicarAntesDeCancelar(Base):
+    """Finanzas, 24-dic: el CFDI de Walmart se publica ANTES de pedir la
+    cancelacion de la factura a publico general (corrida del 23-dic)."""
+
+    def doble(self, piezas=1):
+        lin, k = self.pedido_wm(piezas=piezas, status='DOBLE_CFDI')
+        inv = self.odoo.factura('SO1', PG, lin, piezas, self.PRECIO * piezas, ref='AUTOINV:SO1', uuid='PG-1',
+                                nombre='INV/1')
+        return inv, k
+
+    def walm(self):
+        return [m for m in self.odoo.vivas('SO1') if m['ref'].startswith('AUTOINV:SO1:')]
+
+    def test_al_pedir_la_cancelacion_el_cfdi_ya_esta_publicado(self):
+        inv, k = self.doble(2)
+        visto = []
+        original = self.odoo.execute_kw
+
+        def execute_kw(modelo, metodo, args, kwargs=None, **x):
+            if metodo == 'button_request_cancel':
+                visto.append([m['state'] for m in self.walm()])
+            return original(modelo, metodo, args, kwargs, **x)
+        self.odoo.execute_kw = execute_kw
+        self.corre_07()
+        self.assertEqual(visto, [['posted', 'posted']])
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 2)
+        self.assertEqual(self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES')['status'], 'CANCELADA')
+
+    def test_si_no_se_publica_no_se_cancela(self):
+        inv, k = self.doble(1)
+        self.odoo.falla_post = ['Odoo no quiso publicar']
+        self.corre_07()
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.assertIsNone(self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES'))
+
+    def test_rechazo_del_pac_deja_los_dos_y_se_retoma(self):
+        """La venta nunca queda sin factura: si el PAC rechaza, quedan las dos
+        vivas y la siguiente corrida vuelve a pedir la cancelacion."""
+        inv, k = self.doble(1)
+        self.odoo.pac = 'rechaza'
+        self.corre_07()
+        self.assertEqual(self.estados(k), ['WM_LINKED'])
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.odoo.pac = 'cancela'
+        self.conciliadas.clear()
+        self.corre_07()
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'cancel')
+        self.assertEqual(self.conciliadas, [self.walm()[0]['id']])   # 205.06.003 contra la salida
+        self.corre_07()
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 2)
+
+    def test_agotada_se_publica_y_no_se_vuelve_a_pedir(self):
+        """Las 10 de julio y agosto (798 en tres corridas)."""
+        inv, k = self.doble(1)
+        self.db.poner('CANCELACION:INV/1', 'RECHAZADA', mkp='WALMART_DOBLES', odoo_so_name='SO1', retry_count=3,
+                      error_log='798')
+        self.corre_07()
+        self.assertEqual(self.estados(k), ['WM_LINKED'])
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.corre_07()
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+
+    def test_cancelada_a_mano_cierra_el_pendiente(self):
+        inv, k = self.doble(1)
+        self.odoo.pac = 'rechaza'
+        self.corre_07()
+        self.odoo._cancelar(inv)          # Finanzas la cancela a mano
+        self.corre_07()
+        self.assertEqual(self.db.fila('CANCELACION:INV/1', mkp='WALMART_DOBLES')['status'], 'CERRADA')
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 1)
+
+
+class FacturaConNotaDeCredito(Base):
+    """Finanzas, 30-dic: 12 ventas cuya factura a publico general ya tiene NC. Los
+    CFDI de Walmart se publican y nuestra factura no se cancela."""
+
+    def setUp(self):
+        super().setUp()
+        m03.SO_CON_NC = {'SO1'}
+        self.addCleanup(setattr, m03, 'SO_CON_NC', set())
+
+    def venta(self, cfdi=2, piezas=None, status='DOBLE_CFDI'):
+        piezas = piezas or cfdi
+        lin, k = self.pedido_wm(piezas=cfdi, status=status)
+        self.odoo.t['sale.order.line'][lin]['product_uom_qty'] = piezas
+        inv = self.odoo.factura('SO1', PG, lin, piezas, self.PRECIO * piezas, ref='AUTOINV:SO1', uuid='PG-1',
+                                nombre='INV/1')
+        return inv, k
+
+    def nc(self, liga=False, origen='SO1', state='posted', uuid='NC-1'):
+        self.odoo.nuevo('account.move', move_type='out_refund', state=state, name='RDEV/1', invoice_origin=origen,
+                        reversed_entry_id=[liga, 'INV/1'] if liga else False, ref='NC', partner_id=[PG, 'PG'],
+                        l10n_mx_edi_cfdi_uuid=uuid)
+
+    def corre(self):
+        m03.main()
+        self.corre_07()
+        self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
+
+    def test_se_publican_todos_y_la_nuestra_sigue(self):
+        inv, k = self.venta(2)
+        self.nc(liga=inv)
+        self.corre()
+        self.assertEqual(self.estados(k), ['WM_LINKED'] * 2)
+        self.assertEqual(self.odoo.t['account.move'][inv]['state'], 'posted')
+        self.assertFalse([t for t in self.slack if 'publico general vivas' in t])
+
+    def test_ya_conciliada_y_en_revision_de_linea(self):
+        """Al conciliar la NC la factura pasa a 'reversed' y 03 deja la fila en
+        WM_LINEA_REVISAR porque la SO ya figura facturada."""
+        inv, k = self.venta(1)
+        self.nc(liga=inv)
+        self.odoo.t['account.move'][inv]['payment_state'] = 'reversed'
+        m03.SO_CON_NC = set()
+        m03.main()
+        self.assertEqual(self.estados(k), ['WM_LINEA_REVISAR'])
+        m03.SO_CON_NC = {'SO1'}
+        self.corre()
+        self.assertEqual(self.estados(k), ['WM_LINKED'])
+
+    def test_nc_agrupada_que_cubre_una_pieza(self):
+        """SO10102599 y SO10145551: factura de 2 piezas, 1 CFDI de Walmart."""
+        inv, k = self.venta(1, piezas=2)
+        self.nc(origen='SO7, SO1, SO9')
+        self.corre()
+        self.assertEqual(self.estados(k), ['WM_LINKED'])
+        self.assertFalse([t for t in self.slack if 'publico general vivas' in t])
+
+    def test_sin_nc_timbrada_no_se_publica(self):
+        for caso in ('sin nc', 'borrador', 'sin uuid', 'de otra SO'):
+            with self.subTest(caso):
+                Base.setUp(self)
+                inv, k = self.venta(1)
+                if caso == 'borrador':
+                    self.nc(liga=inv, state='draft')
+                elif caso == 'sin uuid':
+                    self.nc(liga=inv, uuid=False)
+                elif caso == 'de otra SO':
+                    self.nc(origen='SO11, SO12')
+                m03.main()
+                self.assertEqual(self.estados(k), ['DOBLE_CFDI'])
+
+    def test_fuera_de_la_lista_no_cambia(self):
+        m03.SO_CON_NC = set()
+        inv, k = self.venta(1)
+        self.nc(origen='SO7, SO1')
+        self.corre()                                   # NC agrupada: 07 tampoco la cancela
+        self.assertEqual(self.estados(k), ['DOBLE_CFDI'])
+
+    def test_si_no_se_leen_las_nc_no_se_crea(self):
+        inv, k = self.venta(1)
+        original = m03.notas_credito
+        self.addCleanup(setattr, m03, 'notas_credito', original)
+        m03.notas_credito = lambda *a: 1 / 0
+        m03.main()
+        self.assertEqual(self.estados(k), ['ERROR'])
 
 
 class TimbradoFallido(Base):
@@ -1016,9 +1179,11 @@ class ReglaVencida(Base):
         self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
 
     def test_una_en_tramite_sigue_en_tramite(self):
+        """Ya pedida antes de vencer: el CFDI de Walmart se publica y la nuestra
+        sigue en tramite (primero publicar, despues cancelar)."""
         m = self.doble('cancel_requested')
         self.corre_07()
-        self.assertEqual((m['state'], self.estados(self.k)), ('posted', ['DOBLE_CFDI']))
+        self.assertEqual((m['state'], self.estados(self.k)), ('posted', ['WM_LINKED']))
         self.assertEqual(self.odoo.llamadas['account.move.button_request_cancel'], 0)
 
     def test_no_pide_ninguna_nueva(self):
