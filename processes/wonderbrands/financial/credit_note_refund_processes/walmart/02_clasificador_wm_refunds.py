@@ -36,7 +36,7 @@ import os
 import sys
 import logging
 
-from _wm_nc_common import (TBL_REFUNDS, EVENTO_CANCELADA, DRY_RUN, REEVALUABLES, leer, leer_en_lotes,
+from _wm_nc_common import (TBL_REFUNDS, EVENTO_CANCELADA, DRY_RUN, REEVALUABLES, SO_DE_PEDIDO, leer, leer_en_lotes,
                            resumen_por_clave)
 from _wm_common import MARKETPLACE, TEAM_WALMART, configurar_log, banner, get_db_connection, a_float
 
@@ -91,7 +91,8 @@ def clasificar(r, so_de, retornos):
     if not candidatas:
         c.update(status='NO_SO', motivo='SIN_SO: el pedido no tiene SO de Walmart en Odoo 18')
         return c
-    so, problema = elegir_so(candidatas, r['compra'])
+    fijada = [s for s in candidatas if s['name'] == SO_DE_PEDIDO.get(r['mkp_order_id'])]
+    so, problema = elegir_so(fijada or candidatas, r['compra'])
     if problema:
         c.update(status='ON_HOLD', motivo=problema)
         return c

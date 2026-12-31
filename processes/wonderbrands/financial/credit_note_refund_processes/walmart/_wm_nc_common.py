@@ -63,6 +63,14 @@ ACCOUNT_CXC_NACIONALES = '105.01.001'
 ACCOUNT_DEV_TRANSITO = '107.06.001'
 ACCOUNT_COSTO_VENTA = '501.01.001'
 
+# Finanzas, 30-dic-2026. Ventas cuya NC la emite alguien mas: el flujo no las toca.
+NC_DE_OTROS = {
+    'SO10094841': 'NC_DE_WALMART: Walmart ya timbro FE-1 a FE-5 (20-jul); se importan en WMNC, no se emiten otras',
+    'SO10250722': 'NC_DE_FINANZAS: Finanzas corrige la factura (FI-3679) y emite su NC',
+}
+# Pedido partido en dos SO que la orden de compra no distingue: la SO de la devolucion.
+SO_DE_PEDIDO = {'600000142740216': 'SO10405370'}
+
 REEVALUABLES = ('DETECTED', 'NO_SO', 'NO_INVOICE', 'ON_HOLD', 'CLASSIFIED')
 
 

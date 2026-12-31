@@ -10,9 +10,8 @@ description: |
   SIN conciliar; 04 la concilia con su factura si Walmart no va a pagar la
   venta, o con el reverso del cobro (102.03.008) cuando arranquen los cobros; 05 reclasifica el producto que regreso (205.06.003 -> 107.06.001).
 
-  Arranca al terminar wm_payments_flow, que a su vez corre tras wm_billing_flow
-  (10:30 CDMX): 03 ve las facturas y las cancelaciones de dobles del dia, y 04 los
-  cobros ya aplicados.
+  Arranca al terminar wm_billing_flow (10:30 CDMX): 03 ve las facturas y las
+  cancelaciones de dobles del dia.
 
 # =====================================================================
 # EXCLUSION MUTUA (incidente del 26-jul-2026: 549 dobles CFDI). 03 timbra.
@@ -23,7 +22,7 @@ concurrency:
   behavior: FAIL
 
 inputs:
-  # En true hasta que Finanzas apruebe la corrida en seco de produccion.
+  # A mano arranca en seco; el trigger emite en firme.
   - id: dry_run
     type: BOOL
     defaults: true
@@ -99,9 +98,11 @@ tasks:
           WM_NC_TIPO_C: "{{ inputs.tipo_c ?? '' }}"
           WM_NC_MINAR_DESDE: "2026-04-01"
           WM_NC_EMITIR_DESDE: "{{ inputs.emitir_desde }}"
-          # En 0 hasta que Finanzas responda (README, preguntas 1 y 2).
-          WM_NC_SOBRE_FI: "0"
-          WM_NC_SOBRE_GLOBAL: "0"
+          # Aprobadas por Finanzas el 30-dic-2026 (decisiones B y C).
+          WM_NC_SOBRE_FI: "1"
+          WM_NC_SOBRE_GLOBAL: "1"
+          # Retornos que pasan a la 107.06.001 aunque no haya NC (Finanzas, 30-dic).
+          WM_RET_DESDE: "2026-12-01"
           WM_NC_DIAS_SIN_PAGO: "60"
           # Primer corte (AAAA-MM-DD) que aplica el flujo de cobros. Vacio = 04
           # no hace reversos y las NC de ventas pagadas quedan abiertas.
@@ -116,21 +117,19 @@ tasks:
           - "*.csv"
 
 triggers:
-  # Despues de los cobros, no de la facturacion: 04 tiene que ver que facturas ya
-  # estan cobradas y los dos escriben en WMT. OJO: con wm_payments_flow apagado
-  # este trigger nunca se dispara (README, "Para encenderlo").
-  # when: solo si los cobros NO corrieron en seco. Lee la salida en_seco de
-  # wm_payments_flow; si no se puede evaluar, no se dispara.
-  - id: despues_de_wm_payments
+  # Con wm_payments_flow apagado, depende de la facturacion. Al encender los cobros
+  # hay que regresarlo a wm_payments_flow (README, "Para encenderlo", punto 5).
+  - id: despues_de_wm_billing
     type: io.kestra.plugin.core.trigger.Flow
-    disabled: true          # se enciende con la autorizacion de produccion
+    disabled: true          # se enciende cuando Finanzas valide el piloto
+    inputs:
+      dry_run: false
     states:
       - SUCCESS
       - WARNING
     dependsOn:
       - namespace: wonderbrands.financial.billing_processes.walmart
-        flowId: wm_payments_flow
-        when: "{{ execution.outputs.en_seco == 'false' }}"
+        flowId: wm_billing_flow
 
 errors:
   - id: slack_alert

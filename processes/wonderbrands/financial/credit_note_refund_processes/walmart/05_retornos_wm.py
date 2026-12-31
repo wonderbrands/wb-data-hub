@@ -1,7 +1,7 @@
 """
 05_retornos_wm.py
 -----------------
-RETORNO DEL PRODUCTO EN LAS NC TIPO B DE WALMART.
+RETORNO DEL PRODUCTO EN LAS DEVOLUCIONES DE WALMART.
 
 Cuando el producto regresa, el almacen ya hizo Dr Inventario / Cr 205.06.003.
 Aqui se reclasifica, con la fecha del retorno:
@@ -10,12 +10,13 @@ La 205.06.003 se concilia con el asiento del retorno (o con la factura, si el
 retorno ya se habia conciliado con la salida) y la 107.06.001 con la NC. Los
 asientos y las tolerancias son los de 11_loader_amz_retornos.py.
 
-DIFERENCIA CON AMAZON
-  Solo se revisan las SO que ya tienen una NC tipo B de 03. Asi un retorno cuya
-  devolucion quedo retenida (NC manual previa, doble CFDI...) no deja un abono
-  suelto en la 107.06.001. Es la regla "el AUTORET espera a la factura" (Jero,
-  9-dic-2026, F-133): si hay NC, hay factura; si no, el retorno se reintenta en
-  cada corrida y, pasado el plazo, sale como DESPACHO_SIN_FACTURAR.
+QUE RETORNOS (Jero, 30-dic-2026: exista o no la NC, como en MeLi y Amazon)
+  - Todos los de una SO con NC tipo B de 03.
+  - Ademas, los de cualquier SO del equipo Walmart hechos desde WM_RET_DESDE
+    (1-dic-2026; lo anterior no se toca). Si aun no hay NC, la 107.06.001 queda
+    abierta: asi se ve un retorno sin NC. Cuando 03 emite la NC, se concilian.
+  El AUTORET espera a la factura (Jero, 9-dic-2026, F-133): sin factura publicada
+  el retorno se reintenta en cada corrida y sale como ESPERA_FACTURA.
 
 CENTAVOS
   Residuo de hasta $1.00 en la 205.06.003 al conciliar contra la factura:
@@ -25,6 +26,8 @@ REPORTE  retornos_wm_pendientes_<fecha>.csv
   SIN_RETORNO       la NC tipo B espera el producto, con los dias que lleva
   RETORNO_PARCIAL   regreso menos de lo que acredita la NC (p. ej. una de las
                     dos cajas de un kit, SO10428447)
+  RETORNO_SIN_NC    reclasificado; la 107.06.001 espera la NC
+  ESPERA_FACTURA    el retorno llego y la SO no tiene factura publicada
   SIN_VALUACION     el retorno no genero asiento en la 205.06.003
   PERIODO_CERRADO   el retorno cae en un periodo cerrado
   AUTORET_SIN_CONTRAPARTIDA  el AUTORET se publico y su 205.06.003 sigue abierta: no
@@ -51,7 +54,7 @@ from _wm_nc_common import (TBL_REFUNDS, NC_PREFIX, DRY_RUN, ORDER_IDS, ACCOUNT_D
                            ACCOUNT_COSTO_VENTA, fecha_bloqueo, leer, resumen_por_clave)
 from _wm_common import (ENTORNO, MARKETPLACE, ACCOUNT_MERC_NO_ENVIADA, OdooModelProxy, configurar_log,
                         validar_entorno, banner, notify_slack, get_db_connection, get_account_id,
-                        ejecutar_sin_retorno, a_float, ahora_cdmx, lotes)
+                        get_team_walmart, facturas_existentes, ejecutar_sin_retorno, a_float, ahora_cdmx, lotes)
 
 configurar_log()
 log = logging.getLogger(__name__)
@@ -61,6 +64,7 @@ DIARIO_MISC = 'MISC'
 # La gracia de facturacion son 7 dias desde la compra; desde la devolucion sobra.
 DIAS_SIN_FACTURA = int(os.getenv('WM_NC_DIAS_SIN_FACTURA', '7'))
 TOLERANCIA_CENTAVOS = 1.00
+RET_DESDE = os.getenv('WM_RET_DESDE', '2026-12-01').strip()
 REPORTE_DIR = os.getenv('WM_REPORTE_DIR', os.path.dirname(os.path.abspath(__file__)))
 COLUMNAS = ['causa', 'so', 'pedido', 'nc', 'retorno', 'fecha', 'importe', 'dias']
 
@@ -202,6 +206,16 @@ def con_residuo(odoo, cfg, so, retorno):
         odoo, 'account.move.line', [('id', 'in', contra), ('reconciled', '=', False)], ['amount_residual']))
 
 
+def so_con_retorno(odoo):
+    """{SO: pedido} del equipo Walmart con un retorno hecho desde RET_DESDE.
+    date_done esta en UTC: el dia de CDMX empieza a las 06:00."""
+    ids = {p['sale_id'][0] for p in sr(odoo, 'stock.picking', [
+        ('sale_id.team_id', '=', get_team_walmart(odoo)), ('state', '=', 'done'),
+        ('location_id.usage', '=', 'customer'), ('date_done', '>=', f'{RET_DESDE} 06:00:00')], ['sale_id'])}
+    return {s['name']: s['channel_order_reference'] or '' for s in sr(
+        odoo, 'sale.order', [('id', 'in', list(ids))], ['name', 'channel_order_reference'])} if ids else {}
+
+
 def despachos_sin_facturar(odoo, filas, hoy):
     """Devoluciones sin NC, pasado el plazo, cuyo producto salio y regreso en Odoo y
     cuya SO no tiene ninguna factura publicada."""
@@ -260,14 +274,17 @@ def run():
         sin_factura = [f for f in sin_factura if f['pedido'] in ORDER_IDS]
     odoo = OdooModelProxy()
     pendientes = despachos_sin_facturar(odoo, sin_factura, hoy)
-    log.info(f"{len(filas)} NC tipo B | {len(pendientes)} despacho(s) sin facturar"
-             f"{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
-    if not filas:
-        escribir_pendientes(pendientes)
-        return
     por_so = {}
     for f in filas:
         por_so.setdefault(f['so'], []).append(f)
+    sin_nc = {so for so, pedido in so_con_retorno(odoo).items()
+              if so not in por_so and (not ORDER_IDS or pedido in ORDER_IDS)}
+    por_so.update({so: [] for so in sin_nc})
+    log.info(f"{len(filas)} NC tipo B | {len(sin_nc)} SO con retorno desde {RET_DESDE} y sin NC | "
+             f"{len(pendientes)} despacho(s) sin facturar{' | DRY_RUN: no se escribe' if DRY_RUN else ''}")
+    if not por_so:
+        escribir_pendientes(pendientes)
+        return
 
     venta = sr(odoo, 'res.company', [], ['sale_lock_date'], limit=1)[0]['sale_lock_date']
     cierre = max(fecha_bloqueo(odoo), str(venta or ''))
@@ -283,12 +300,22 @@ def run():
         acc[1] += importe
 
     for nombres in lotes(sorted(por_so), 200):
-        for so in sr(odoo, 'sale.order', [('name', 'in', nombres)], ['name', 'partner_id', 'channel_order_reference']):
+        for so in sr(odoo, 'sale.order', [('name', 'in', nombres)], ['name', 'partner_id', 'channel_order_reference',
+                                                                         'invoice_ids']):
             nc = ', '.join(sorted(f['nc'] or '' for f in por_so[so['name']]))
             base = {'so': so['name'], 'pedido': so['channel_order_reference'] or '', 'nc': nc}
             try:
                 retornos = sr(odoo, 'stock.picking', [('sale_id', '=', so['id']), ('state', '=', 'done'),
                                                       ('location_id.usage', '=', 'customer')], ['name', 'date_done'])
+                if so['name'] in sin_nc:
+                    retornos = [p for p in retornos if str(p['date_done']) >= f'{RET_DESDE} 06:00:00']
+                    if not any(f['state'] == 'posted' for f in facturas_existentes(
+                            odoo, so['name'], so, con_devoluciones=True)):
+                        for p in retornos:
+                            pendientes.append(dict(base, causa='ESPERA_FACTURA', retorno=p['name'], importe='',
+                                                   fecha=str(p['date_done'])[:10], dias=''))
+                            sumar('ESPERA_FACTURA')
+                        continue
                 hechos = {m['ref'] for m in sr(odoo, 'account.move', [
                     ('ref', 'in', [RET_PREFIX + p['name'] for p in retornos]), ('state', '=', 'posted')], ['ref'])} \
                     if retornos else set()
@@ -318,6 +345,17 @@ def run():
                         sumar(causa, abierto)
                     sumar('retornos retomados' if hecho else 'retornos reclasificados', importe)
                     log.info(f"{so['name']} {p['name']}: {texto} ({importe:,.2f})")
+                if so['name'] in sin_nc:
+                    abierto = round(sum(-a_float(l['amount_residual']) for l in sr(odoo, 'account.move.line', [
+                        ('move_id.ref', 'in', [RET_PREFIX + p['name'] for p in retornos]),
+                        ('account_id', '=', cfg['107']), ('reconciled', '=', False),
+                        ('parent_state', '=', 'posted')], ['amount_residual'])), 2)
+                    if abierto > 0.005:
+                        pendientes.append(dict(base, causa='RETORNO_SIN_NC', importe=abierto, dias='',
+                                               retorno=', '.join(p['name'] for p in retornos),
+                                               fecha=max(str(p['date_done'])[:10] for p in retornos)))
+                        sumar('RETORNO_SIN_NC', abierto)
+                    continue
                 queda = ligar_con_nc(odoo, cfg, so, [p['name'] for p in retornos])
                 sumar('SO con la NC cerrada en 107.06.001' if abs(queda) <= 0.005
                       else 'SO con saldo en 107.06.001', queda)

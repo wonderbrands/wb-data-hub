@@ -441,7 +441,7 @@ class Retornos(unittest.TestCase):
             ('account.move.line', 'search_read'): [{'credit': 100.0, 'date': '2026-12-05'}]})
         with patch.multiple(m05, DRY_RUN=False, ORDER_IDS=[], validar_entorno=lambda: None, get_db_connection=lambda: BD(),
                             leer=lambda db, sql, p: [fila] if "'B'" in sql else [], OdooModelProxy=lambda: odoo,
-                            despachos_sin_facturar=lambda *a: [], fecha_bloqueo=lambda o: '2026-03-31',
+                            despachos_sin_facturar=lambda *a: [], so_con_retorno=lambda o: {}, fecha_bloqueo=lambda o: '2026-03-31',
                             get_account_id=lambda *a: 1, por_reconciliar=lambda *a: set(),
                             reclasificar=lambda *a: ('x', 100.0), ligar_con_nc=lambda *a: 0.0,
                             escribir_pendientes=lambda p: self.__setattr__('pendientes', p)):
@@ -452,6 +452,62 @@ class Retornos(unittest.TestCase):
     def test_una_linea_intacta_no_son_centavos(self):
         intacta = [{'amount_residual': -0.40, 'reconciled': False, 'debit': 0.0, 'credit': 0.40}]
         self.assertEqual(self.reclasificar([], [9], intacta)[0], ['AUTORET:WH/DEV/1'])
+
+    def sin_nc(self, facturas):
+        so = {'id': 1, 'name': 'SO1', 'partner_id': [1, ''], 'channel_order_reference': 'P', 'invoice_ids': []}
+        odoo = odoo_falso({
+            ('res.company', 'search_read'): [{'sale_lock_date': False}], ('account.journal', 'search'): [1],
+            ('sale.order', 'search_read'): [so], ('account.move', 'search_read'): [],
+            ('stock.picking', 'search_read'): [{'id': 3, 'name': 'WH/DEV/0', 'date_done': '2026-11-20 10:00:00'},
+                                               {'id': 4, 'name': 'WH/DEV/1', 'date_done': '2026-12-05 10:00:00'}],
+            ('account.move.line', 'search_read'): [{'credit': 100.0, 'date': '2026-12-05', 'amount_residual': -100.0}]})
+        hechos = []
+        with patch.multiple(m05, DRY_RUN=False, ORDER_IDS=[], validar_entorno=lambda: None, get_db_connection=lambda: BD(),
+                            leer=lambda db, sql, p: [], OdooModelProxy=lambda: odoo, so_con_retorno=lambda o: {'SO1': 'P'},
+                            facturas_existentes=lambda *a, **k: facturas, despachos_sin_facturar=lambda *a: [],
+                            fecha_bloqueo=lambda o: '2026-03-31', get_account_id=lambda *a: 1,
+                            por_reconciliar=lambda *a: set(),
+                            reclasificar=lambda o, c, so, ret, l: hechos.append(ret) or ('x', 0.0),
+                            escribir_pendientes=lambda p: self.__setattr__('pendientes', p)):
+            m05.run()
+        return hechos, [(p['causa'], p['retorno']) for p in self.pendientes]
+
+    def test_retorno_sin_nc_pasa_a_la_107(self):
+        """Jero, 30-dic-2026: exista o no la NC. Lo anterior a RET_DESDE no se toca."""
+        self.assertEqual(self.sin_nc([{'state': 'posted'}]), (['WH/DEV/1'], [('RETORNO_SIN_NC', 'WH/DEV/1')]))
+
+    def test_retorno_sin_factura_espera(self):
+        self.assertEqual(self.sin_nc([{'state': 'draft'}]), ([], [('ESPERA_FACTURA', 'WH/DEV/1')]))
+
+
+class RespuestaDeFinanzas(unittest.TestCase):
+    """Correo de Jero del 30-dic-2026."""
+    def test_nc_de_otros_no_se_emite(self):
+        for so, causa in (('SO10094841', 'NC_DE_WALMART'), ('SO10250722', 'NC_DE_FINANZAS')):
+            self.assertEqual(causa_de(self, m03.procesar, None, None, {'so': so}, None, None, {}), ('ON_HOLD', causa))
+
+    def test_pedido_partido_con_so_fijada(self):
+        so = {'id_odoo': 1, 'name': 'SO10405061', 'state': 'sale', 'compra': None, 'effective_date': '2026-11-20'}
+        r = {'mkp_order_id': '600000142740216', 'compra': None, 'devolucion': 'R1', 'source_event': 'WM_RETURN',
+             'refund_type': None}
+        c = m02.clasificar(r, {r['mkp_order_id']: [so, dict(so, name='SO10405370')]}, set())
+        self.assertEqual((c['status'], c['so']), ('CLASSIFIED', 'SO10405370'))
+
+    def test_global_sin_coma(self):
+        f = {'id': 9, 'invoice_origin': '', 'partner_id': [m03.PARTNER_ID_PUBLICO_GENERAL, ''], 'journal_id': [1, '']}
+        for otras, clase in (([5], 'GLOBAL'), ([], 'PG')):
+            f['global'] = m03.es_global(odoo_falso({('sale.order.line', 'search'): otras}), f, {'id': 1})
+            self.assertEqual(m03.clase_de_factura(f, {'diario_fi': 8}), clase)
+
+    def test_uso_segun_regimen(self):
+        cat = {'cuenta': {'402.01.001': 1}, 'diario': {'DEV': 2}, 'team': 3, 'posicion_b': 4}
+        linea = {'price_total': 116.0, 'quantity': 1, 'product_id': [1, 'x'], 'name': 'x', 'product_uom_id': False,
+                 'price_unit': 100.0, 'discount': 0, 'tax_ids': [14]}
+        r = {'tipo': 'B', 'cantidad': 1, 'orden': 'P', 'ref': 'AUTONC:P:R:1'}
+        for regimen, uso in (('605', 'S01'), ('612', 'G02'), (False, 'G02')):
+            f = {'partner_id': [77, ''], 'regimen': regimen, 'l10n_mx_edi_payment_method_id': False,
+                 'l10n_mx_edi_cfdi_uuid': False}
+            self.assertEqual(m03.armar_vals(r, {'name': 'SO1'}, f, linea, cat, '2026-12-30')[0]['l10n_mx_edi_usage'], uso)
 
 
 if __name__ == '__main__':
