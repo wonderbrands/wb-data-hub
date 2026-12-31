@@ -450,6 +450,10 @@ class BillingContext:
         self.duplicates_found = []      # ordenes que YA tienen 2+ facturas vivas
         self.duplicates_avoided = 0     # creates abortados por la re-validacion
         self.invoices_adopted = 0       # facturas recuperadas tras un create incierto
+        # Facturas publicadas que el PAC no timbro en esta corrida. Antes solo
+        # quedaban en billing_audit_log y nadie se enteraba: asi se juntaron
+        # 208 de TikTok sin CFDI de ago a nov (Finanzas, 24-dic).
+        self.stamping_failures = []     # (equipo, orden, factura, motivo)
 
         self.start_time = tm.time()
 
@@ -985,6 +989,16 @@ def execute_invoice(context, team_name, orders_list):
                                 wizard_id = context.models.execute_kw(ODOO_DB, context.uid, ODOO_PWD, 'account.move.send.wizard', 'create', [{'is_download_only': False}], {'context': wizard_context})
                                 context.models.execute_kw(ODOO_DB, context.uid, ODOO_PWD, 'account.move.send.wizard', 'action_send_and_print', [[wizard_id]], {'context': wizard_context})
 
+                                # El asistente puede terminar sin excepcion y sin
+                                # CFDI: solo cuenta como timbrada si ya tiene UUID.
+                                timbre = context.models.execute_kw(ODOO_DB, context.uid, ODOO_PWD, 'account.move', 'read', [[inv_id]], {'fields': ['l10n_mx_edi_cfdi_uuid']})
+                                if not (timbre and timbre[0].get('l10n_mx_edi_cfdi_uuid')):
+                                    motivo = 'El asistente de envio termino sin error, pero la factura no tiene UUID'
+                                    log.error(f"Factura {real_invoice_name} de {order_name} SIN UUID despues de timbrar.")
+                                    update_audit_record(audit_id, status='ERROR', error_type='STAMPING_ERROR', error_log=motivo, invoice_name=real_invoice_name, invoice_id=inv_id, automation_status='POSTED')
+                                    context.stamping_failures.append((team_name, order_name, real_invoice_name, motivo))
+                                    continue
+
                                 update_audit_record(audit_id, status='SUCCESS', invoice_name=real_invoice_name, invoice_id=inv_id, automation_status='STAMPED')
 
                                 success_count += 1
@@ -996,6 +1010,7 @@ def execute_invoice(context, team_name, orders_list):
                             except xmlrpc.client.Fault as e_stamp:
                                 log.error(f"Fallo al TIMBRAR factura de {order_name}: {e_stamp.faultString}")
                                 update_audit_record(audit_id, status='ERROR', error_type='STAMPING_ERROR', error_log=e_stamp.faultString, invoice_name=real_invoice_name, invoice_id=inv_id, automation_status='POSTED')
+                                context.stamping_failures.append((team_name, order_name, real_invoice_name, e_stamp.faultString))
                                 continue
                             except OdooWriteUncertain as e_stamp:
                                 # El timbrado pudo haberse enviado al PAC. NO se
@@ -1004,10 +1019,12 @@ def execute_invoice(context, team_name, orders_list):
                                 log.error(f"TIMBRADO de resultado INDETERMINADO en {order_name}: {e_stamp}")
                                 update_audit_record(audit_id, status='ERROR', error_type='502_BAD_GATEWAY',
                                                     error_log=f"Timbrado indeterminado: {e_stamp}", invoice_name=real_invoice_name, invoice_id=inv_id, automation_status='POSTED')
+                                context.stamping_failures.append((team_name, order_name, real_invoice_name, f"Timbrado indeterminado: {e_stamp}"))
                                 continue
                             except Exception as e_stamp:
                                 log.error(f"Error al TIMBRAR factura de {order_name}: {e_stamp}")
                                 update_audit_record(audit_id, status='ERROR', error_type='502_BAD_GATEWAY' if '502' in str(e_stamp) else 'STAMPING_ERROR', error_log=str(e_stamp), invoice_name=real_invoice_name, invoice_id=inv_id, automation_status='POSTED')
+                                context.stamping_failures.append((team_name, order_name, real_invoice_name, str(e_stamp)))
                                 continue
                     else:
                         # BLINDAJE: antes no habia rama 'else' y el registro de
@@ -1179,6 +1196,26 @@ def run():
                      f"por re-validacion previa en la ejecucion `{KESTRA_EXECUTION_ID}`. "
                      f"Indica que hubo facturas apareciendo durante la corrida: revisar si "
                      f"otro proceso esta facturando en paralelo.")
+
+    # --- Facturas publicadas sin CFDI: se avisan en cada corrida ---
+    if context.stamping_failures:
+        motivos = {}
+        for equipo, _orden, _factura, motivo in context.stamping_failures:
+            clave = (equipo, ' '.join(str(motivo).split())[:140])
+            motivos[clave] = motivos.get(clave, 0) + 1
+        lineas = [f"• {equipo}: {n} — {motivo}" for (equipo, motivo), n in
+                  sorted(motivos.items(), key=lambda x: -x[1])[:10]]
+        facturas = [f for _e, _o, f, _m in context.stamping_failures if f][:15]
+        msg = (f":rotating_light: *{len(context.stamping_failures)} factura(s) publicadas SIN CFDI* "
+               f"en facturacion 1 a 1 (ejecucion `{KESTRA_EXECUTION_ID}`).\n"
+               f"Quedan en Odoo sin timbrar hasta que alguien corrija la causa y las timbre o las "
+               f"cancele (pasadas 72 h ya no se pueden timbrar con su fecha).\n"
+               + '\n'.join(lineas)
+               + f"\nFacturas: {', '.join(facturas)}"
+               + (f" (+{len(context.stamping_failures) - len(facturas)} mas)"
+                  if len(context.stamping_failures) > len(facturas) else ''))
+        log.error(f"FACTURAS SIN CFDI: {len(context.stamping_failures)}: {facturas}")
+        notify_slack(msg)
 
 
 if __name__ == '__main__':
