@@ -50,6 +50,7 @@ class Odoo:
 
     def __init__(self):
         self.so, self.lineas, self.moves = {}, {}, {}
+        self.sin_clave = set()
         self.fallos, self.llamadas = {}, []
         self.sig = 1000
         iva = {'amount': 16, 'type_tax_use': 'sale', 'tax_exigibility': 'on_payment',
@@ -121,7 +122,12 @@ class Odoo:
         return all(pila)
 
     def _product_product(self, method, args):
-        return [900] if method == 'search' else [{'product_tmpl_id': [i, '']} for i in args[0]]
+        return [900] if method == 'search' else [
+            {'product_tmpl_id': [i, ''], 'unspsc_code_id': i not in self.sin_clave and [1, '56101500']}
+            for i in args[0]]
+
+    def _uom_uom(self, method, args):
+        return [{'unspsc_code_id': [2, 'H87']} for _ in args[0]]
 
     def _account_account(self, method, args):
         return [self.CUENTAS[args[0][0][2]]]
@@ -164,7 +170,13 @@ class Odoo:
             return [dict(m) for m in self.moves.values()
                     if (m['id'] in ids if method == 'read' else self._cumple(m, ids))]
         for i in args[0]:
-            if method == 'action_post':
+            if method == 'button_draft':
+                self.moves[i]['state'] = 'draft'
+            elif method == 'button_cancel':
+                self.moves[i]['state'] = 'cancel'
+                for l in self.so[self.moves[i]['invoice_origin']]['order_line']:
+                    self.lineas[l]['qty_invoiced'] = 0
+            elif method == 'action_post':
                 self.moves[i].update(state='posted', name=f'INV/{i}')
             elif method == 'unlink':
                 assert self.moves.pop(i)['state'] == 'draft', 'se borro algo que no era borrador'
@@ -180,6 +192,8 @@ class Odoo:
         if 'tax_ids' in dom:
             return [{'id': i * 10, 'move_id': [i, '']} for i in dom['move_id']
                     if set(self.moves[i]['impuestos']) & set(dom['tax_ids'])]
+        if 'display_type' in dom:
+            return [{'product_id': [500, 'SKU'], 'product_uom_id': [1, 'u']}]
         if 'account_type' in dom:
             ids = dom['move_id'] if isinstance(dom['move_id'], list) else [dom['move_id']]
             return [{'id': i * 10, 'move_id': [i, ''], 'account_id': [
@@ -741,6 +755,93 @@ class Muestras(Caso):
         self.unica()
         self.odoo.cancelar(i)
         self.correr()
+        self.assertEqual((self.estado('SO1'), self.unica()['amount_total']), ('ODOO_INVOICED', 0.01))
+
+
+class ReemitirMuestras(Caso):
+    """Finanzas, 31-dic: cancelar la de $0 y emitir la de $0.01 en la misma corrida."""
+    MKP = 'MUESTRAS'
+
+    def en_cero(self, so, fecha='2026-09-10 10:00:00', **k):
+        self.odoo.orden(so, [0], equipo='Team_Muestras', **k)
+        self.venta(so, 0, so, precio_simbolico=True, detalle={'canal': ''}, fecha=fecha)
+        i = self.odoo.factura(so, 0, uuid=False, cxc='105.01.001', pago='paid')
+        self.odoo.lineas[self.odoo.so[so]['order_line'][0]]['qty_invoiced'] = 1
+        return i
+
+    def sembrar(self, n=1, **k):
+        ids = [self.en_cero(f'SO{i}', **k) for i in range(1, n + 1)]
+        self.correr()
+        self.assertEqual({self.estado(f'SO{i}') for i in range(1, n + 1)}, {'FACTURA_SIN_TIMBRE'})
+        return ids
+
+    def test_cancela_y_emite_en_la_misma_corrida(self):
+        vieja = self.sembrar()[0]
+        self.correr(MKP_REEMITIR_MUESTRAS='1')
+        nueva = self.unica()
+        self.assertEqual((self.odoo.moves[vieja]['state'], self.estado('SO1')), ('cancel', 'ODOO_INVOICED'))
+        self.assertEqual((nueva['amount_total'], nueva['invoice_date'], bool(nueva['l10n_mx_edi_cfdi_uuid'])),
+                         (0.01, '2026-12-24', True))
+
+    def test_piloto_con_tope_y_con_ordenes(self):
+        self.sembrar(3)
+        self.correr(MKP_REEMITIR_MUESTRAS='1', MKP_ORDER_IDS='SO2')
+        self.assertEqual([self.estado(f'SO{i}') for i in (1, 2, 3)],
+                         ['FACTURA_SIN_TIMBRE', 'ODOO_INVOICED', 'FACTURA_SIN_TIMBRE'])
+        self.correr(MKP_REEMITIR_MUESTRAS='1', MKP_MAX_FACTURAS='1')
+        self.assertEqual(len(self.con_cfdi()), 2)
+        # La que quedo fuera del tope sigue igual, y la diaria no la cancela.
+        self.correr()
+        self.assertEqual((self.estado('SO3'), len(self.con_cfdi())), ('FACTURA_SIN_TIMBRE', 2))
+
+    def test_no_cancela_si_la_nueva_no_se_puede_emitir(self):
+        casos = {'UNSPSC': lambda i: self.odoo.sin_clave.add(500),
+                 'salida': lambda i: self.odoo.so['SO1'].update(effective_date=False),
+                 '2025': lambda i: self.odoo.moves[i].update(invoice_date='2025-12-20'),
+                 '1a1': lambda i: self.odoo.moves[i].update(ref='OTRA')}
+        for texto, romper in casos.items():
+            with self.subTest(texto):
+                self.setUp()
+                i = self.sembrar()[0]
+                romper(i)
+                self.correr(MKP_REEMITIR_MUESTRAS='1')
+                self.assertEqual((self.odoo.moves[i]['state'], self.estado('SO1')), ('posted', 'FACTURA_SIN_TIMBRE'))
+                self.assertIn(texto, self.db.fila('SO1')['error_log'])
+
+    def test_se_detiene_a_las_cinco_canceladas_sin_reemitir(self):
+        self.sembrar(8)
+        self.odoo.fallar('account.move.create', *[RECHAZO] * 50)
+        self.correr(MKP_REEMITIR_MUESTRAS='1')
+        self.assertEqual(sum(m['state'] == 'cancel' for m in self.odoo.moves.values()), 5)
+        self.assertTrue(any('REEMITIR HOY 5' in a and 'CORRIDA DETENIDA' in a for a in self.avisos))
+        # Corregida la causa, la misma corrida termina las canceladas y las que faltan.
+        self.odoo.fallos.clear()
+        self.correr(MKP_REEMITIR_MUESTRAS='1')
+        self.assertEqual((len(self.con_cfdi()), len(self.odoo.vivas())), (8, 8))
+
+    def test_cancelacion_a_medias_se_termina(self):
+        i = self.sembrar()[0]
+        self.odoo.fallar('account.move.button_cancel', RECHAZO)
+        self.correr(MKP_REEMITIR_MUESTRAS='1')
+        self.assertEqual((self.odoo.moves[i]['state'], self.estado('SO1')), ('draft', 'ERROR'))
+        self.correr(MKP_REEMITIR_MUESTRAS='1')
+        self.assertEqual((self.odoo.moves[i]['state'], self.estado('SO1')), ('cancel', 'ODOO_INVOICED'))
+
+    def test_la_diaria_no_cancela_y_las_otras_fuentes_se_saltan(self):
+        i = self.sembrar()[0]
+        self.correr()
+        self.assertEqual(self.odoo.moves[i]['state'], 'posted')
+        self.MKP = 'TIKTOK'
+        antes = len(self.odoo.llamadas)
+        self.correr(MKP_REEMITIR_MUESTRAS='1')
+        self.assertEqual(len(self.odoo.llamadas), antes)
+
+    def test_muestra_de_un_centavo_sin_sembrar_se_aprueba_en_una_corrida(self):
+        """SO10232506: la SO ya trae el $0.01 y es de agosto."""
+        self.odoo.orden('SO1', [0.01], equipo='Team_TikTok')
+        self.venta('SO1', 0, 'SO1', precio_simbolico=True, detalle={'canal': 'TikTok Shop'},
+                   fecha='2026-08-13 10:00:00')
+        self.correr(MKP_APROBAR_LISTA='1', MKP_ORDER_IDS='SO1')
         self.assertEqual((self.estado('SO1'), self.unica()['amount_total']), ('ODOO_INVOICED', 0.01))
 
 

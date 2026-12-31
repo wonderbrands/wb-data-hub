@@ -83,9 +83,13 @@ La copia de trabajo está en `test/financial/billing_processes/marketplaces/` y 
 
   **Nada anterior a la ventana normal se factura sin aprobación.** La marca va en `raw_json.aprobada` y sobrevive a las corridas: `VENTANA` si la orden se sembró a tiempo, `FINANZAS` si pasó por `aprobar_lista`. Si la corrida diaria encuentra una venta histórica sin marca, la valida y la deja en `LISTA_PREVIA`. **En producción `aprobar_lista` sin `order_ids` aborta** (31-dic-2026): sin lista aprobaría toda la `LISTA_PREVIA`, y en ese momento el cierre ya había facturado 1,228 de esas ventas.
 
-  **Facturas del cierre 2026.** Los Grupos 3 y 5 del cierre facturaron ventas de TikTok y Coppel con una factura por orden, `ref` = `NCCIERRE:<clave>:<orden>`, timbradas en un CFDI global. No están ligadas a la SO (`invoice_ids`), su `invoice_origin` puede ser otra SO de la orden y no traen UUID propio. El flujo las busca por la orden en la `ref` y las cuenta como facturadas (`ALREADY_ODOO_INVOICED`, "Facturada en el cierre 2026"), en el descarte por bloques y en la revalidación antes de crear o timbrar.
+  **Facturas del cierre 2026.** Los Grupos 3 y 5 del cierre facturaron ventas de TikTok y Coppel con una factura por orden, `ref` = `NCCIERRE:<clave>:<orden>`, timbradas en un CFDI global. No están ligadas a la SO (`invoice_ids`), su `invoice_origin` puede ser otra SO de la orden y su UUID es el del CFDI global. El flujo las busca por la orden en la `ref` y las cuenta como facturadas (`ALREADY_ODOO_INVOICED`, "Facturada en el cierre 2026"), en el descarte por bloques y en la revalidación antes de crear o timbrar.
 
   El flujo diario no factura las `LISTA_PREVIA`. Las SO de Odoo 15 (1 a 16 de abril) no existen en Odoo 18 y quedan en `NO_SO_IN_ODOO`.
+- **Muestras en $0 sin CFDI (Finanzas, 31-dic-2026):** `reemitir_muestras` = sí. Solo corre MUESTRAS. Por cada `FACTURA_SIN_TIMBRE`, SO por SO, cancela la factura en $0 del 1a1 y enseguida emite la de $0.01, con fecha del día.
+  - Antes de cancelar revisa que la nueva se pueda emitir: una sola factura, del 1a1, en $0 y sin CFDI; SO con salida; productos y unidades con clave UNSPSC; y que la nueva caiga en el mismo año. Si algo falla, no la toca y deja el motivo (`NO_REEMITIDA`).
+  - A las 5 canceladas sin factura nueva se detiene, y avisa por Slack cuáles hay que reemitir ese día.
+  - Para un piloto: `max_facturas` = `3`, o las SO en `order_ids`.
 - **Secrets:**
   - Todos existen: `GIT_USER`, `GIT_TOKEN_WB`, `odoo_user_dataV18`, `odoo_password_dataV18`, `DB_PASSWORD_KESTRA`, `SLACK_WEBHOOK`, `API_KEY_MIRAKL` y los `TIKTOK_<TIENDA>_{APP_KEY,APP_SECRET,SHOP_CIPHER}` de las guías (KH, CDH, NEOND, NEON, VOLTIO).
   - Faltan los de Somos Reyes y Rumbo Maletas (~1 de cada 3 órdenes). No detienen nada: sin ellos esas tiendas usan la regla de la lectura posterior al plazo. No están puestos en el YAML porque un secret inexistente haría fallar el flujo completo.

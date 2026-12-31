@@ -296,8 +296,9 @@ EQUIPOS_MUESTRAS = ('Team_TikTok', 'Team_Muestras')
 def leer_muestras(cur, desde, hasta, order_ids=None):
     sql = ("SELECT name, state, team_name, channel, amount_total, effective_date, date_order, "
            "channel_order_reference, invoice_status FROM somos_reyes.odoo_new_sale_order_live "
-           f"WHERE team_name IN ({','.join(['%s'] * len(EQUIPOS_MUESTRAS))}) AND amount_total = 0 "
-           "AND state IN ('sale', 'done') AND ")
+           f"WHERE team_name IN ({','.join(['%s'] * len(EQUIPOS_MUESTRAS))}) AND state IN ('sale', 'done') AND ")
+    # Pedida por su SO, tambien vale la que ya trae el $0.01 (SO10232506, Finanzas 31-dic).
+    sql += "amount_total < 0.05 AND " if order_ids else "amount_total = 0 AND "
     if order_ids:
         filas = []
         ids = list(order_ids)

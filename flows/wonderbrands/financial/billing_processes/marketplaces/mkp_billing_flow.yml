@@ -56,6 +56,12 @@ inputs:
     type: STRING
     required: false
     displayName: "Órdenes separadas por coma (TikTok/Coppel: número de orden; muestras: SO). Vacío = todas"
+  # Finanzas, 31-dic-2026. Lanzarla con tiempo: la factura nueva sale con la fecha
+  # del día, y a la medianoche deja de cancelar.
+  - id: reemitir_muestras
+    type: BOOL
+    defaults: false
+    displayName: "Muestras en $0 sin CFDI: cancelar y emitir a $0.01 (solo corre MUESTRAS; order_ids la limita)"
   - id: reintentar_errores
     type: BOOL
     defaults: false
@@ -117,6 +123,7 @@ tasks:
           MKP_SOLO_LISTA: "{{ inputs.solo_lista ? '1' : '0' }}"
           MKP_APROBAR_LISTA: "{{ inputs.aprobar_lista ? '1' : '0' }}"
           MKP_ORDER_IDS: "{{ inputs.order_ids ?? '' }}"
+          MKP_REEMITIR_MUESTRAS: "{{ inputs.reemitir_muestras ? '1' : '0' }}"
           MKP_REINTENTAR_ERRORES: "{{ inputs.reintentar_errores ? '1' : '0' }}"
           # Impuesto de las facturas: id 39 "IVA(16% incluido) VENTAS" (Finanzas,
           # 15-dic). El script valida sus propiedades y no factura si no cuadran.
